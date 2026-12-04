@@ -40,7 +40,7 @@ impl Protector for FileModeOnly {
 }
 
 /// The platform's protector: DPAPI on Windows, file modes elsewhere.
-pub fn platform_protector() -> Box<dyn Protector> {
+pub fn platform_protector() -> Box<dyn Protector + Send + Sync> {
     #[cfg(windows)]
     {
         Box::new(dpapi::Dpapi)
@@ -93,7 +93,7 @@ pub fn key_path(dir: &Path) -> PathBuf {
 }
 
 /// The name in the certificate: the computer's name, else "remora-host".
-fn host_name() -> String {
+pub fn host_name() -> String {
     ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
@@ -122,22 +122,41 @@ pub fn generate() -> io::Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
     Ok((cert.der().to_vec(), Zeroizing::new(key.serialize_der())))
 }
 
-fn encode_key_file(blob: &[u8]) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+/// A protected blob as a file: a 4-byte magic, a `u32` little-endian
+/// length, the blob. The host key and the NT hash ([`crate::auth`]) are
+/// stored this way, protected by the same [`Protector`].
+pub(crate) fn encode_protected(magic: &[u8; 4], blob: &[u8]) -> Vec<u8> {
+    let mut out = magic.to_vec();
     out.extend((blob.len() as u32).to_le_bytes());
     out.extend_from_slice(blob);
     out
 }
 
-fn decode_key_file(data: &[u8]) -> Result<&[u8], &'static str> {
-    if data.len() < 8 || &data[..4] != MAGIC {
-        return Err("not a host key file");
+/// The blob of a file made by [`encode_protected`]; Err(why) when the
+/// magic or the length is wrong.
+pub(crate) fn decode_protected<'a>(
+    magic: &[u8; 4],
+    data: &'a [u8],
+) -> Result<&'a [u8], &'static str> {
+    if data.len() < 8 || &data[..4] != magic {
+        return Err("wrong file type");
     }
     let len = u32::from_le_bytes(data[4..8].try_into().expect("4 bytes")) as usize;
     if data.len() != 8 + len {
-        return Err("host key file has the wrong length");
+        return Err("wrong file length");
     }
     Ok(&data[8..])
+}
+
+fn encode_key_file(blob: &[u8]) -> Vec<u8> {
+    encode_protected(MAGIC, blob)
+}
+
+fn decode_key_file(data: &[u8]) -> Result<&[u8], &'static str> {
+    decode_protected(MAGIC, data).map_err(|e| match e {
+        "wrong file type" => "not a host key file",
+        _ => "host key file has the wrong length",
+    })
 }
 
 /// Reads the certificate and key; Err(reason) when they are unusable, an
