@@ -13,13 +13,12 @@
 //! ScreenCaptureKit's header documents `SCStreamFrameInfoDirtyRects` as
 //! "specified in pixels", and the stream is configured at the display's pixel
 //! size, so frame and rectangle coordinates share one space ([`DIRTY_RECT_UNIT`]
-//! is 1). That is the documented behaviour, NOT yet measured on real
-//! hardware: the check needs Screen Recording granted to the process, and the
-//! first run on a Retina display should confirm it. `remora-host run -v`
-//! traces the frame size, the extent of the dirty rectangles and the
-//! `ScaleFactor` and `ContentScale` attachments of the first frames; on a
-//! 2x display whose first frames have rectangles reaching only half the
-//! frame's width and height, the unit is points and the constant is wrong.
+//! is 1). Measured on a 2x MacBook display (macOS 27, 2026-12-04): frames of
+//! 3024x1964 with `ScaleFactor` 2 had dirty rectangles reaching x 3024 and
+//! y 1964, so the unit is pixels. `remora-host run -v` traces the frame size,
+//! the extent of the dirty rectangles and the `ScaleFactor` and
+//! `ContentScale` attachments of the first frames, should a later macOS
+//! change it (rectangles reaching only half the frame would mean points).
 //!
 //! A stream that ScreenCaptureKit stops with an error (the display sleeps
 //! or is reconfigured, a permission changes) is restarted by the capturer;

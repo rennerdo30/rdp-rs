@@ -118,9 +118,7 @@ is connected (the host itself never gives up, and every session starts a
 whole 30 s window); while macOS answers slowly, one restart attempt holds up
 the picture and the client's input for at most 7 s. A display
 resize or mode change does not resize the session: the new display is scaled
-into the old picture size until the client reconnects. The dirty-rectangle
-unit of the capture (pixels, as the SDK documents) is not yet measured on
-real hardware. No input for the login window or lock screen (the host runs in
+into the old picture size until the client reconnects. No input for the login window or lock screen (the host runs in
 the user's session); the pointer shape is not sent (the client draws its own pointer);
 Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
 the Windows keys are Command and Alt is Option (Apple's own mapping for PC
