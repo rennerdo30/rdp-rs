@@ -41,6 +41,17 @@ pub trait Capturer: Send {
     /// The next changed frame, waiting at most `timeout`; None when nothing
     /// changed in that time.
     fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<Frame<'_>>>;
+
+    /// A client's session became active, before its first frame. A capturer
+    /// that has something to do for a session (keep the display awake, say)
+    /// starts it here; the default does nothing.
+    fn session_started(&mut self) {}
+
+    /// The session that [`session_started`](Capturer::session_started)
+    /// announced has ended, however it ended (the client left, the host
+    /// stopped, an error). Called once per started session, with no
+    /// session left running; the default does nothing.
+    fn session_ended(&mut self) {}
 }
 
 /// Mouse buttons.

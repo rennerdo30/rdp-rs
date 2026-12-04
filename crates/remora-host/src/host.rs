@@ -64,6 +64,8 @@ pub struct Desktop {
     shadow: Option<Shadow>,
     /// Keys and buttons the current client holds down.
     held: Held,
+    /// True between [`Desktop::begin_session`] and [`Desktop::end_session`].
+    session_active: bool,
 }
 
 impl Desktop {
@@ -73,6 +75,25 @@ impl Desktop {
             input,
             shadow: None,
             held: Held::default(),
+            session_active: false,
+        }
+    }
+
+    /// A client's session became active: the capturer hears of it, once per
+    /// session (an activation repeated within the session changes nothing).
+    fn begin_session(&mut self) {
+        if !std::mem::replace(&mut self.session_active, true) {
+            self.capturer.session_started();
+        }
+    }
+
+    /// The client's session is over, whatever the reason: its keys and
+    /// buttons are released and, if it had become active, the capturer
+    /// hears that the session ended. Safe to call when no session began.
+    fn end_session(&mut self) {
+        self.release_held();
+        if std::mem::take(&mut self.session_active) {
+            self.capturer.session_ended();
         }
     }
 
@@ -199,7 +220,8 @@ fn flush(s: &mut ServerSession, t: &mut ServerTransport) -> rdp::Result<()> {
 
 /// Runs one connection to its end on the calling thread. However it ends
 /// (the client leaves, the host stops, an error), the keys and buttons the
-/// client still held are released.
+/// client still held are released and the capturer is told that the session
+/// it was told had started has ended.
 pub fn serve_connection(
     stream: TcpStream,
     cfg: &HostConfig,
@@ -209,7 +231,7 @@ pub fn serve_connection(
     stop: &AtomicBool,
 ) -> Result<SessionEnd, SessionError> {
     let r = serve(stream, cfg, auth, limiter, desk, stop);
-    desk.release_held();
+    desk.end_session();
     r
 }
 
@@ -310,6 +332,7 @@ fn serve(
                     }
                     Event::Active => {
                         info!("session active, {width}x{height}");
+                        desk.begin_session();
                         desk.input.session_started();
                         pending.full = true;
                         s.send_default_pointer();
@@ -591,6 +614,47 @@ mod tests {
         fn session_started(&mut self) {
             self.0.push("session started".into());
         }
+    }
+
+    /// A capturer that counts the session hooks into a shared log.
+    struct Hooks(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Capturer for Hooks {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn next_frame(&mut self, _: Duration) -> io::Result<Option<crate::Frame<'_>>> {
+            Ok(None)
+        }
+        fn session_started(&mut self) {
+            self.0.lock().unwrap().push("started");
+        }
+        fn session_ended(&mut self) {
+            self.0.lock().unwrap().push("ended");
+        }
+    }
+
+    #[test]
+    fn a_session_is_started_and_ended_once_however_often_it_is_reported() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut desk = Desktop::new(Box::new(Hooks(log.clone())), Box::new(Rec::default()));
+        // Nothing began: nothing to end (a connection that never activated).
+        desk.end_session();
+        assert!(log.lock().unwrap().is_empty());
+        // A repeated activation is the same session.
+        desk.begin_session();
+        desk.begin_session();
+        assert_eq!(*log.lock().unwrap(), ["started"]);
+        desk.end_session();
+        desk.end_session();
+        assert_eq!(*log.lock().unwrap(), ["started", "ended"]);
+        // The next client's session is a new one.
+        desk.begin_session();
+        desk.end_session();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["started", "ended", "started", "ended"]
+        );
     }
 
     #[test]

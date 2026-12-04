@@ -2,8 +2,9 @@
 //! (CGEvent) for keyboard and mouse (RDP-92).
 //!
 //! Limits of this first version: the main display only; the host runs in
-//! the logged-in user's session, so the login window and the lock screen
-//! are not shared; nothing here runs as a LaunchAgent or daemon yet.
+//! the logged-in user's session, so input never reaches the login window or
+//! the lock screen (the picture of a locked screen does arrive, see below);
+//! nothing here runs as a LaunchAgent or daemon yet.
 //!
 //! Permissions (TCC): Screen Recording for the capture and Accessibility for
 //! the input, granted to the program that starts the host (the terminal, or
@@ -14,9 +15,24 @@
 //! A capture stream that ScreenCaptureKit stops with an error (display
 //! sleep, display reconfiguration, a permission change) is restarted at most
 //! once per second and reported as an error only after 30 s without success;
-//! the input mapping follows the display's new geometry. The picture keeps
+//! the input mapping follows the display's new geometry. The limit counts
+//! only while a client's session is active, and every session starts a new
+//! window: a host that waits for its first client behind a sleeping display
+//! never gives up. The picture keeps
 //! its starting size (RDP has no resize here yet): after a display mode
 //! change a client reconnects to get the new size.
+//!
+//! A Mac nobody sits at has a sleeping display and often a locked screen, and
+//! ScreenCaptureKit lists no display then. The host wakes the display (IOKit
+//! `IOPMAssertionDeclareUserActivity`: a power-management call, no keyboard or
+//! mouse event) at start and before every attempt to start the capture that
+//! finds it asleep, takes the picture size from Quartz (which knows the display
+//! while it sleeps) and, if the capture cannot start yet, starts anyway and
+//! tries again while a client is connected. While a client's session is
+//! active it holds a `PreventUserIdleDisplaySleep` assertion ("Remora Host
+//! session"), released when the session ends however it ends. A MacBook
+//! with its lid closed and no external display may have no display at all to
+//! capture (not tested); the host then refuses to start and says so.
 //!
 //! [`map`] holds the pure mapping logic (key codes, flags, coordinates,
 //! damage, clicks, wheel), [`picture`] the damage bookkeeping and [`outage`]

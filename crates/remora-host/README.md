@@ -91,17 +91,37 @@ Never on the Mac you work at: the client's input goes to that desktop.
    for every backend). Ctrl+C ends the host process at once without that
    cleanup, so disconnect the client first.
 
+A Mac nobody sits at has a sleeping display, and ScreenCaptureKit lists no
+display then. The host wakes it (an IOKit power-management call; it posts no
+keyboard or mouse event) when it starts and before every attempt to start the
+capture that finds the display asleep, and holds the display awake while a
+client is connected (`pmset -g assertions` shows "Remora Host session"). If
+the capture cannot start yet, the host starts anyway, listens, and tries
+again while a client is connected: the first picture can take a few seconds
+after the client connects. A MacBook with its lid closed and no external
+display may have no display at all to capture; the host then refuses to
+start and says so.
+
+When the Mac is locked, waking the display brings up the lock screen:
+ScreenCaptureKit delivers frames for it (measured: the capture starts and
+frames arrive while the screen is locked; what the client's picture shows of
+the lock window has not been looked at yet). The client's keyboard and mouse
+input does not reach the login or lock window (the host runs in the user's
+session; that is a later issue), so a locked Mac can be watched but not
+unlocked from the client.
+
 Limits: the main display only (at its native resolution, 30 frames per
 second at most). If macOS stops the capture (display sleep or
 reconfiguration, a permission change) the host restarts it, at most once per
-second, and ends the session only after 30 s without success; while macOS
-answers slowly, one restart attempt holds up the picture and the client's
-input for at most 4 s. A display
+second, and ends the session only after 30 s without success while a client
+is connected (the host itself never gives up, and every session starts a
+whole 30 s window); while macOS answers slowly, one restart attempt holds up
+the picture and the client's input for at most 7 s. A display
 resize or mode change does not resize the session: the new display is scaled
 into the old picture size until the client reconnects. The dirty-rectangle
 unit of the capture (pixels, as the SDK documents) is not yet measured on
-real hardware. No login window or lock screen (the host runs in the user's
-session); the pointer shape is not sent (the client draws its own pointer);
+real hardware. No input for the login window or lock screen (the host runs in
+the user's session); the pointer shape is not sent (the client draws its own pointer);
 Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
 the Windows keys are Command and Alt is Option (Apple's own mapping for PC
 keyboards). Nothing here runs as a LaunchAgent or daemon yet.

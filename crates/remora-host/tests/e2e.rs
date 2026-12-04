@@ -14,7 +14,7 @@ use rdp::input::{PTRFLAGS_BUTTON1, PTRFLAGS_BUTTON2};
 use rdp::{CertificateCheck, Client, Config, InputEvent};
 use remora_host::auth::{PasswordAuthenticator, RateLimit, RateLimiter};
 use remora_host::backend::demo;
-use remora_host::{Button, Desktop, Host, HostConfig, InputSink, Toggles, cert};
+use remora_host::{Button, Capturer, Desktop, Frame, Host, HostConfig, InputSink, Toggles, cert};
 
 const PASSWORD: &str = "correct horse battery";
 const W: u16 = 320;
@@ -72,10 +72,41 @@ impl InputSink for Recorder {
     }
 }
 
+/// What the capturer hears of the sessions.
+type CaptureLog = Arc<Mutex<Vec<&'static str>>>;
+
+/// The demo capturer that notes the session hooks and fails on demand.
+struct Watched {
+    inner: demo::DemoCapturer,
+    events: CaptureLog,
+    fail: Arc<AtomicBool>,
+}
+
+impl Capturer for Watched {
+    fn size(&self) -> (u16, u16) {
+        self.inner.size()
+    }
+    fn next_frame(&mut self, timeout: Duration) -> std::io::Result<Option<Frame<'_>>> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the screen went away"));
+        }
+        self.inner.next_frame(timeout)
+    }
+    fn session_started(&mut self) {
+        self.events.lock().unwrap().push("started");
+    }
+    fn session_ended(&mut self) {
+        self.events.lock().unwrap().push("ended");
+    }
+}
+
 struct TestHost {
     port: u16,
     fingerprint: String,
     log: Arc<Mutex<Vec<Rec>>>,
+    capture: CaptureLog,
+    /// Makes the capturer fail its next frame.
+    fail_capture: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     dir: PathBuf,
@@ -114,6 +145,13 @@ fn start_host(name: &str) -> TestHost {
         log: log.clone(),
         demo: demo_input,
     };
+    let capture = CaptureLog::default();
+    let fail_capture = Arc::new(AtomicBool::new(false));
+    let capturer = Watched {
+        inner: capturer,
+        events: capture.clone(),
+        fail: fail_capture.clone(),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
@@ -130,6 +168,8 @@ fn start_host(name: &str) -> TestHost {
         port,
         fingerprint: id.fingerprint(),
         log,
+        capture,
+        fail_capture,
         stop,
         thread: Some(thread),
         dir,
@@ -329,6 +369,113 @@ fn the_sink_is_told_when_each_session_starts() {
         *host.log.lock().unwrap(),
         [Rec::SessionStarted, Rec::SessionStarted]
     );
+}
+
+/// Polls the capturer's log until it holds `want` or the deadline.
+fn wait_for_capture_log(log: &CaptureLog, want: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while *log.lock().unwrap() != want {
+        assert!(
+            Instant::now() < deadline,
+            "the capturer heard {:?}, not {want:?}",
+            log.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The capturer hears of every activated session once and of its end once,
+/// and of nothing for a logon that was refused.
+#[test]
+fn the_capturer_is_told_when_each_session_starts_and_ends() {
+    let host = start_host("capture-sessions");
+    for round in 1..=2 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut client = loop {
+            match Client::connect(&client_config(&host, PASSWORD)) {
+                Ok(c) => break c,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "round {round} refused: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        poll_until(&mut client, "activation", Client::is_active);
+        let started = ["started", "ended"].repeat(round - 1);
+        let running: Vec<&str> = started.iter().copied().chain(["started"]).collect();
+        wait_for_capture_log(&host.capture, &running);
+        client.disconnect();
+        let done: Vec<&str> = started
+            .iter()
+            .copied()
+            .chain(["started", "ended"])
+            .collect();
+        wait_for_capture_log(&host.capture, &done);
+        // A refused logon in between is no session.
+        let _ = Client::connect(&client_config(&host, "not the password"));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        *host.capture.lock().unwrap(),
+        ["started", "ended", "started", "ended"]
+    );
+}
+
+/// The session ends for the capturer on every way out: the capture fails,
+/// the connection drops without a goodbye, the host stops.
+#[test]
+fn the_capturer_hears_the_end_of_a_session_that_fails_or_is_cut() {
+    let host = start_host("capture-ends");
+
+    // The capture itself fails.
+    let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+    poll_until(&mut client, "activation", Client::is_active);
+    wait_for_capture_log(&host.capture, &["started"]);
+    host.fail_capture.store(true, Ordering::Relaxed);
+    wait_for_capture_log(&host.capture, &["started", "ended"]);
+    drop(client);
+    host.fail_capture.store(false, Ordering::Relaxed);
+
+    // The connection drops with no goodbye.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match Client::connect(&client_config(&host, PASSWORD)) {
+            Ok(c) => break c,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "second client refused: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    poll_until(&mut client, "activation", Client::is_active);
+    wait_for_capture_log(&host.capture, &["started", "ended", "started"]);
+    drop(client);
+    wait_for_capture_log(&host.capture, &["started", "ended", "started", "ended"]);
+
+    // The host stops while a client is connected: the end is there by the
+    // time the host thread has been joined.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match Client::connect(&client_config(&host, PASSWORD)) {
+            Ok(c) => break c,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "third client refused: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    poll_until(&mut client, "activation", Client::is_active);
+    wait_for_capture_log(
+        &host.capture,
+        &["started", "ended", "started", "ended", "started"],
+    );
+    let capture = host.capture.clone();
+    drop(host);
+    assert_eq!(
+        *capture.lock().unwrap(),
+        ["started", "ended", "started", "ended", "started", "ended"]
+    );
+    drop(client);
 }
 
 #[test]

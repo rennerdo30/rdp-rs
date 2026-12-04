@@ -128,10 +128,33 @@ rectangles; the first frame covers everything.
   new picture meanwhile, takes the first frame after the restart as
   wholly changed, re-reads the display geometry for the input mapping, and
   reports an error (which ends the session) only after 30 s without
-  success. A restart attempt runs on the session thread and holds up input
-  and frames for at most 4 s (2 s for the display list, 2 s for the start;
-  the dead stream is stopped on a separate thread and a start that fails or
-  times out is stopped there too); at the first start the limit is 5 s each. The picture keeps the size the session started with: after a
+  success while a client's session is active (the outage window starts
+  afresh at every session start; a host without a client never gives up).
+  A restart attempt runs on the session thread and holds up input
+  and frames for at most 7 s (2 s for the display list, 2 s for the start,
+  and up to 3 s of waiting for a display that was just woken; the dead
+  stream is stopped on a separate thread and a start that fails or times
+  out is stopped there too); at the first start the limit is 5 s each.
+  A sleeping display and a locked screen are the normal state of a Mac
+  nobody sits at, and ScreenCaptureKit lists no display then. Before every
+  start attempt that finds the display asleep (`CGDisplayIsAsleep`), or
+  no display listed, the capturer declares user activity to the power
+  manager (`IOPMAssertionDeclareUserActivity`, `kIOPMUserActiveLocal`: a
+  power-management call, not an input event) and repeats the lookup in
+  250 ms steps for up to 3 s. The picture size comes from Quartz
+  (`CGDisplayBounds` and the display mode), which knows the display while
+  it sleeps (measured on a locked, sleeping MacBook: 3024x1964 pixels,
+  1512x982 points), so `ScreenCaptureKitCapturer::new` does not fail
+  because of a sleeping display: if no stream can start it begins with
+  none, in the outage state, and `next_frame` retries. Only a missing
+  Screen Recording grant (checked in `backend()`) or a Mac with no display
+  at all (lid closed without an external display, not tested) refuses to
+  start. While a session is active the capturer holds a
+  `PreventUserIdleDisplaySleep` assertion ("Remora Host session"): the host
+  core calls the new `Capturer::session_started` when a session becomes
+  active and `Capturer::session_ended` at every session end (client left,
+  error, host stop; once per started session, tested end to end), where the
+  keys the client held are released. The picture keeps the size the session started with: after a
   display resize the new display is scaled into the old size, and a client
   reconnects to get the new size (desktop resize is on the roadmap);
   Quartz events for input (`CGEventPost` at the HID tap from one HID system
@@ -145,8 +168,11 @@ rectangles; the first frame covers everything.
   `picture.rs`, `outage.rs`) are compiled and tested on every platform. It
   needs Screen Recording (the host refuses to start without it) and Accessibility (the
   host starts without it, says so, and input is dropped until it is granted).
-  Main display only; no login window or lock screen (the host runs in the
-  user's session); no cursor shape; not a LaunchAgent yet.
+  Main display only; input does not reach the login window or lock screen
+  (the host runs in the user's session; a later issue), although the
+  picture of a locked screen arrives once the display is woken (frames
+  were measured on a locked Mac; the lock window's look in the client has
+  not been checked); no cursor shape; not a LaunchAgent yet.
 - Linux: an error that says the platform is not supported yet.
 
 ## Security model

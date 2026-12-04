@@ -23,7 +23,11 @@
 //!
 //! A stream that ScreenCaptureKit stops with an error (the display sleeps
 //! or is reconfigured, a permission changes) is restarted by the capturer;
-//! see [`ScreenCaptureKitCapturer`] and [`Outage`]. The session's picture
+//! see [`ScreenCaptureKitCapturer`] and [`Outage`]. A Mac nobody sits at
+//! has a sleeping display and often a locked screen, and ScreenCaptureKit
+//! lists no display then: the capturer wakes the display with an IOKit
+//! user-activity assertion (see `sys`) before every start attempt that
+//! finds it asleep, and starts without a stream if none can start yet. The session's picture
 //! size cannot change (RDP has no resize here yet), so a display that
 //! changed size is scaled into the old size until the client reconnects.
 //!
@@ -61,8 +65,9 @@ use objc2_screen_capture_kit::{
 };
 
 use super::map::{self, DisplayMap, SharedMap};
-use super::outage::{GIVE_UP_AFTER, Outage, Step};
+use super::outage::{GIVE_UP_AFTER, Outage, Step, wake_pause};
 use super::picture::Picture;
+use super::sys;
 use crate::backend::{Capturer, Frame, Rect};
 use crate::info;
 
@@ -85,8 +90,17 @@ const SYSTEM_TIMEOUT: Duration = Duration::from_secs(5);
 /// The same while restarting: the session loop waits for it in `next_frame`
 /// (twice per attempt: the shareable content, then the start), so an
 /// unresponsive system stalls the loop for at most twice this, 4 s, per
-/// attempt; the old stream is stopped on a reaper thread and adds nothing.
+/// attempt, plus the wait for a display that was woken (at most
+/// [`WAKE_WAIT`](super::outage::WAKE_WAIT), 3 s, in front of both calls): 7 s. The old stream is
+/// stopped on a reaper thread and adds nothing.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the power manager shows for the assertion that keeps the display
+/// awake during a session (`pmset -g assertions`).
+const SESSION_REASON: &str = "Remora Host session";
+
+/// The same for the user-activity declaration that wakes the display.
+const WAKE_REASON: &str = "Remora Host wakes the display";
 
 /// The frames after the first this many get their geometry traced (`-v`).
 const TRACED_FRAMES: u32 = 3;
@@ -316,7 +330,9 @@ fn display_info() -> io::Result<DisplayInfo> {
     let id = CGMainDisplayID();
     let bounds = CGDisplayBounds(id);
     if !(bounds.size.width >= 1.0 && bounds.size.height >= 1.0) {
-        return Err(io::Error::other("the main display has no size"));
+        return Err(io::Error::other(
+            "the main display has no size: no display is online (the lid of a MacBook without an external display is closed, or the display is unplugged)",
+        ));
     }
     let mode = CGDisplayCopyDisplayMode(id);
     let pixel_width = CGDisplayMode::pixel_width(mode.as_deref());
@@ -339,8 +355,18 @@ fn display_info() -> io::Result<DisplayInfo> {
     })
 }
 
-/// The main display as ScreenCaptureKit knows it, asked synchronously.
+/// The main display as ScreenCaptureKit knows it, asked synchronously. A
+/// display that ScreenCaptureKit does not list (asleep, or the screen is
+/// locked) is [`io::ErrorKind::NotFound`]: it may appear once the display is
+/// awake, which the other errors do not suggest.
 fn shareable_display(id: u32, timeout: Duration) -> io::Result<Retained<SCDisplay>> {
+    /// Why the display is not there.
+    enum Lookup {
+        /// ScreenCaptureKit answered without it.
+        Missing(String),
+        /// ScreenCaptureKit gave an error.
+        Failed(String),
+    }
     let (tx, rx) = mpsc::channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -355,18 +381,18 @@ fn shareable_display(id: u32, timeout: Duration) -> io::Result<Retained<SCDispla
                     let ids: Vec<u32> = all.iter().map(|d| unsafe { d.displayID() }).collect();
                     match ids.iter().position(|&d| d == id) {
                         Some(i) => Ok(AssertSend(all[i].clone())),
-                        None if ids.is_empty() => Err(format!(
+                        None if ids.is_empty() => Err(Lookup::Missing(format!(
                             "it lists no displays at all (main display {id}): the display may be asleep or locked, or Screen Recording is granted to another program than the one that runs remora-host (a sandbox around it hides the displays too)"
-                        )),
-                        None => Err(format!(
+                        ))),
+                        None => Err(Lookup::Missing(format!(
                             "it lists displays {ids:?} but not the main display {id}"
-                        )),
+                        ))),
                     }
                 }
-                None => Err(match unsafe { error.as_ref() } {
+                None => Err(Lookup::Failed(match unsafe { error.as_ref() } {
                     Some(e) => e.localizedDescription().to_string(),
                     None => "no answer".to_string(),
-                }),
+                })),
             };
             let _ = tx.send(result);
         },
@@ -375,7 +401,11 @@ fn shareable_display(id: u32, timeout: Duration) -> io::Result<Retained<SCDispla
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
     match rx.recv_timeout(timeout) {
         Ok(Ok(display)) => Ok(display.0),
-        Ok(Err(why)) => Err(io::Error::other(format!(
+        Ok(Err(Lookup::Missing(why))) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ScreenCaptureKit cannot list the main display: {why}"),
+        )),
+        Ok(Err(Lookup::Failed(why))) => Err(io::Error::other(format!(
             "ScreenCaptureKit cannot list the displays: {why}"
         ))),
         Err(_) => Err(io::Error::new(
@@ -437,11 +467,13 @@ struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    /// Starts capturing display `id`, scaled to `size` pixels. The
-    /// asynchronous system calls get `timeout` each.
-    fn start(id: u32, size: (u16, u16), timeout: Duration) -> io::Result<Stream> {
-        let display = shareable_display(id, timeout)?;
-
+    /// Starts capturing `display`, scaled to `size` pixels. The start gets
+    /// `timeout`.
+    fn start(
+        display: Retained<SCDisplay>,
+        size: (u16, u16),
+        timeout: Duration,
+    ) -> io::Result<Stream> {
         // The whole display, no window excluded.
         let no_windows: Retained<NSArray<SCWindow>> = NSArray::new();
         // SAFETY: valid display and window array.
@@ -576,6 +608,56 @@ impl Drop for Stream {
     }
 }
 
+/// Says, once per outage (`first`), and otherwise only in the trace, that
+/// the display is being woken.
+fn wake_display(wake: &mut sys::UserActivity, first: bool) {
+    match wake.declare(WAKE_REASON) {
+        Ok(()) if first => info!(
+            "the display is asleep or the screen is locked: waking the display so that it can be captured"
+        ),
+        Ok(()) => rdp::trace!("waking the display again"),
+        Err(e) if first => info!("cannot wake the display: {e}"),
+        Err(e) => rdp::trace!("cannot wake the display: {e}"),
+    }
+}
+
+/// Starts a stream of display `id`. When the display is asleep, or
+/// ScreenCaptureKit lists no such display (a sleeping or locked Mac lists
+/// none), the display is woken first (once per call) and the lookup is
+/// repeated in short steps for [`WAKE_WAIT`](super::outage::WAKE_WAIT) before the attempt fails. The asynchronous system calls get `timeout`
+/// each; `first` is whether this is the first attempt of an outage (what the
+/// log says).
+fn start_waking(
+    wake: &mut sys::UserActivity,
+    id: u32,
+    size: (u16, u16),
+    timeout: Duration,
+    first: bool,
+) -> io::Result<Stream> {
+    let begun = Instant::now();
+    let mut woken = false;
+    if sys::main_display_asleep() {
+        wake_display(wake, first);
+        woken = true;
+    }
+    let display = loop {
+        match shareable_display(id, timeout) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !woken {
+                    wake_display(wake, first);
+                    woken = true;
+                }
+                let Some(pause) = wake_pause(begun.elapsed()) else {
+                    return Err(e);
+                };
+                std::thread::sleep(pause);
+            }
+            other => break other?,
+        }
+    };
+    Stream::start(display, size, timeout)
+}
+
 /// Captures the main display with ScreenCaptureKit.
 ///
 /// When ScreenCaptureKit stops the stream with an error (display sleep or
@@ -586,8 +668,19 @@ impl Drop for Stream {
 /// the display becomes: the RDP session cannot resize yet, so ScreenCaptureKit
 /// scales the new display into the old size, and a client reconnects to get
 /// the new one.
+///
+/// A Mac nobody sits at has a sleeping display and often a locked screen,
+/// and then ScreenCaptureKit lists no display. The capturer wakes the
+/// display (an IOKit user-activity assertion, no input event) before every
+/// start attempt that finds it asleep, and takes the picture size from
+/// Quartz, which knows the display while it sleeps. If the first stream
+/// cannot start, the capturer starts without one and begins in an outage:
+/// `next_frame` retries, and the 30 s limit counts only while a client's
+/// session is active. While a session is active the capturer holds a
+/// `PreventUserIdleDisplaySleep` assertion.
 pub struct ScreenCaptureKitCapturer {
-    stream: Stream,
+    /// None until the first stream could start.
+    stream: Option<Stream>,
     /// The capturer's own copy of the picture; [`Frame`]s borrow it.
     local: Vec<u8>,
     /// The picture size of the session, fixed at start.
@@ -597,19 +690,37 @@ pub struct ScreenCaptureKitCapturer {
     outage: Outage,
     /// The display size the log last said the session does not follow.
     said_size: Option<(u16, u16)>,
+    /// Wakes a sleeping display.
+    wake: sys::UserActivity,
+    /// Held while a client's session is active.
+    awake: Option<sys::DisplayStaysAwake>,
 }
 
 impl ScreenCaptureKitCapturer {
     /// Starts capturing the main display. Needs the Screen Recording
-    /// permission (the caller checks it first for a clear message).
+    /// permission (the caller checks it first for a clear message). A
+    /// display that sleeps, or a locked screen, is no reason to fail: see the
+    /// type's documentation.
     pub fn new() -> io::Result<ScreenCaptureKitCapturer> {
         let display = display_info()?;
         let size = display.size;
-        let stream = Stream::start(display.id, size, SYSTEM_TIMEOUT)?;
-        info!(
-            "capturing display {} at {}x{} pixels ({}x{} points)",
-            display.id, size.0, size.1, display.map.points.0, display.map.points.1
-        );
+        let mut wake = sys::UserActivity::default();
+        let stream = match start_waking(&mut wake, display.id, size, SYSTEM_TIMEOUT, true) {
+            Ok(stream) => {
+                info!(
+                    "capturing display {} at {}x{} pixels ({}x{} points)",
+                    display.id, size.0, size.1, display.map.points.0, display.map.points.1
+                );
+                Some(stream)
+            }
+            Err(e) => {
+                info!(
+                    "display {} ({}x{} pixels, {}x{} points) cannot be captured yet; the host starts anyway and keeps trying while a client is connected: {e}",
+                    display.id, size.0, size.1, display.map.points.0, display.map.points.1
+                );
+                None
+            }
+        };
         Ok(ScreenCaptureKitCapturer {
             local: vec![0; usize::from(size.0) * 4 * usize::from(size.1)],
             stream,
@@ -617,6 +728,8 @@ impl ScreenCaptureKitCapturer {
             map: SharedMap::new(display.map),
             outage: Outage::default(),
             said_size: None,
+            wake,
+            awake: None,
         })
     }
 
@@ -627,10 +740,17 @@ impl ScreenCaptureKitCapturer {
     }
 
     /// Starts a new stream of the main display as it is now, at the
-    /// session's picture size, and points the input mapping at it.
-    fn restart(&mut self) -> io::Result<()> {
+    /// session's picture size, and points the input mapping at it. `first`
+    /// is whether this is the first attempt of an outage.
+    fn restart(&mut self, first: bool) -> io::Result<()> {
         let display = display_info()?;
-        let stream = Stream::start(display.id, self.size, RESTART_TIMEOUT)?;
+        let stream = start_waking(
+            &mut self.wake,
+            display.id,
+            self.size,
+            RESTART_TIMEOUT,
+            first,
+        )?;
         if display.size != self.size && self.said_size != Some(display.size) {
             self.said_size = Some(display.size);
             info!(
@@ -650,19 +770,22 @@ impl ScreenCaptureKitCapturer {
         // The dead stream is stopped on a reaper thread: waiting for it
         // here would add up to SYSTEM_TIMEOUT to the stall of the session
         // loop.
-        std::mem::replace(&mut self.stream, stream).retire();
+        if let Some(old) = self.stream.replace(stream) {
+            old.retire();
+        }
         Ok(())
     }
 
-    /// The stream stopped with `why`: tries to start a new one, as often as
-    /// the back-off allows, waiting at most `timeout` when it does not.
-    /// Fails only when this has not worked for [`GIVE_UP_AFTER`].
+    /// There is no running stream (it stopped with `why`, or none could
+    /// start yet): tries to start a new one, as often as the back-off
+    /// allows, waiting at most `timeout` when it does not. Fails only when
+    /// this has not worked for [`GIVE_UP_AFTER`] of a client's session.
     fn recover(&mut self, why: &str, timeout: Duration) -> io::Result<()> {
         let now = Instant::now();
         self.outage.stopped(now);
         match self.outage.step(now) {
             Step::GiveUp => Err(io::Error::other(format!(
-                "screen capture stopped ({why}) and could not be restarted for {} s: is the display awake and Screen Recording still granted to this program? Reconnect to try again",
+                "screen capture is not running ({why}) and could not be restarted for {} s: is the display awake and Screen Recording still granted to this program? Reconnect to try again",
                 GIVE_UP_AFTER.as_secs()
             ))),
             Step::Wait(left) => {
@@ -670,16 +793,17 @@ impl ScreenCaptureKitCapturer {
                 Ok(())
             }
             Step::Attempt => {
-                match self.restart() {
+                let first = self.outage.attempts() <= 1;
+                match self.restart(first) {
                     Ok(()) => {
                         self.outage.restarted(Instant::now());
-                        info!("screen capture restarted");
+                        info!("screen capture started");
                     }
                     // Said once per outage; the retries are traced.
-                    Err(e) if self.outage.attempts() <= 1 => {
-                        info!("cannot restart the screen capture yet, retrying: {e}");
+                    Err(e) if first => {
+                        info!("cannot start the screen capture yet, retrying: {e}");
                     }
-                    Err(e) => rdp::trace!("screen capture restart failed again: {e}"),
+                    Err(e) => rdp::trace!("screen capture start failed again: {e}"),
                 }
                 Ok(())
             }
@@ -693,7 +817,13 @@ impl Capturer for ScreenCaptureKitCapturer {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<Frame<'_>>> {
-        let shared = self.stream.shared.clone();
+        let shared = match &self.stream {
+            Some(stream) => stream.shared.clone(),
+            None => {
+                self.recover("no stream has started yet", timeout)?;
+                return Ok(None);
+            }
+        };
         let mut st = shared.lock();
         if st.error.is_none() && !st.picture.has_damage() {
             st = shared
@@ -722,5 +852,25 @@ impl Capturer for ScreenCaptureKitCapturer {
             pixels: &self.local,
             damage,
         }))
+    }
+
+    fn session_started(&mut self) {
+        self.outage.session_started(Instant::now());
+        self.awake = match sys::DisplayStaysAwake::hold(SESSION_REASON) {
+            Ok(held) => Some(held),
+            Err(e) => {
+                info!("cannot keep the display awake for the session: {e}");
+                None
+            }
+        };
+        if sys::main_display_asleep() {
+            wake_display(&mut self.wake, true);
+        }
+    }
+
+    fn session_ended(&mut self) {
+        self.outage.session_ended();
+        // Releases the assertion: the display may sleep again.
+        self.awake = None;
     }
 }
