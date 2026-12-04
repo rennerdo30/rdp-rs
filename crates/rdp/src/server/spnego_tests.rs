@@ -321,7 +321,8 @@ fn damaged_spnego_offers_are_errors_never_panics() {
     other_oid[9] ^= 0x01; // the SPNEGO OID's last byte
     assert!(attempt(&other_oid).is_err());
     // Too many mechanisms, and too long a token.
-    let many = vec![KERBEROS_OID; 17];
+    let mut many = vec![KERBEROS_OID; 16];
+    many.push(NTLM_OID); // NTLM is there, but past the sixteenth
     assert!(attempt(&encode_init(&many, None, None)).is_err());
     let mut huge = good.clone();
     huge.resize(20 * 1024, 0);
@@ -403,7 +404,7 @@ fn an_unusable_first_token_is_summarised_and_answered_with_an_error_code() {
             Some(bytes) => {
                 assert!(expects_reply, "version {version}");
                 let r = TsRequest::decode(&bytes).unwrap();
-                assert_eq!(r.error_code, Some(SEC_E_INVALID_TOKEN));
+                assert_eq!(r.error_code, Some(0x8009_0308)); // SEC_E_INVALID_TOKEN
                 assert_eq!(r.version, version);
                 assert!(r.nego_token.is_none());
             }
