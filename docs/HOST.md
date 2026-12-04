@@ -11,7 +11,7 @@ and its security model for users: `crates/remora-host/README.md`.
 | Protocol | `crates/rdp/src/server/` | Server side of MS-RDPBCGR, sans-IO, next to the client in the same crate and reusing its encoders and parsers |
 | Transport | `rdp::server::transport` | TCP, the TLS upgrade (rustls as server), PDU framing; a reader thread, so no socket read timeouts |
 | Core | `crates/remora-host/src/host.rs`, `tiles.rs` | Accept loop, one session at a time, logon check, frame pacing, damage tiles, input delivery |
-| Identity | `auth.rs`, `cert.rs`, `paths.rs` | Argon2id password hash, rate limit, self-signed certificate with a protected key, data directory |
+| Identity | `auth.rs`, `cert.rs`, `paths.rs` | Argon2id password hash, the password's NT hash for NLA (protected like the key), rate limit, self-signed certificate with a protected key, data directory |
 | Backends | `backend/` | `Capturer`, `InputSink`, `Authenticator`; demo, Windows, macOS, unsupported (Linux) |
 
 ### Protocol module (`rdp::server`)
@@ -33,7 +33,40 @@ and its security model for users: `crates/remora-host/README.md`.
 - `session`: the state machine. It is fed one complete PDU at a time and
   queues the PDUs to send; it reports `Logon`, `Active`, `Input`, `Refresh`,
   `Output` (Suppress Output) and `Closed`. The host decides the logon.
-- `transport`: `ServerTransport` and `tls_config`.
+- `transport`: `ServerTransport` and `tls_config`; `read_der` frames the
+  CredSSP TSRequests (a SEQUENCE of at most 64 KiB).
+- `ntlm` (RDP-95): NTLMv2 as the server (MS-NLMP 3.2): parse the NEGOTIATE
+  (2.2.1.1), build the CHALLENGE (2.2.1.2: random server challenge, target
+  name and information with the NetBIOS and DNS names and a timestamp,
+  extended session security, key exchange, 128-bit, sign and seal, version),
+  verify the AUTHENTICATE (2.2.1.3, 3.2.5.1.2) from the stored NT hash:
+  NTOWFv2 = HMAC_MD5(NT hash, UTF-16LE(UPPER(user) + domain)), the
+  NtProofStr compared in constant time, the session base key, the exported
+  key (RC4 under it with key exchange), the MIC; then sealing and signing
+  (3.4) for CredSSP. It refuses LM and NTLMv1 responses, anonymous logons,
+  responses shorter than an NTLMv2_RESPONSE, messages without a MIC,
+  oversized fields and any exchange out of order. The user name is
+  upper-cased by NTOWFv2, the domain is hashed as sent. The host has one
+  password, so any user name is accepted; the user and domain the client
+  proved it under are reported.
+- `credssp` (RDP-95): CredSSP as the server (MS-CSSP 3.1.5, 2.2.1), sans-IO.
+  TSRequest versions 2 to 6 (the lower of the client's and 6); negoTokens
+  carry NTLM; pubKeyAuth is opened by the NTLM context and must be the
+  binding of the certificate's subjectPublicKey: versions 5 and 6 the
+  SHA-256 of "CredSSP Client-To-Server Binding Hash\0", the client's 32-byte
+  nonce and the key, versions 2 to 4 the key; the reply is the
+  "Server-To-Client" hash, or the key with its first byte incremented. A
+  failure after the password was tried is a refusal with errorCode
+  STATUS_LOGON_FAILURE (versions 3 and later), which the host delays. authInfo is
+  the sealed TSCredentials (2.2.1.2, password credentials only); the
+  delegated user, domain and password are returned to the caller, the
+  password in a wiped buffer. `early_user_authorization_result` is the
+  Early User Authorization Result PDU (MS-RDPBCGR 2.2.10.2).
+- Negotiation (`connect::select_protocol_nla`): with NLA available
+  PROTOCOL_HYBRID_EX when offered, else PROTOCOL_HYBRID, else TLS if
+  offered; a client that offers only CredSSP to a host without NLA gets
+  SSL_REQUIRED_BY_SERVER (2.2.1.2.2: "if only CredSSP was requested then the
+  server only supports TLS").
 
 Every encoder is tested against the client's own parser in the same crate
 (and against the spec's example bytes where it has them), so the two halves
@@ -41,10 +74,24 @@ cannot drift apart silently.
 
 ### Connection sequence (server view)
 
-1. X.224: PROTOCOL_SSL when the client offers it, else RDP_NEG_FAILURE
-   SSL_REQUIRED_BY_SERVER and close. NLA is not implemented, so a client that
-   offers HYBRID next to SSL gets SSL.
+1. X.224: when the host has NLA (an NLA identity and the NT hash of the
+   password) and the client offers PROTOCOL_HYBRID_EX or PROTOCOL_HYBRID, the
+   best of them; else PROTOCOL_SSL when offered; else RDP_NEG_FAILURE
+   SSL_REQUIRED_BY_SERVER and close. A host without the NT hash (a data
+   directory from before NLA) logs that, and serves a client that offers
+   HYBRID next to SSL over TLS.
 2. TLS handshake with the host certificate.
+2a. With HYBRID or HYBRID_EX: CredSSP (MS-RDPBCGR 5.4.5.2, MS-CSSP) inside
+   TLS, before any MCS PDU: the client's NTLM NEGOTIATE, the host's
+   CHALLENGE, then AUTHENTICATE with pubKeyAuth, the host's binding, and the
+   delegated credentials. A wrong password, a wrong binding or a damaged
+   message is answered (after the rate limiter's delay) with a TSRequest
+   errorCode STATUS_LOGON_FAILURE and the connection closes; each such
+   failure counts in the limiter exactly like a wrong Client Info password.
+   With HYBRID_EX the Early User Authorization Result PDU (AUTHZ_SUCCESS)
+   follows. The CredSSP user is then logged on: the Client Info PDU's
+   password, which mstsc leaves empty, is not checked again. The log says
+   "(NLA)" or "(TLS)" per logon.
 3. MCS Connect Initial; the response's server data: core (echoing the
    client's requested protocols), security (ENCRYPTION_METHOD_NONE and
    ENCRYPTION_LEVEL_NONE: TLS protects the connection), network (I/O channel
@@ -53,7 +100,9 @@ cannot drift apart silently.
    behaviour every client accepts.
 4. Erect Domain, Attach User (user channel after the static channels, as
    Windows numbers them), Channel Joins (unknown channels refused).
-5. Client Info: the credentials go to the `Authenticator`. Accepted: the
+5. Client Info: over TLS alone the credentials go to the `Authenticator`
+   (after a correct password the authenticator may learn the NT hash, see
+   the security model); over NLA nothing is checked again. Accepted: the
    licensing "valid client" message and Demand Active. Refused: Set Error
    Info ERRINFO_SERVER_DENIED_CONNECTION, the ultimatum, close.
 6. Demand Active with General (fast-path output, refresh rect, suppress
@@ -101,6 +150,8 @@ trait InputSink: Send {
 }
 trait Authenticator: Send + Sync {
     fn check(&self, user: &str, domain: &str, password: &str) -> bool;
+    fn nt_hash(&self) -> Option<NtHash> { None }       // None: no NLA
+    fn password_accepted(&self, password: &str) {}      // TLS logon proved it
 }
 ```
 
@@ -177,14 +228,37 @@ rectangles; the first frame covers everything.
 
 ## Security model
 
-TLS only; the password inside TLS in the Client Info PDU (no NLA yet), so the
-client must check the certificate fingerprint (Remora asks on first connect).
-The password is stored as an Argon2id hash; checks use Argon2's constant-time
-comparison; failures are delayed per address (doubling, up to 30 s) and an
-address is refused after 5 failures in a minute. The TLS key is DPAPI-wrapped
-on Windows and a 0600 file elsewhere. The password is never logged; its
-parsed copy is wiped when the Client Info has been checked (the received TLS
-buffers are not).
+TLS always; on top of it NLA (CredSSP with NTLMv2) when the NT hash is
+stored, or else the password inside TLS in the Client Info PDU, so a client
+without NLA must check the certificate fingerprint (Remora asks on first
+connect). With NLA the password never reaches the host: NTLM proves it, and
+CredSSP binds that proof to the certificate's public key, so a man in the
+middle with another certificate fails (no password, no binding). The
+password is stored as an Argon2id hash (Client Info logons use Argon2's
+constant-time comparison) and as its NT hash (MD4 of the UTF-16LE password,
+`password.nt`). **The NT hash is password-equivalent for NTLM**: whoever
+reads it can log on over NLA without the password, and it is as strong as
+an unsalted MD4: protect it like the key. It is wrapped exactly as the TLS
+key is (DPAPI in user scope on Windows, a 0600 file in a 0700 directory
+elsewhere), wiped from memory where it is handled temporarily (the running
+host keeps it while NLA is on), and removed first when `set-password`
+changes the password, so a failed write leaves NLA off, never answering for
+the old password. NTLM checks use constant-time comparison. Failures (a
+wrong Client Info password and a refused NLA logon alike) are delayed per
+address (doubling, up to 30 s) before they are answered and an address is
+refused after 5 failures in a minute. The TLS key is DPAPI-wrapped on
+Windows and a 0600 file elsewhere. The password is never logged, nor the NT
+hash, NTLM and CredSSP tokens, session keys or the delegated credentials;
+the parsed Client Info password and the delegated password are wiped after
+use (the received TLS buffers are not).
+
+Migration: a data directory with only the Argon2id hash starts with NLA
+off, logs once at start that `remora-host set-password` must be run again,
+and serves TLS clients as before. A TLS logon with the correct password then
+derives the NT hash and stores it (protected as above), after which NLA is
+on without a restart. The NTLM exchange needs NTLMv2, extended session
+security, Unicode, a 128-bit key, sealing and the MIC: older clients are not
+served over NLA (they can use TLS).
 
 ## Tests
 
@@ -196,7 +270,20 @@ buffers are not).
   `client_sees_the_desktop_and_its_input_arrives` (pixel-exact first frame,
   keyboard, Unicode, mouse, both wheels, live updates, a second client
   refused), `wrong_password_is_refused_without_a_picture`,
-  `client_without_tls_is_refused`.
+  `client_without_tls_is_refused`; and for NLA (RDP-95) logon with picture
+  and input over HYBRID_EX, a logon whose Client Info password is empty (as
+  mstsc's), a wrong NLA password refused after the limiter's delay and
+  counted by it, a TLS-only client with the Client Info password on an NLA
+  host, a host without the NT hash serving an NLA-offering client over TLS
+  and learning the hash, and garbage where the first TSRequest belongs.
+- `rdp::server::ntlm` and `credssp` unit tests: the MS-NLMP 4.2.4 NTLMv2
+  vectors verified from the NT hash, the crate's own NTLM and CredSSP
+  clients against the server, every TSRequest version, and the refusals a
+  server must never get wrong (empty, short and NTLMv1 responses, zero
+  NtProofStr, wrong password, user and domain casing, anonymous, a changed
+  MIC, a changed pubKeyAuth or authInfo at every byte, a binding to another
+  key, wrong or missing nonces, replays, garbled and oversized
+  TSRequests).
 - The Windows and macOS capture and input code is compiled and its pure
   mapping logic is tested; it never runs in tests (it would show the screen
   and type into the desktop of the machine running them).
@@ -204,9 +291,10 @@ buffers are not).
 ## Roadmap
 
 1. NLA with the host's own credentials (CredSSP with NTLM as the server, as
-   GNOME Remote Desktop does), so the password never reaches the host in
-   the clear and mstsc's NLA requirement is met. Optionally Windows accounts
-   through SSPI.
+   GNOME Remote Desktop does): done (RDP-95); the password never reaches the
+   host in the clear. Not tried against mstsc itself yet: if mstsc wraps its
+   NTLM tokens in SPNEGO the host says so and a SPNEGO layer is next.
+   Still open: Windows accounts through SSPI, Kerberos.
 2. The graphics pipeline (MS-RDPEGFX) with H.264 (Media Foundation, VA-API,
    VideoToolbox) or a lossless codec; until then a compressed bitmap codec
    (planar or interleaved RLE) to cut bandwidth.

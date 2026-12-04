@@ -3,17 +3,20 @@
 An RDP server written from the Microsoft Open Specifications, on the `rdp`
 crate's server module. Remora (or our `rdp` client) connects to it and sees
 the machine's desktop, with keyboard and mouse. This is the bare minimum
-version: no NLA, no clipboard, no audio, one monitor, one client at a time.
+version: no clipboard, no audio, one monitor, one client at a time.
 
 ## What works
 
-- TLS only (PROTOCOL_SSL), with a self-signed certificate made on first run.
-  A client that offers no TLS is refused (SSL_REQUIRED_BY_SERVER); plaintext
-  and legacy RDP security are never used. A client that offers NLA (CredSSP)
-  next to TLS, as Remora and mstsc do, gets TLS.
-- The host's own password (any user name), checked against an Argon2id hash.
-  Wrong passwords are answered after a delay that doubles per failure (1 s up
-  to 30 s), and after 5 failures in a minute the address is refused for the
+- TLS with a self-signed certificate made on first run, and on top of it
+  NLA (CredSSP with NTLMv2) for clients that offer it, as mstsc and Remora
+  do. A client that offers no TLS is refused (SSL_REQUIRED_BY_SERVER);
+  plaintext and legacy RDP security are never used. A client that offers
+  only TLS signs in with the password in the Client Info PDU, inside TLS.
+- The host's own password (any user name). Over NLA the password never
+  reaches the host: NTLM proves it against the password's NT hash. Over
+  TLS alone it is checked against an Argon2id hash. Wrong passwords (NLA
+  or not) are answered after a delay that doubles per failure (1 s up to
+  30 s), and after 5 failures in a minute the address is refused for the
   rest of that minute.
 - The desktop as uncompressed 32 bpp fast-path bitmap updates of the 64 x 64
   tiles that changed, at most 30 per second; Refresh Rect and Suppress Output.
@@ -33,8 +36,8 @@ remora-host set-password
 remora-host run --demo --bind 127.0.0.1
 ```
 
-`run` prints the certificate fingerprint. Connect with Remora to
-`127.0.0.1:3390` (any user name, the host password) and compare the
+`run` prints the certificate fingerprint and whether NLA is on. Connect with
+Remora to `127.0.0.1:3390` (any user name, the host password) and compare the
 fingerprint Remora shows with the printed one. You see moving bars and a
 seconds counter; your input appears in the picture: a crosshair at the mouse,
 the last scancode (green while held), the last typed character as hex and a
@@ -126,12 +129,24 @@ keyboards). Nothing here runs as a LaunchAgent or daemon yet.
 
 ## Security model
 
-- TLS protects everything after the X.224 negotiation. Without NLA the
-  password travels inside TLS in the Client Info PDU, so check the
-  fingerprint on first connect: a man in the middle with another certificate
-  would otherwise learn the password.
-- The password is stored only as an Argon2id hash (64 MiB, 3 passes) in
-  `password.argon2`; it is never logged.
+- TLS protects everything after the X.224 negotiation. With NLA the password
+  never travels: NTLM proves it, and CredSSP ties the proof to the
+  certificate's public key, so a man in the middle with another certificate
+  cannot log on or learn the password. A client without NLA sends the
+  password inside TLS in the Client Info PDU, so check the fingerprint on
+  first connect: a man in the middle with another certificate would
+  otherwise learn the password.
+- The password is stored as an Argon2id hash (64 MiB, 3 passes) in
+  `password.argon2` and as its NT hash in `password.nt` (needed to check an
+  NTLM proof); the password itself is never stored or logged. **The NT hash
+  is password-equivalent for NTLM**: whoever can read it can log on to the
+  host over NLA without knowing the password, and it is only an unsalted MD4,
+  so keep the data directory private. It is protected exactly like the TLS
+  key below (DPAPI on Windows, a 0600 file elsewhere).
+- Upgrading from a version without NLA: run `remora-host set-password` again.
+  Until then the host starts with NLA off, says so once, and serves TLS
+  clients as before; a TLS sign-in with the right password also stores the
+  NT hash, which turns NLA on without a restart.
 - The private key is `host-key.bin`: DPAPI-protected (user scope) on Windows,
   a 0600 file in a 0700 directory elsewhere. A key that cannot be read is
   kept as `host-key.bin.old` and a new identity is made (the fingerprint
@@ -142,12 +157,19 @@ keyboards). Nothing here runs as a LaunchAgent or daemon yet.
 - One client at a time: a second connection is closed at once while a session
   is active (refusing is safer than taking over a session without a prompt).
 
-## What mstsc does
+## Connecting with mstsc (Windows Remote Desktop Connection)
 
-mstsc offers TLS and NLA, so it gets TLS and then asks for credentials it
-puts into the Client Info PDU; it warns about the self-signed certificate
-first. If mstsc is set to require NLA (or `enablecredsspsupport` and
-"authentication level" settings force it), it refuses a server without NLA.
-mstsc has not been tried against the host yet.
+Run `remora-host set-password` once (again after upgrading from a version
+without NLA), then `remora-host run`; its first lines say "NLA is on". In
+mstsc enter `<machine>:3390` as the computer, and any user name. mstsc warns
+about the self-signed certificate (the host prints its SHA-256 fingerprint
+when it starts); accept it for a machine you trust. mstsc then asks for the
+password: the host password. There is no logon screen of the shared machine
+to go through: the NLA sign-in is the logon.
+
+mstsc has not been tried against the host yet; Remora's own client, which
+does NLA the same way, connects. If mstsc is refused, read the host's log
+first (`-v` adds protocol traces): a line saying the client wrapped NTLM in
+SPNEGO means mstsc needs a SPNEGO layer that is not built yet.
 
 See `docs/HOST.md` for the architecture and the roadmap.
