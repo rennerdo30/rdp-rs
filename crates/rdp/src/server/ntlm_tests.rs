@@ -142,8 +142,8 @@ fn the_challenge_message_is_well_formed() {
         NEGOTIATE_KEY_EXCH,
         NEGOTIATE_SEAL,
         NEGOTIATE_SIGN,
-        NEGOTIATE_TARGET_INFO,
-        TARGET_TYPE_SERVER,
+        0x0080_0000, // NTLMSSP_NEGOTIATE_TARGET_INFO (MS-NLMP 2.2.2.5)
+        0x0002_0000, // NTLMSSP_TARGET_TYPE_SERVER
         NEGOTIATE_VERSION,
     ] {
         assert_eq!(flags & f, f, "flag {f:#x}");
@@ -634,9 +634,9 @@ fn a_spnego_wrapped_token_is_named_as_such() {
 #[test]
 fn server_names_are_bounded() {
     let n = ServerNames::for_host(&"h".repeat(200));
-    assert_eq!(n.nb_computer.chars().count(), MAX_NAME_CHARS);
-    assert_eq!(n.dns_computer, "h".repeat(MAX_NAME_CHARS));
-    assert_eq!(n.nb_domain, "H".repeat(MAX_NAME_CHARS));
+    assert_eq!(n.nb_computer.chars().count(), 63);
+    assert_eq!(n.dns_computer, "h".repeat(63));
+    assert_eq!(n.nb_domain, "H".repeat(63));
     // Empty names are left out of the target info instead of sent empty.
     let pairs = ServerNames {
         nb_computer: "A".into(),
