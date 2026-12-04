@@ -74,7 +74,10 @@ tick asks the capturer for a frame (no wait), copies the damaged 64 x 64
 cells into its shadow copy and sends only the cells whose pixels changed,
 plus any area the client asked for again. Nothing is sent while Suppress
 Output is in force. Input goes to the `InputSink` as it arrives; a button
-event at a new position moves the pointer first. The keys and buttons a
+event at a new position moves the pointer first. The sink is told when a
+session becomes active (`session_started`, before any input), so that it can
+drop what the previous client left (the macOS sink takes the real pointer
+position again for the first move). The keys and buttons a
 client still holds when its session ends (it leaves, the connection breaks,
 an error) are released through the sink, on every backend. A second client
 is closed at once while a session runs; an address with too many wrong
@@ -94,6 +97,7 @@ trait InputSink: Send {
     fn button(&mut self, b: Button, down: bool);
     fn wheel(&mut self, delta: i16, horizontal: bool);
     fn sync(&mut self, toggles: Toggles);
+    fn session_started(&mut self) {} // default: nothing
 }
 trait Authenticator: Send + Sync {
     fn check(&self, user: &str, domain: &str, password: &str) -> bool;
@@ -124,7 +128,10 @@ rectangles; the first frame covers everything.
   new picture meanwhile, takes the first frame after the restart as
   wholly changed, re-reads the display geometry for the input mapping, and
   reports an error (which ends the session) only after 30 s without
-  success. The picture keeps the size the session started with: after a
+  success. A restart attempt runs on the session thread and holds up input
+  and frames for at most 4 s (2 s for the display list, 2 s for the start;
+  the dead stream is stopped on a separate thread and a start that fails or
+  times out is stopped there too); at the first start the limit is 5 s each. The picture keeps the size the session started with: after a
   display resize the new display is scaled into the old size, and a client
   reconnects to get the new size (desktop resize is on the roadmap);
   Quartz events for input (`CGEventPost` at the HID tap from one HID system

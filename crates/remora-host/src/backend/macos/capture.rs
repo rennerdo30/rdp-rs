@@ -82,8 +82,10 @@ const QUEUE_DEPTH: isize = 4;
 /// How long the asynchronous start-up calls may take.
 const SYSTEM_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The same while restarting: the session loop waits in `next_frame` for
-/// it, so an unresponsive system must not stall the client for long.
+/// The same while restarting: the session loop waits for it in `next_frame`
+/// (twice per attempt: the shareable content, then the start), so an
+/// unresponsive system stalls the loop for at most twice this, 4 s, per
+/// attempt; the old stream is stopped on a reaper thread and adds nothing.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The frames after the first this many get their geometry traced (`-v`).
@@ -407,11 +409,18 @@ fn wait_completion(
 /// callbacks fill. Every stream has its own [`Shared`]: a restarted capture
 /// starts from a fresh picture (so its first frame is full damage) and a
 /// late callback of the dead stream cannot touch it.
+///
+/// Dropping a stream stops it and waits for the answer (up to
+/// [`SYSTEM_TIMEOUT`]); a caller that must not wait uses [`Stream::retire`].
 struct Stream {
     stream: Retained<SCStream>,
     handler: Retained<StreamHandler>,
     _queue: DispatchRetained<DispatchQueue>,
     shared: Arc<Shared>,
+    /// True once ScreenCaptureKit confirmed the start. Only for the log: a
+    /// stream that never started has nothing worth reporting when its stop
+    /// is refused.
+    started: bool,
 }
 
 // SAFETY: SCStream is documented as thread safe (its methods may be called
@@ -484,17 +493,53 @@ impl Stream {
                 e.localizedDescription()
             ))
         })?;
-        wait_completion("cannot start the screen capture", timeout, |block| {
-            // SAFETY: the block is kept alive by the caller until it is
-            // answered or the wait ends.
-            unsafe { stream.startCaptureWithCompletionHandler(Some(block)) }
-        })?;
-        Ok(Stream {
+        // From here on the stream is an owned `Stream`, so that whatever
+        // happens to the wait below (an error, or a timeout of a start that
+        // completes late) it is stopped by `retire`/`Drop` and cannot keep
+        // capturing (the recording indicator, CPU) with nobody holding it.
+        // A stop issued while the start is still pending is the best that
+        // can be done about a late start; it is not testable without a
+        // system that answers that slowly.
+        let mut stream = Stream {
             stream,
             handler,
             _queue: queue,
             shared,
-        })
+            started: false,
+        };
+        let started = wait_completion("cannot start the screen capture", timeout, |block| {
+            // SAFETY: the block is kept alive by the caller until it is
+            // answered or the wait ends.
+            unsafe { stream.stream.startCaptureWithCompletionHandler(Some(block)) }
+        });
+        match started {
+            Ok(()) => {
+                stream.started = true;
+                Ok(stream)
+            }
+            Err(e) => {
+                stream.retire();
+                Err(e)
+            }
+        }
+    }
+
+    /// Stops and drops the stream without making the caller wait for
+    /// ScreenCaptureKit: the stop (up to [`SYSTEM_TIMEOUT`]) runs on a
+    /// short-lived thread. The session loop calls this for a dead stream it
+    /// replaces, and for a start that failed, so that neither stalls frames
+    /// and input.
+    fn retire(self) {
+        let spawned = std::thread::Builder::new()
+            .name("remora-capture-reaper".into())
+            .spawn(move || drop(self));
+        if let Err(e) = spawned {
+            // The closure, and the stream with it, was dropped by the failed
+            // spawn: stopped on this thread, only slower.
+            info!(
+                "cannot start a thread to stop the old screen capture, stopped here instead: {e}"
+            );
+        }
     }
 }
 
@@ -505,10 +550,12 @@ impl Drop for Stream {
             unsafe { self.stream.stopCaptureWithCompletionHandler(Some(block)) }
         });
         if let Err(e) = stopped {
-            // A stream that already failed has stopped; anything else is
-            // worth a line.
-            if self.shared.lock().error.is_none() {
+            // A stream that already failed has stopped, and one that never
+            // started has nothing to stop; anything else is worth a line.
+            if self.started && self.shared.lock().error.is_none() {
                 info!("{e}");
+            } else {
+                rdp::trace!("{e}");
             }
         }
         // SAFETY: the output was added as the handler.
@@ -592,8 +639,10 @@ impl ScreenCaptureKitCapturer {
             rdp::trace!("the display geometry changed: {before:?} -> {map:?}");
         }
         self.map.set(map);
-        // The dead stream is dropped (and stopped) here.
-        self.stream = stream;
+        // The dead stream is stopped on a reaper thread: waiting for it
+        // here would add up to SYSTEM_TIMEOUT to the stall of the session
+        // loop.
+        std::mem::replace(&mut self.stream, stream).retire();
         Ok(())
     }
 

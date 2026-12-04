@@ -94,7 +94,9 @@ Never on the Mac you work at: the client's input goes to that desktop.
 Limits: the main display only (at its native resolution, 30 frames per
 second at most). If macOS stops the capture (display sleep or
 reconfiguration, a permission change) the host restarts it, at most once per
-second, and ends the session only after 30 s without success. A display
+second, and ends the session only after 30 s without success; while macOS
+answers slowly, one restart attempt holds up the picture and the client's
+input for at most 4 s. A display
 resize or mode change does not resize the session: the new display is scaled
 into the old picture size until the client reconnects. The dirty-rectangle
 unit of the capture (pixels, as the SDK documents) is not yet measured on

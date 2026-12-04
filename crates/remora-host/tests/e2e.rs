@@ -28,6 +28,7 @@ enum Rec {
     Button(Button, bool),
     Wheel(i16, bool),
     Sync(Toggles),
+    SessionStarted,
 }
 
 /// Records every event; also forwards it to the demo sink so the picture
@@ -65,6 +66,9 @@ impl InputSink for Recorder {
     }
     fn sync(&mut self, toggles: Toggles) {
         self.push(Rec::Sync(toggles));
+    }
+    fn session_started(&mut self) {
+        self.push(Rec::SessionStarted);
     }
 }
 
@@ -233,6 +237,7 @@ fn client_sees_the_desktop_and_its_input_arrives() {
         ])
         .unwrap();
     let expected = vec![
+        Rec::SessionStarted,
         Rec::Key(0x1E, false, true),
         Rec::Key(0x1E, false, false),
         Rec::Key(0x48, true, true),
@@ -292,6 +297,38 @@ fn wrong_password_is_refused_without_a_picture() {
     let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
     poll_until(&mut client, "activation", Client::is_active);
     client.disconnect();
+}
+
+/// The sink hears of every activated session once, and of none that never
+/// became active, so that it can forget what the previous client left.
+#[test]
+fn the_sink_is_told_when_each_session_starts() {
+    let host = start_host("sessions");
+    for round in 1..=2 {
+        // The host serves one client at a time and frees itself a moment
+        // after one leaves: connect again until it accepts.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut client = loop {
+            match Client::connect(&client_config(&host, PASSWORD)) {
+                Ok(c) => break c,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "round {round} refused: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        poll_until(&mut client, "activation", Client::is_active);
+        poll_until(&mut client, "the sink's session start", |_| {
+            host.log.lock().unwrap().len() == round
+        });
+        client.disconnect();
+        // A refused logon in between is no session.
+        let _ = Client::connect(&client_config(&host, "not the password"));
+    }
+    assert_eq!(
+        *host.log.lock().unwrap(),
+        [Rec::SessionStarted, Rec::SessionStarted]
+    );
 }
 
 #[test]

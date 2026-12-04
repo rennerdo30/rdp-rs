@@ -79,6 +79,10 @@ pub trait InputSink: Send {
     fn wheel(&mut self, delta: i16, horizontal: bool);
     /// The client's toggle key states (sent on focus and at connect).
     fn sync(&mut self, toggles: Toggles);
+    /// A client's session became active, before any of its input. A sink
+    /// that remembers something between events (a pointer position, say)
+    /// drops what belongs to the previous client; the default does nothing.
+    fn session_started(&mut self) {}
 }
 
 /// Decides who may log on.

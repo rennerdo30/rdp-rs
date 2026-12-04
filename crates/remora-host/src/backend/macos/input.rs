@@ -15,8 +15,9 @@
 //! step meanwhile.
 //!
 //! Keys and buttons a client still holds when its session ends are released
-//! by the host core, which sends their up events through this sink; the sink
-//! has no session-end hook of its own. Caps Lock is read from the HID system
+//! by the host core, which sends their up events through this sink. A new
+//! session starts from the real pointer position again
+//! ([`InputSink::session_started`]). Caps Lock is read from the HID system
 //! before every decision and at most once per second on key events, so the
 //! flag it sets follows the Mac's own state.
 //!
@@ -105,7 +106,8 @@ pub struct QuartzInputSink {
     /// The pointer's last position (global points); only meaningful once
     /// `moved`.
     pos: (f64, f64),
-    /// True once the client has moved the pointer since the sink started.
+    /// True once the client has moved the pointer in this session (reset
+    /// by [`InputSink::session_started`]).
     moved: bool,
     caps: Option<CapsLock>,
     caps_refresh: Throttle,
@@ -397,5 +399,12 @@ impl InputSink for QuartzInputSink {
     fn sync(&mut self, toggles: Toggles) {
         // Scroll, Num and Kana Lock mean nothing on a Mac.
         self.set_caps_lock(Some(toggles.caps_lock));
+    }
+
+    fn session_started(&mut self) {
+        // `pos` is where the previous client left the pointer, and the user
+        // may have moved it since: the new client's first move starts from
+        // the real position again.
+        self.moved = false;
     }
 }

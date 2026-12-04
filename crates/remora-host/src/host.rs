@@ -139,6 +139,9 @@ impl InputSink for Tracking<'_> {
     fn sync(&mut self, toggles: Toggles) {
         self.sink.sync(toggles);
     }
+    fn session_started(&mut self) {
+        self.sink.session_started();
+    }
 }
 
 /// How a session ended normally.
@@ -307,6 +310,7 @@ fn serve(
                     }
                     Event::Active => {
                         info!("session active, {width}x{height}");
+                        desk.input.session_started();
                         pending.full = true;
                         s.send_default_pointer();
                     }
@@ -584,6 +588,21 @@ mod tests {
         fn sync(&mut self, t: Toggles) {
             self.0.push(format!("sync {} {}", t.num_lock, t.caps_lock));
         }
+        fn session_started(&mut self) {
+            self.0.push("session started".into());
+        }
+    }
+
+    #[test]
+    fn the_tracking_sink_passes_the_session_start_on() {
+        let mut rec = Rec::default();
+        let mut held = Held::default();
+        Tracking {
+            sink: &mut rec,
+            held: &mut held,
+        }
+        .session_started();
+        assert_eq!(rec.0, ["session started"]);
     }
 
     #[test]
