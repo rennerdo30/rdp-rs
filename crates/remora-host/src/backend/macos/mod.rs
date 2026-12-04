@@ -15,3 +15,54 @@
 //! damage, clicks, wheel) and is tested on every platform.
 
 pub mod map;
+pub mod picture;
+
+#[cfg(target_os = "macos")]
+mod capture;
+#[cfg(target_os = "macos")]
+mod input;
+#[cfg(target_os = "macos")]
+mod sys;
+
+#[cfg(target_os = "macos")]
+pub use capture::ScreenCaptureKitCapturer;
+#[cfg(target_os = "macos")]
+pub use input::QuartzInputSink;
+
+#[cfg(target_os = "macos")]
+use std::io;
+
+#[cfg(target_os = "macos")]
+use super::Backend;
+#[cfg(target_os = "macos")]
+use crate::info;
+
+/// The capturer of the main display and an input sink mapped to it.
+///
+/// Screen Recording must be granted: without it the host refuses to start
+/// (the first refusal also makes macOS show its permission prompt).
+/// Accessibility may be missing: the host starts, says so, and the sink
+/// delivers input once the permission is there.
+#[cfg(target_os = "macos")]
+pub fn backend() -> io::Result<Backend> {
+    use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+
+    if !CGPreflightScreenCaptureAccess() {
+        // Shows the system's prompt (once per program); the answer only
+        // counts for the next start.
+        CGRequestScreenCaptureAccess();
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Screen Recording is not granted: allow the program that runs remora-host (the terminal, or the remora-host binary) in System Settings > Privacy & Security > Screen & System Audio Recording, then start remora-host again",
+        ));
+    }
+    let trusted = sys::process_trusted();
+    if !trusted {
+        info!(
+            "WARNING: Accessibility is not granted, so clients can watch but their keyboard and mouse input is dropped. Allow the program that runs remora-host in System Settings > Privacy & Security > Accessibility; the host notices within a few seconds."
+        );
+    }
+    let capturer = ScreenCaptureKitCapturer::new()?;
+    let sink = QuartzInputSink::new(capturer.display_map(), trusted)?;
+    Ok((Box::new(capturer), Box::new(sink)))
+}

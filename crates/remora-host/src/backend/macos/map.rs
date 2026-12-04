@@ -420,6 +420,24 @@ impl Modifiers {
         before != self.held
     }
 
+    /// Releases every held modifier key (session end): the key codes to
+    /// post as releases, each after the one before has been recorded.
+    pub fn release_all(&mut self) -> Vec<u16> {
+        [
+            kvk::SHIFT,
+            kvk::RIGHT_SHIFT,
+            kvk::CONTROL,
+            kvk::RIGHT_CONTROL,
+            kvk::OPTION,
+            kvk::RIGHT_OPTION,
+            kvk::COMMAND,
+            kvk::RIGHT_COMMAND,
+        ]
+        .into_iter()
+        .filter(|&k| self.key(k, false))
+        .collect()
+    }
+
     pub fn set_caps_lock(&mut self, on: bool) {
         self.caps_lock = on;
     }
@@ -658,6 +676,37 @@ impl Wheel {
         let lines = self.rest[i] / WHEEL_DELTA;
         self.rest[i] -= lines * WHEEL_DELTA;
         if horizontal { -lines } else { lines }
+    }
+}
+
+/// Pairs the UTF-16 code units of RDP Unicode key events. A character
+/// outside the basic plane arrives as two events, a high surrogate and a low
+/// one, but the system takes the whole character in one key event.
+#[derive(Debug, Default)]
+pub struct Utf16Pairs {
+    high: Option<u16>,
+}
+
+impl Utf16Pairs {
+    /// Feeds the next code unit of a key press; returns the units to type
+    /// now: one, a pair, or none (a high surrogate waits for its partner).
+    /// A surrogate without its partner is no character and is dropped.
+    pub fn push(&mut self, unit: u16) -> Vec<u16> {
+        match unit {
+            0xD800..=0xDBFF => {
+                // A second high surrogate replaces a lone one.
+                self.high = Some(unit);
+                Vec::new()
+            }
+            0xDC00..=0xDFFF => match self.high.take() {
+                Some(high) => vec![high, unit],
+                None => Vec::new(),
+            },
+            _ => {
+                self.high = None;
+                vec![unit]
+            }
+        }
     }
 }
 
@@ -921,5 +970,38 @@ mod tests {
         assert_eq!(w.lines(40, false), 0);
         assert_eq!(w.lines(40, false), 1);
         assert_eq!(w.lines(-40, false), 0, "the remainder runs both ways");
+    }
+
+    #[test]
+    fn surrogates_pair_up_and_lone_ones_are_dropped() {
+        let mut u = Utf16Pairs::default();
+        assert_eq!(u.push(u16::from(b'a')), vec![0x61]);
+        // U+1F600 is D83D DE00.
+        assert!(u.push(0xD83D).is_empty(), "waits for the low surrogate");
+        assert_eq!(u.push(0xDE00), vec![0xD83D, 0xDE00]);
+        assert_eq!(u.push(0x61), vec![0x61], "the pair is used up");
+        assert!(u.push(0xDE00).is_empty(), "a lone low surrogate");
+        // A high surrogate followed by an ordinary unit: the lone one is
+        // dropped, the ordinary one typed, and no stale half remains.
+        assert!(u.push(0xD83D).is_empty());
+        assert_eq!(u.push(0x62), vec![0x62]);
+        assert!(u.push(0xDE00).is_empty());
+        // Two highs in a row: the later one pairs.
+        assert!(u.push(0xD83D).is_empty());
+        assert!(u.push(0xD83E).is_empty());
+        assert_eq!(u.push(0xDD16), vec![0xD83E, 0xDD16]);
+    }
+
+    #[test]
+    fn held_modifiers_are_released_once_each() {
+        let mut m = Modifiers::default();
+        assert!(m.release_all().is_empty());
+        m.key(kvk::SHIFT, true);
+        m.key(kvk::RIGHT_COMMAND, true);
+        m.key(kvk::A, true);
+        m.set_caps_lock(true);
+        assert_eq!(m.release_all(), vec![kvk::SHIFT, kvk::RIGHT_COMMAND]);
+        assert_eq!(m.flags(), flags::ALPHA_SHIFT | flags::NON_COALESCED);
+        assert!(m.release_all().is_empty());
     }
 }
