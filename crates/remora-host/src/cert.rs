@@ -378,6 +378,26 @@ mod tests {
     }
 
     #[test]
+    fn protected_file_framing_is_exact() {
+        // The framing of the key file and of the NT hash file.
+        let file = encode_protected(b"TEST", &[1, 2, 3]);
+        assert_eq!(&file[..8], b"TEST\x03\0\0\0");
+        assert_eq!(decode_protected(b"TEST", &file), Ok(&[1u8, 2, 3][..]));
+        assert!(decode_protected(b"TEST", &file[..file.len() - 1]).is_err());
+        for n in 0..file.len() {
+            assert!(decode_protected(b"TEST", &file[..n]).is_err(), "cut at {n}");
+        }
+        let mut longer = file.clone();
+        longer.push(0);
+        assert!(decode_protected(b"TEST", &longer).is_err(), "trailing byte");
+        assert!(decode_protected(b"TSET", &file).is_err(), "other magic");
+        // A length that promises more than the file has.
+        let mut lying = file.clone();
+        lying[4] = 0xFF;
+        assert!(decode_protected(b"TEST", &lying).is_err());
+    }
+
+    #[test]
     fn unusable_keys_are_replaced_and_kept() {
         let dir = temp("replace");
         let first = load_or_create(&dir, &Fake(1)).unwrap().fingerprint();
