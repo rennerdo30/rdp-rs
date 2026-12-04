@@ -167,9 +167,10 @@ when it starts); accept it for a machine you trust. mstsc then asks for the
 password: the host password. There is no logon screen of the shared machine
 to go through: the NLA sign-in is the logon.
 
-mstsc has not been tried against the host yet; Remora's own client, which
-does NLA the same way, connects. If mstsc is refused, read the host's log
-first (`-v` adds protocol traces): a line saying the client wrapped NTLM in
-SPNEGO means mstsc needs a SPNEGO layer that is not built yet.
+The host takes NTLM both raw (as Remora sends it) and wrapped in SPNEGO (as
+Windows' Negotiate package sends it). mstsc has not been tried against the
+host yet; Remora's own client connects. If mstsc is refused, read the host's
+log first (`-v` adds protocol traces): an NLA line there names the error and
+the first byte and size of the token it could not use.
 
 See `docs/HOST.md` for the architecture and the roadmap.

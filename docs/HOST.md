@@ -62,6 +62,17 @@ and its security model for users: `crates/remora-host/README.md`.
   delegated user, domain and password are returned to the caller, the
   password in a wiped buffer. `early_user_authorization_result` is the
   Early User Authorization Result PDU (MS-RDPBCGR 2.2.10.2).
+- `spnego` (RDP-95): NTLM inside SPNEGO (RFC 4178 4.2, MS-SPNG 3.3), in
+  the form the client used. A NegTokenInit whose mechTypes list NTLM
+  (possibly after Kerberos or NegoEx): the mechToken is taken if it is
+  NTLM's NEGOTIATE, otherwise the host answers accept-incomplete with
+  supportedMech NTLM and no token and waits for the NEGOTIATE in a
+  NegTokenResp. CHALLENGE and the final answer travel in NegTokenResp
+  (accept-incomplete, then accept-completed). The client's mechListMIC is the
+  NTLM signature (sequence number 0) over the DER of its mechTypes list; it
+  is verified before pubKeyAuth is opened, required when NTLM was not the
+  first choice, and answered with the host's own (server sequence number 0,
+  before the sealed key).
 - Negotiation (`connect::select_protocol_nla`): with NLA available
   PROTOCOL_HYBRID_EX when offered, else PROTOCOL_HYBRID, else TLS if
   offered; a client that offers only CredSSP to a host without NLA gets
@@ -292,8 +303,9 @@ served over NLA (they can use TLS).
 
 1. NLA with the host's own credentials (CredSSP with NTLM as the server, as
    GNOME Remote Desktop does): done (RDP-95); the password never reaches the
-   host in the clear. Not tried against mstsc itself yet: if mstsc wraps its
-   NTLM tokens in SPNEGO the host says so and a SPNEGO layer is next.
+   host in the clear. NTLM is taken raw and wrapped in SPNEGO (see
+   `rdp::server::spnego`; RFC 4178, MS-SPNG 3.3). Not tried against mstsc
+   itself yet.
    Still open: Windows accounts through SSPI, Kerberos.
 2. The graphics pipeline (MS-RDPEGFX) with H.264 (Media Foundation, VA-API,
    VideoToolbox) or a lossless codec; until then a compressed bitmap codec
