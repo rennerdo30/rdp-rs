@@ -349,11 +349,19 @@ fn shareable_display(id: u32, timeout: Duration) -> io::Result<Retained<SCDispla
             let result = match unsafe { content.as_ref() } {
                 Some(content) => {
                     let displays = unsafe { content.displays() };
-                    (0..displays.count())
+                    let all: Vec<_> = (0..displays.count())
                         .map(|i| displays.objectAtIndex(i))
-                        .find(|d| unsafe { d.displayID() } == id)
-                        .map(AssertSend)
-                        .ok_or_else(|| format!("ScreenCaptureKit does not list display {id}"))
+                        .collect();
+                    let ids: Vec<u32> = all.iter().map(|d| unsafe { d.displayID() }).collect();
+                    match ids.iter().position(|&d| d == id) {
+                        Some(i) => Ok(AssertSend(all[i].clone())),
+                        None if ids.is_empty() => Err(format!(
+                            "it lists no displays at all (main display {id}): the display may be asleep or locked, or Screen Recording is granted to another program than the one that runs remora-host (a sandbox around it hides the displays too)"
+                        )),
+                        None => Err(format!(
+                            "it lists displays {ids:?} but not the main display {id}"
+                        )),
+                    }
                 }
                 None => Err(match unsafe { error.as_ref() } {
                     Some(e) => e.localizedDescription().to_string(),
