@@ -657,7 +657,7 @@ impl Capturer for ScreenCaptureKitCapturer {
         }
         let damage = st.picture.take_into(&mut self.local);
         drop(st);
-        self.outage.frame();
+        self.outage.frame(Instant::now());
         Ok(Some(Frame {
             width: self.size.0,
             height: self.size.1,

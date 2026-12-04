@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Remora Host on macOS (experimental).** `remora-host run` on a Mac (macOS 14 or later, Apple silicon or Intel) shares the main display with keyboard and mouse: ScreenCaptureKit at full Retina resolution, sending only what changed, and Quartz input with Apple's mapping for PC keyboards (Alt is Option, the Windows keys are Command; on Japanese keyboards Muhenkan is Eisu and Henkan is Kana). It needs Screen Recording and, for input, Accessibility in System Settings > Privacy & Security, and says so when they are missing. Not yet checked live on a Mac (RDP-92).
+- **Remora Host on macOS (experimental).** `remora-host run` on a Mac (built and tested on macOS 27 with Apple silicon; ScreenCaptureKit needs macOS 12.3 or later) shares the main display with keyboard and mouse: ScreenCaptureKit at full Retina resolution, sending only what changed, and Quartz input with Apple's mapping for PC keyboards (Alt is Option, the Windows keys are Command; on Japanese keyboards Muhenkan is Eisu and Henkan is Kana). It needs Screen Recording and, for input, Accessibility in System Settings > Privacy & Security, and says so when they are missing. Not yet checked live on a Mac (RDP-92).
 - **No stuck keys after a client leaves.** When a client disconnects while holding a key or mouse button, Remora Host now releases it, on Windows and macOS, so the next client does not get shifted letters or endless drags (RDP-92).
 
 ## 0.1.0-beta.15

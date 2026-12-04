@@ -10,7 +10,9 @@ type MachPort = u32;
 type KernReturn = i32;
 
 const KERN_SUCCESS: KernReturn = 0;
-/// `kIOMainPortDefault`: IOKit documents MACH_PORT_NULL (0) as the default\n/// main port, so the value is passed directly instead of linking the extern\n/// static (which only macOS 12 and later export).
+/// `kIOMainPortDefault`: IOKit documents MACH_PORT_NULL (0) as the default
+/// main port, so the value is passed directly instead of linking the extern
+/// static (which only macOS 12 and later export).
 const IO_MAIN_PORT_DEFAULT: MachPort = 0;
 /// `kIOHIDParamConnectType`: a connection for reading and setting HID
 /// parameters (`IOHIDLib.h`).

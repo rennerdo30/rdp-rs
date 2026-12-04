@@ -88,9 +88,18 @@ impl Outage {
         self.running_since = Some(now);
     }
 
-    /// A frame arrived: the capture is healthy, the outage is over.
-    pub fn frame(&mut self) {
-        *self = Outage::default();
+    /// A frame arrived. The outage is over unless the stream of the latest
+    /// restart is younger than [`HEALTHY_AFTER`]: a stream that gives a
+    /// frame or two after each restart and then stops again (around display
+    /// sleep and wake) must keep the back-off and the limit of its outage,
+    /// or it would restart at every tick forever.
+    pub fn frame(&mut self, now: Instant) {
+        let young = self
+            .running_since
+            .is_some_and(|t| now.saturating_duration_since(t) < HEALTHY_AFTER);
+        if !young {
+            *self = Outage::default();
+        }
     }
 
     /// Attempts made in this outage, the current one included.
@@ -177,7 +186,9 @@ mod tests {
         assert_eq!(o.step(t0), Step::Attempt);
         o.restarted(t0);
         assert!(o.active());
-        o.frame();
+        o.frame(at(t0, 4_999));
+        assert!(o.active(), "a young stream's frame does not end it yet");
+        o.frame(at(t0, 5_000));
         assert!(!o.active());
         // A later stop is a new outage with an immediate attempt.
         o.stopped(at(t0, 1_100));
@@ -207,6 +218,34 @@ mod tests {
             ms += 100;
         }
         assert_eq!(gave_up, Some(30_000));
+    }
+
+    #[test]
+    fn a_stream_that_gives_a_frame_after_each_restart_and_stops_still_gives_up() {
+        let t0 = Instant::now();
+        let mut o = Outage::default();
+        o.stopped(t0);
+        // Every tick (50 ms): seen stopped, maybe an attempt; each restarted
+        // stream sends one frame 10 ms later and then stops.
+        let (mut ms, mut attempts, mut gave_up) = (0, 0, None);
+        while ms <= 40_000 {
+            o.stopped(at(t0, ms));
+            match o.step(at(t0, ms)) {
+                Step::Attempt => {
+                    attempts += 1;
+                    o.restarted(at(t0, ms));
+                    o.frame(at(t0, ms + 10));
+                }
+                Step::GiveUp => {
+                    gave_up = Some(ms);
+                    break;
+                }
+                Step::Wait(_) => {}
+            }
+            ms += 50;
+        }
+        assert_eq!(gave_up, Some(30_000));
+        assert_eq!(attempts, 30, "one attempt per second, not one per tick");
     }
 
     #[test]
