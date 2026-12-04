@@ -28,6 +28,7 @@ use crate::der::{DerReader, parse_integer};
 use crate::error::{Error, Result, proto};
 
 use super::ntlm::{Authenticated, ServerNames, ServerNtlm, utf16_text};
+use super::spnego;
 
 /// The newest TSRequest version spoken (Windows 10 and later).
 const MAX_VERSION: u32 = 6;
@@ -103,10 +104,30 @@ pub enum ServerStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Negotiate,
+    /// SPNEGO only: the client's optimistic token was for another
+    /// mechanism; NTLM's NEGOTIATE comes in the next NegTokenResp.
+    NegotiateResp,
     Authenticate,
     Credentials,
     Finished,
 }
+
+/// What the server knows of the client's SPNEGO offer. NTLM tokens travel
+/// inside NegTokenResp when this is set; a client that sent raw NTLM gets
+/// raw NTLM back.
+struct Spnego {
+    /// The DER of the client's mechTypes list, which the mechListMIC covers.
+    mech_types: Vec<u8>,
+    /// NTLM was the client's first choice: no mechListMIC is required
+    /// (RFC 4178 5, MS-SPNG 3.3.5.1).
+    ntlm_first: bool,
+}
+
+/// The first byte of the NTLM message, "NTLMSSP\0".
+const NTLMSSP: &[u8] = b"NTLMSSP\0";
+
+/// errorCode for a token the server cannot use (MS-ERREF: SEC_E_INVALID_TOKEN).
+pub const SEC_E_INVALID_TOKEN: u32 = 0x8009_0308;
 
 /// The server's end of one CredSSP exchange.
 pub struct CredsspServer {
@@ -115,6 +136,10 @@ pub struct CredsspServer {
     phase: Phase,
     version: u32,
     authenticated: Option<Authenticated>,
+    spnego: Option<Spnego>,
+    /// First byte and length of the first negoToken, for the log when it
+    /// cannot be used (never more of it).
+    first_token: Option<(u8, usize)>,
 }
 
 impl CredsspServer {
@@ -136,12 +161,34 @@ impl CredsspServer {
             phase: Phase::Negotiate,
             version: MAX_VERSION,
             authenticated: None,
+            spnego: None,
+            first_token: None,
         }
     }
 
     /// The TSRequest version in use (after the first request).
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// The first byte and the length of the client's first negoToken, to say
+    /// in the log what kind of token could not be served.
+    pub fn first_token_summary(&self) -> Option<(u8, usize)> {
+        self.first_token
+    }
+
+    /// The TSRequest to send before closing after an error: errorCode
+    /// SEC_E_INVALID_TOKEN (versions 3 and later, 2.2.1), so that the client
+    /// shows a failure instead of waiting. None for version 2.
+    pub fn error_reply(&self) -> Option<Vec<u8>> {
+        (self.version >= ERROR_CODE_VERSION).then(|| {
+            TsRequest {
+                version: self.version,
+                error_code: Some(SEC_E_INVALID_TOKEN),
+                ..Default::default()
+            }
+            .encode()
+        })
     }
 
     /// Handles one DER TSRequest from the client.
@@ -155,6 +202,7 @@ impl CredsspServer {
         }
         match self.phase {
             Phase::Negotiate => self.negotiate(req),
+            Phase::NegotiateResp => self.negotiate_resp(req),
             Phase::Authenticate => self.authenticate(req),
             Phase::Credentials => self.credentials(req),
             Phase::Finished => proto("CredSSP request after the logon was complete"),
@@ -167,16 +215,84 @@ impl CredsspServer {
         let token = req
             .nego_token
             .ok_or_else(|| Error::Protocol("CredSSP request without a negoToken".into()))?;
-        let challenge = self.ntlm.challenge(&token)?;
-        self.phase = Phase::Authenticate;
-        Ok(ServerStep::Reply(
-            TsRequest {
-                version: self.version,
-                nego_token: Some(challenge),
-                ..Default::default()
+        self.first_token = Some((token.first().copied().unwrap_or(0), token.len()));
+        if token.starts_with(NTLMSSP) {
+            // Raw NTLM (as this crate's own client sends it).
+            return self.challenge_for(&token);
+        }
+        if token.first() != Some(&spnego::GSS_INITIAL_CONTEXT_TOKEN) {
+            // Not SPNEGO: let NTLM say what is wrong with it.
+            return self.challenge_for(&token);
+        }
+        // MS-SPNG 3.3.5.1: Windows' Negotiate package wraps NTLM in SPNEGO.
+        let init = spnego::parse_init(&token)?;
+        if !init.ntlm_listed {
+            return Err(Error::Unsupported(
+                "the SPNEGO offer lists no NTLM (Kerberos only is not supported)".into(),
+            ));
+        }
+        self.spnego = Some(Spnego {
+            mech_types: init.mech_types,
+            ntlm_first: init.ntlm_first,
+        });
+        match init.mech_token {
+            // The optimistic token is NTLM's NEGOTIATE (even when another
+            // mechanism is listed first, as Windows does for a target it
+            // has no Kerberos name for).
+            Some(t) if t.starts_with(NTLMSSP) => self.challenge_for(&t),
+            // A token for another mechanism (Kerberos, NegoEx) is ignored
+            // and NTLM is chosen: accept-incomplete, supportedMech NTLM and
+            // no responseToken (RFC 4178 4.2.2); the NEGOTIATE follows.
+            _ => {
+                self.phase = Phase::NegotiateResp;
+                Ok(ServerStep::Reply(self.token_request(spnego::encode_resp(
+                    spnego::ACCEPT_INCOMPLETE,
+                    Some(spnego::NTLM_OID),
+                    None,
+                    None,
+                ))))
             }
-            .encode(),
-        ))
+        }
+    }
+
+    /// SPNEGO: the NTLM NEGOTIATE in a NegTokenResp, after the server asked
+    /// for NTLM instead of the client's first mechanism.
+    fn negotiate_resp(&mut self, req: TsRequest) -> Result<ServerStep> {
+        let token = req
+            .nego_token
+            .ok_or_else(|| Error::Protocol("CredSSP request without a negoToken".into()))?;
+        let resp = spnego::parse_resp(&token)?;
+        match resp.token {
+            Some(t) => self.challenge_for(&t),
+            None => proto("SPNEGO NegTokenResp without the NTLM NEGOTIATE"),
+        }
+    }
+
+    /// The TSRequest that carries `nego_token` back.
+    fn token_request(&self, nego_token: Vec<u8>) -> Vec<u8> {
+        TsRequest {
+            version: self.version,
+            nego_token: Some(nego_token),
+            ..Default::default()
+        }
+        .encode()
+    }
+
+    /// NTLM's CHALLENGE for a NEGOTIATE, in the form the client used.
+    fn challenge_for(&mut self, negotiate: &[u8]) -> Result<ServerStep> {
+        let challenge = self.ntlm.challenge(negotiate)?;
+        self.phase = Phase::Authenticate;
+        let token = if self.spnego.is_some() {
+            spnego::encode_resp(
+                spnego::ACCEPT_INCOMPLETE,
+                Some(spnego::NTLM_OID),
+                Some(&challenge),
+                None,
+            )
+        } else {
+            challenge
+        };
+        Ok(ServerStep::Reply(self.token_request(token)))
     }
 
     fn refused(&self, user: Option<String>, reason: &'static str) -> ServerStep {
@@ -202,16 +318,48 @@ impl CredsspServer {
         let sealed_key = req
             .pub_key_auth
             .ok_or_else(|| Error::Protocol("CredSSP request without pubKeyAuth".into()))?;
+        // SPNEGO: the AUTHENTICATE is the NegTokenResp's responseToken.
+        let (token, client_mic) = if self.spnego.is_some() {
+            let resp = spnego::parse_resp(&token)?;
+            let t = resp.token.ok_or_else(|| {
+                Error::Protocol("SPNEGO NegTokenResp without the AUTHENTICATE token".into())
+            })?;
+            (t, resp.mic)
+        } else {
+            (token, None)
+        };
+        // Whatever is wrong with the AUTHENTICATE_MESSAGE, a malformed one
+        // included, is a refused logon: it is counted and delayed like a
+        // wrong password and tells nothing about the password.
         let auth = match self.ntlm.authenticate(&token) {
             Ok(a) => a,
-            Err(Error::Auth(_)) => {
+            Err(_) => {
                 self.phase = Phase::Finished;
                 return Ok(self.refused(None, "NTLM authentication failed"));
             }
-            Err(e) => return Err(e),
         };
         self.phase = Phase::Finished;
         let user = Some(auth.user.clone());
+
+        // SPNEGO's mechListMIC (MS-SPNG 3.3.5.1): the client's signature
+        // over its mechTypes list, with the first sequence number, so it
+        // comes before the sealed pubKeyAuth. It is required when NTLM was
+        // not the client's first choice (RFC 4178 5).
+        let mut mic_sent = false;
+        if let Some(sp) = &self.spnego {
+            match &client_mic {
+                Some(sig) => {
+                    if self.ntlm.verify_mic(&sp.mech_types, sig).is_err() {
+                        return Ok(self.refused(user, "mechListMIC mismatch"));
+                    }
+                    mic_sent = true;
+                }
+                None if !sp.ntlm_first => {
+                    return Ok(self.refused(user, "mechListMIC missing"));
+                }
+                None => {}
+            }
+        }
 
         // The client's binding of the public key, sealed by the NTLM context.
         let Ok(opened) = self.ntlm.decrypt(&sealed_key) else {
@@ -242,12 +390,32 @@ impl CredsspServer {
                 k
             }
         };
+        // SPNEGO completes here: accept-completed, with the server's own
+        // mechListMIC (server sequence number 0, before the sealed key)
+        // when the client sent one (MS-SPNG 3.3.5.1).
+        let nego_token = match &self.spnego {
+            Some(sp) => {
+                let mic = if mic_sent {
+                    Some(self.ntlm.make_mic(&sp.mech_types)?)
+                } else {
+                    None
+                };
+                Some(spnego::encode_resp(
+                    spnego::ACCEPT_COMPLETED,
+                    None,
+                    None,
+                    mic.as_ref().map(|m| &m[..]),
+                ))
+            }
+            None => None,
+        };
         let sealed = self.ntlm.encrypt(&reply_key)?;
         self.authenticated = Some(auth);
         self.phase = Phase::Credentials;
         Ok(ServerStep::Reply(
             TsRequest {
                 version: self.version,
+                nego_token,
                 pub_key_auth: Some(sealed),
                 ..Default::default()
             }

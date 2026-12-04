@@ -456,7 +456,27 @@ fn nla_logon(
         CredsspServer::new(nt_hash, identity.names.clone(), identity.public_key.clone())?;
     loop {
         let request = t.read_der(deadline)?.ok_or(rdp::Error::Timeout)?;
-        match server.handle(&request)? {
+        let step = match server.handle(&request) {
+            Ok(step) => step,
+            Err(e) => {
+                // A token we cannot serve: say what kind (first byte and
+                // length, nothing more of it), tell the client with a
+                // TSRequest errorCode, then close. No password was tried,
+                // so the limiter does not count it.
+                let token = server
+                    .first_token_summary()
+                    .map_or_else(String::new, |(b, n)| {
+                        format!(" (first negoToken: byte {b:#04x}, {n} bytes)")
+                    });
+                info!("NLA from {} failed: {e}{token}", show(ip));
+                if let Some(reply) = server.error_reply() {
+                    let _ = t.write(&reply);
+                }
+                t.close();
+                return Err(e.into());
+            }
+        };
+        match step {
             ServerStep::Reply(reply) => t.write(&reply)?,
             ServerStep::Done(logon) => {
                 if let Some(ip) = ip {

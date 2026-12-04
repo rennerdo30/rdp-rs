@@ -745,6 +745,17 @@ fn a_host_without_the_nt_hash_serves_nla_clients_over_tls_and_learns_it() {
 /// Plays a client up to the end of TLS, sends `bytes` where CredSSP's first
 /// TSRequest belongs and returns whether the host closed the connection.
 fn send_after_tls(host: &TestHost, bytes: &[u8]) -> bool {
+    match send_after_tls_reading(host, bytes) {
+        Err(_) => true,
+        // A TSRequest that is no more than an error code is the refusal.
+        Ok(reply) => rdp::credssp::TsRequest::decode(&reply)
+            .is_ok_and(|r| r.error_code.is_some() && r.nego_token.is_none()),
+    }
+}
+
+/// As [`send_after_tls`], and what the host answered: the first TSRequest,
+/// or the error that ended the read.
+fn send_after_tls_reading(host: &TestHost, bytes: &[u8]) -> rdp::Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut s = TcpStream::connect(("127.0.0.1", host.port)).unwrap();
@@ -769,10 +780,23 @@ fn send_after_tls(host: &TestHost, bytes: &[u8]) -> bool {
         f.upgrade_tls("127.0.0.1", Instant::now() + Duration::from_secs(10))
             .unwrap();
         f.write(bytes).unwrap();
-        return f
-            .read_exact(1, Instant::now() + Duration::from_secs(5))
-            .is_err();
+        return f.read_der(Instant::now() + Duration::from_secs(5));
     }
+}
+
+#[test]
+fn an_unusable_first_token_gets_an_error_code_before_the_connection_ends() {
+    let host = start_host_with("nla-token", Nla::On, fast_limit());
+    // A well-formed TSRequest whose negoToken is no NTLM and no SPNEGO.
+    let req = rdp::credssp::TsRequest {
+        version: 6,
+        nego_token: Some(vec![0x42, 1, 2, 3]),
+        ..Default::default()
+    };
+    let reply = send_after_tls_reading(&host, &req.encode()).expect("an error reply");
+    let reply = rdp::credssp::TsRequest::decode(&reply).unwrap();
+    assert_eq!(reply.error_code, Some(0x8009_0308));
+    assert!(reply.nego_token.is_none());
 }
 
 #[test]

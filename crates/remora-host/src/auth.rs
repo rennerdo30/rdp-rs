@@ -78,9 +78,18 @@ pub fn nt_hash_of(password: &str) -> NtHash {
 
 /// Writes the NT hash, protected by `protector` like the TLS key.
 pub fn store_nt_hash(dir: &Path, hash: &[u8; 16], protector: &dyn Protector) -> io::Result<()> {
+    crate::paths::write_private(&nt_hash_path(dir), &nt_hash_file(hash, protector)?)
+}
+
+/// As [`store_nt_hash`], but never replaces a stored hash
+/// (`ErrorKind::AlreadyExists`).
+pub fn store_nt_hash_new(dir: &Path, hash: &[u8; 16], protector: &dyn Protector) -> io::Result<()> {
+    crate::paths::write_private_new(&nt_hash_path(dir), &nt_hash_file(hash, protector)?)
+}
+
+fn nt_hash_file(hash: &[u8; 16], protector: &dyn Protector) -> io::Result<Zeroizing<Vec<u8>>> {
     let blob = Zeroizing::new(protector.protect(hash)?);
-    let file = Zeroizing::new(cert::encode_protected(NT_MAGIC, &blob));
-    crate::paths::write_private(&nt_hash_path(dir), &file)
+    Ok(Zeroizing::new(cert::encode_protected(NT_MAGIC, &blob)))
 }
 
 /// Reads the NT hash: Ok(None) when none is stored (a data directory from
@@ -251,14 +260,33 @@ impl Authenticator for PasswordAuthenticator {
         }
         let hash = nt_hash_of(password);
         match &self.store {
-            Some((dir, protector)) => match store_nt_hash(dir, &hash, protector.as_ref()) {
-                Ok(()) => info!(
-                    "stored the NT hash of the password after a TLS logon; NLA is available now"
-                ),
-                Err(e) => info!(
-                    "cannot store the NT hash ({e}); NLA is available until the host stops. Run `remora-host set-password` again"
-                ),
-            },
+            Some((dir, protector)) => {
+                // `set-password` may have run since this host started. The
+                // password this logon proved must still be the stored one,
+                // and no NT hash may have appeared: either would mean the
+                // hash derived here belongs to an old password.
+                let current = std::fs::read_to_string(password_path(dir));
+                if current.map_or(true, |c| c.trim() != self.hash) {
+                    info!(
+                        "the host password was changed while this host runs; the NT hash was not stored. Restart the host to use the new password"
+                    );
+                    return;
+                }
+                match store_nt_hash_new(dir, &hash, protector.as_ref()) {
+                    Ok(()) => info!(
+                        "stored the NT hash of the password after a TLS logon; NLA is available now"
+                    ),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        info!(
+                            "an NT hash was stored while this host runs (set-password?); not replaced. Restart the host to use it"
+                        );
+                        return;
+                    }
+                    Err(e) => info!(
+                        "cannot store the NT hash ({e}); NLA is available until the host stops. Run `remora-host set-password` again"
+                    ),
+                }
+            }
             None => {
                 info!("derived the NT hash of the password after a TLS logon; NLA is available now")
             }
@@ -529,6 +557,46 @@ mod tests {
         // The next start has NLA.
         let b = PasswordAuthenticator::load_with(&dir, Arc::new(Fake(9))).unwrap();
         assert_eq!(b.nt_state(), NtState::Available);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host that started with only the Argon2id hash of "Password".
+    fn old_host(dir: &Path) -> PasswordAuthenticator {
+        let p = Params::new(64, 1, 1, None).unwrap();
+        let phc = hash_with("Password", p).unwrap();
+        crate::paths::write_private(&password_path(dir), phc.as_bytes()).unwrap();
+        PasswordAuthenticator::load_with(dir, Arc::new(Fake(9))).unwrap()
+    }
+
+    #[test]
+    fn a_password_changed_meanwhile_stops_the_migration() {
+        let dir = temp("race-password");
+        let a = old_host(&dir);
+        // `set-password` runs while the host runs: the file now holds the
+        // hash of another password (and no NT hash yet).
+        let p = Params::new(64, 1, 1, None).unwrap();
+        let other = hash_with("another password", p).unwrap();
+        crate::paths::write_private(&password_path(&dir), other.as_bytes()).unwrap();
+        // A client that still knows the old password logs on over TLS.
+        a.password_accepted("Password");
+        assert!(a.nt_hash().is_none(), "the old password's hash is not kept");
+        assert!(!nt_hash_path(&dir).exists(), "and not stored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stored_nt_hash_is_not_replaced_by_the_migration() {
+        let dir = temp("race-nt");
+        let a = old_host(&dir);
+        // `set-password` wrote its NT hash after this host loaded.
+        let newer = nt_hash_of("a newer password");
+        store_nt_hash(&dir, &newer, &Fake(9)).unwrap();
+        a.password_accepted("Password");
+        assert!(
+            a.nt_hash().is_none(),
+            "the host does not guess which is right"
+        );
+        assert_eq!(*load_nt_hash(&dir, &Fake(9)).unwrap().unwrap(), *newer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

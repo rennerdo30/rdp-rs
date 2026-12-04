@@ -314,31 +314,12 @@ impl ServerNtlm {
         let domain = utf16_name(domain)?;
         let workstation = utf16_name(workstation)?;
 
-        let session_base_key = Zeroizing::new(verify_nt_response(
-            &self.nt_hash,
-            &user,
-            &domain,
-            &self.server_challenge,
-            nt_response,
-        )?);
-        // SessionBaseKey = KeyExchangeKey (3.3.2); with key exchange the
-        // client's random key is encrypted under it (3.1.5.1.2).
-        let key_exch = flags & NEGOTIATE_KEY_EXCH != 0;
-        let exported: Zeroizing<[u8; 16]> = if key_exch {
-            let key: [u8; 16] = encrypted_key
-                .try_into()
-                .map_err(|_| Error::Auth("key exchange without a 16-byte session key".into()))?;
-            let plain = rc4_once(&session_base_key[..], &key);
-            Zeroizing::new(plain.try_into().expect("16 bytes in, 16 out"))
-        } else {
-            session_base_key
-        };
-
-        // The MIC protects the three messages (2.2.1.3, 3.2.5.1.2) and is
-        // required: a client that proves the password but not the exchange
-        // is refused.
-        let client_blob = &nt_response[NT_PROOF_LEN..];
-        let av = parse_av_pairs(client_blob.get(28..).unwrap_or_default())?;
+        // Everything about the message's shape is judged before the proof,
+        // so that no error after a right password tells it apart from a
+        // wrong one: the MIC is required (a client that proves the password
+        // but not the exchange is refused), the AV pairs must parse and a
+        // key exchange needs its 16-byte key.
+        let av = parse_av_pairs(nt_response[NT_PROOF_LEN..].get(28..).unwrap_or_default())?;
         let mic_flagged = av.iter().any(|(id, v)| {
             *id == AV_FLAGS
                 && v.len() == 4
@@ -349,6 +330,33 @@ impl ServerNtlm {
                 "the AUTHENTICATE_MESSAGE carries no MIC".into(),
             ));
         }
+        let key_exch = flags & NEGOTIATE_KEY_EXCH != 0;
+        let random_key: Option<[u8; 16]> =
+            if key_exch {
+                Some(encrypted_key.try_into().map_err(|_| {
+                    Error::Auth("key exchange without a 16-byte session key".into())
+                })?)
+            } else {
+                None
+            };
+
+        let session_base_key = Zeroizing::new(verify_nt_response(
+            &self.nt_hash,
+            &user,
+            &domain,
+            &self.server_challenge,
+            nt_response,
+        )?);
+        // SessionBaseKey = KeyExchangeKey (3.3.2); with key exchange the
+        // client's random key is encrypted under it (3.1.5.1.2).
+        let exported: Zeroizing<[u8; 16]> = if let Some(key) = random_key {
+            let plain = rc4_once(&session_base_key[..], &key);
+            Zeroizing::new(plain.try_into().expect("16 bytes in, 16 out"))
+        } else {
+            session_base_key
+        };
+
+        // The MIC protects the three messages (2.2.1.3, 3.2.5.1.2).
         let mut zeroed = msg.to_vec();
         zeroed[MIC_OFFSET..MIC_OFFSET + MIC_LEN].fill(0);
         let mic = hmac_md5(
@@ -368,6 +376,32 @@ impl ServerNtlm {
             },
             sealer,
         ))
+    }
+
+    /// Checks the client's signature over `data` with its next sequence
+    /// number (GSS_VerifyMICEx, MS-NLMP 3.4.4; SPNEGO's mechListMIC, MS-SPNG
+    /// 3.3.5.1). It uses a sequence number and so comes before the first
+    /// sealed message.
+    pub fn verify_mic(&mut self, data: &[u8], signature: &[u8]) -> Result<()> {
+        if signature.len() != MIC_LEN || signature[..4] != SIGNATURE_VERSION.to_le_bytes() {
+            return Err(Error::Auth("bad NTLM signature".into()));
+        }
+        let mut copy = data.to_vec();
+        let range = 0..copy.len();
+        self.sealer
+            .as_mut()
+            .ok_or_else(|| Error::Auth("NTLM not established".into()))?
+            .unwrap_pdu(&mut copy, None, range, signature)
+    }
+
+    /// The server's signature over `data` (GSS_GetMICEx, MS-NLMP 3.4.4).
+    pub fn make_mic(&mut self, data: &[u8]) -> Result<[u8; 16]> {
+        let mut copy = data.to_vec();
+        let range = 0..copy.len();
+        self.sealer
+            .as_mut()
+            .ok_or_else(|| Error::Auth("NTLM not established".into()))?
+            .wrap_pdu(&mut copy, None, range)
     }
 
     /// Seals what the server sends (SSPI EncryptMessage; MS-NLMP 3.4.3):
@@ -455,4 +489,4 @@ pub(super) fn utf16_text(b: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 #[path = "ntlm_tests.rs"]
-mod tests;
+pub(super) mod tests;

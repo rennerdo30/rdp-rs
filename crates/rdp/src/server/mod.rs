@@ -25,6 +25,7 @@ pub mod ntlm;
 pub mod output;
 pub mod pdu;
 pub mod session;
+pub mod spnego;
 pub mod transport;
 
 pub use credssp::{CredsspServer, NlaLogon, ServerStep};

@@ -622,3 +622,7 @@ fn ts_request_error_code_round_trips() {
     };
     assert_eq!(tags, [0xA0, 0xA3, 0xA4, 0xA5]);
 }
+
+#[cfg(test)]
+#[path = "spnego_tests.rs"]
+mod spnego_tests;

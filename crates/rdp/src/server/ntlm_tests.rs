@@ -9,8 +9,8 @@ use crate::ntlm::{self, Ntlm, compute_v2, nt_hash, write_av_pairs};
 
 const PASSWORD: &str = "Password";
 /// MS-NLMP 4.2.4: the server challenge of the example.
-const SERVER_CHALLENGE: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
-const TIMESTAMP: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x01];
+pub(crate) const SERVER_CHALLENGE: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+pub(crate) const TIMESTAMP: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x01];
 const EXPORTED: [u8; 16] = [0x55; 16];
 
 fn hex(b: &[u8]) -> String {
@@ -267,7 +267,7 @@ fn user_name_case_does_not_matter_but_domain_case_does() {
 }
 
 /// A hand-made AUTHENTICATE_MESSAGE, to change one thing at a time.
-struct Msg {
+pub(crate) struct Msg {
     lm: Vec<u8>,
     nt: Vec<u8>,
     domain: Vec<u8>,
@@ -299,7 +299,7 @@ fn valid(user: &str, domain: &str) -> Msg {
 /// the client challenge blob that is made before the response is signed:
 /// the NtProofStr is right for what the blob says, so only the server's own
 /// checks of it can refuse the message.
-fn valid_with(
+pub(crate) fn valid_with(
     user: &str,
     domain: &str,
     av_pairs: &[(u16, Vec<u8>)],
@@ -330,7 +330,7 @@ fn valid_with(
     }
 }
 
-fn build(m: &Msg, negotiate: &[u8], challenge: &[u8]) -> Vec<u8> {
+pub(crate) fn build(m: &Msg, negotiate: &[u8], challenge: &[u8]) -> Vec<u8> {
     let fields: [&[u8]; 6] = [&m.lm, &m.nt, &m.domain, &m.user, &m.workstation, &m.key];
     let mut msg = b"NTLMSSP\0".to_vec();
     msg.put_u32(3);
