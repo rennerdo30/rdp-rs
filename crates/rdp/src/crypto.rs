@@ -327,6 +327,16 @@ pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
     md5(&outer)
 }
 
+/// Equality of two byte strings in time that does not depend on where they
+/// differ (false at once for different lengths, which are not secret).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
 /// RC4 stream cipher. NTLM keeps one handle per direction for the whole session.
 pub struct Rc4 {
     s: [u8; 256],
