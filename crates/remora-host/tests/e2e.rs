@@ -258,6 +258,19 @@ fn client_sees_the_desktop_and_its_input_arrives() {
         c.framebuffer().pixels[60 * usize::from(W) + 120] == 0x00FF_FFFF
     });
     client.disconnect();
+
+    // The client left with Up and the right button held: the host lets go
+    // of both, so nothing stays down for the next client.
+    let released = [
+        Rec::Key(0x48, true, false),
+        Rec::Button(Button::Right, false),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.log.lock().unwrap().len() < expected.len() + released.len() {
+        assert!(Instant::now() < deadline, "held input was not released");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(host.log.lock().unwrap()[expected.len()..], released);
 }
 
 #[test]
