@@ -20,8 +20,9 @@ version: no NLA, no clipboard, no audio, one monitor, one client at a time.
 - Keyboard (scancodes and Unicode) and mouse (move, five buttons, vertical
   and horizontal wheel), fast-path and slow-path.
 - Backends: `--demo` (a test pattern that shows the input it receives, on any
-  platform) and Windows (DXGI Desktop Duplication of the primary monitor,
-  SendInput). Linux and macOS run `--demo` only for now.
+  platform), Windows (DXGI Desktop Duplication of the primary monitor,
+  SendInput) and macOS (ScreenCaptureKit of the main display, Quartz events).
+  Linux runs `--demo` only for now.
 
 ## Try it locally with the demo pattern
 
@@ -61,6 +62,39 @@ The host runs in the user's session: the lock screen, UAC prompts and
 Ctrl+Alt+Del (the secure desktop) are not captured and take no input, and
 windows of elevated programs ignore its input unless the host runs elevated.
 An HDR desktop is not supported yet.
+
+## Run the macOS backend (on another machine)
+
+Never on the Mac you work at: the client's input goes to that desktop.
+
+1. Copy `remora-host` to the Mac and log on there as the user whose desktop
+   should be shared. The host runs in that user's session.
+2. Grant two permissions to the program that runs `remora-host` (the
+   terminal app when you start it from a shell, or the `remora-host` binary
+   itself when something else launches it), in System Settings > Privacy &
+   Security:
+   - **Screen & System Audio Recording** (needed): without it the host
+     refuses to start. The first refusal also makes macOS show its prompt;
+     allow it there or in the settings, then start the host again (macOS
+     applies the grant to programs started afterwards).
+   - **Accessibility** (needed for input): without it the host starts, says
+     so, and clients can watch but their keyboard and mouse input is dropped.
+     The host looks again every few seconds and logs when the grant arrived,
+     so no restart is needed.
+3. `remora-host set-password`, then `remora-host run` (port 3390, all
+   interfaces). It prints the fingerprint and a warning that it is reachable
+   from the network. The first time, macOS may ask whether `remora-host` may
+   accept incoming network connections: allow it, or run with
+   `--bind 127.0.0.1` and an SSH tunnel.
+4. Connect from Remora to `<mac>:3390`. Ctrl+C on the host ends it; held
+   keys and mouse buttons are released.
+
+Limits: the main display only (at its native resolution, 30 frames per
+second at most); no login window or lock screen (the host runs in the user's
+session); the pointer shape is not sent (the client draws its own pointer);
+Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
+the Windows keys are Command and Alt is Option (Apple's own mapping for PC
+keyboards). Nothing here runs as a LaunchAgent or daemon yet.
 
 ## Security model
 

@@ -12,7 +12,7 @@ and its security model for users: `crates/remora-host/README.md`.
 | Transport | `rdp::server::transport` | TCP, the TLS upgrade (rustls as server), PDU framing; a reader thread, so no socket read timeouts |
 | Core | `crates/remora-host/src/host.rs`, `tiles.rs` | Accept loop, one session at a time, logon check, frame pacing, damage tiles, input delivery |
 | Identity | `auth.rs`, `cert.rs`, `paths.rs` | Argon2id password hash, rate limit, self-signed certificate with a protected key, data directory |
-| Backends | `backend/` | `Capturer`, `InputSink`, `Authenticator`; demo, Windows, unsupported (Linux, macOS) |
+| Backends | `backend/` | `Capturer`, `InputSink`, `Authenticator`; demo, Windows, macOS, unsupported (Linux) |
 
 ### Protocol module (`rdp::server`)
 
@@ -109,7 +109,23 @@ rectangles; the first frame covers everything.
   ACCESS_LOST); SendInput with scancodes, Unicode, absolute coordinates over
   the virtual desktop, X buttons and both wheels; Pause (E1) as VK_PAUSE;
   synchronize toggles Caps, Num and Scroll Lock to the client's state.
-- Linux, macOS: an error that says the platform is not supported yet.
+- macOS (RDP-92): ScreenCaptureKit of the main display (`SCStream` at the
+  display's native pixel size, BGRA, 30 fps at most, no cursor; complete
+  frames only, the dirty rectangles in pixels as damage; the callback copies
+  the changed rows into a shared picture and the capturer hands them over);
+  Quartz events for input (`CGEventPost` at the HID tap from one HID system
+  state source): virtual key codes mapped from the scancodes, flagged with
+  the modifiers the client holds, Unicode events with paired surrogates, drag
+  events while a button is held, click counts from the user's double-click
+  time, line scrolling for both wheels, Caps Lock synchronized through IOKit's
+  HID system; held buttons and modifiers are released when the session ends.
+  The pure mapping and the picture logic (`backend/macos/map.rs`,
+  `picture.rs`) are compiled and tested on every platform. It needs Screen
+  Recording (the host refuses to start without it) and Accessibility (the
+  host starts without it, says so, and input is dropped until it is granted).
+  Main display only; no login window or lock screen (the host runs in the
+  user's session); no cursor shape; not a LaunchAgent yet.
+- Linux: an error that says the platform is not supported yet.
 
 ## Security model
 
@@ -133,9 +149,9 @@ buffers are not).
   keyboard, Unicode, mouse, both wheels, live updates, a second client
   refused), `wrong_password_is_refused_without_a_picture`,
   `client_without_tls_is_refused`.
-- The Windows capture and input code is compiled and its pure mapping logic
-  is tested; it never runs in tests (it would show the screen and type into
-  the desktop of the machine running them).
+- The Windows and macOS capture and input code is compiled and its pure
+  mapping logic is tested; it never runs in tests (it would show the screen
+  and type into the desktop of the machine running them).
 
 ## Roadmap
 
@@ -151,6 +167,7 @@ buffers are not).
 5. A Windows service that follows the console session and the secure desktop
    (lock screen, UAC), with input for elevated windows.
 6. Linux (xdg-desktop-portal RemoteDesktop and ScreenCast with PipeWire; X11
-   XShm and XTest) and macOS (ScreenCaptureKit, CGEvent, TCC permissions)
-   backends.
+   XShm and XTest) backends. macOS (ScreenCaptureKit, CGEvent, TCC
+   permissions) is done for the MVP (RDP-92); still to do there: several
+   displays, a LaunchAgent, cursor shapes.
 7. The pointer shape (color and large pointers) and a cursor-only update path.
