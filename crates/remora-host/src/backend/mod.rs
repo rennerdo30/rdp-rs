@@ -4,7 +4,9 @@
 //! - [`demo`]: an animated test pattern that draws the input it receives;
 //!   cross-platform, used by the tests and safe to run anywhere.
 //! - `windows`: DXGI Desktop Duplication and SendInput (Windows only).
-//! - [`unsupported`]: Linux and macOS, which have no backend yet.
+//! - `macos`: ScreenCaptureKit and Quartz events (macOS only; its pure
+//!   mapping logic is compiled into the tests on every platform).
+//! - [`unsupported`]: Linux, which has no backend yet.
 
 use std::io;
 use std::time::Duration;
@@ -12,6 +14,8 @@ use std::time::Duration;
 pub use rdp::server::Rect;
 
 pub mod demo;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos;
 pub mod unsupported;
 #[cfg(windows)]
 pub mod windows;
@@ -96,14 +100,19 @@ pub enum CaptureMode {
     Gdi,
 }
 
-/// The platform's backend: the Windows desktop, or an error that says this
-/// platform is not supported yet.
+/// The platform's backend: the Windows or macOS desktop, or an error that
+/// says this platform is not supported yet.
 pub fn os_backend(mode: CaptureMode) -> io::Result<Backend> {
     #[cfg(windows)]
     {
         windows::backend(mode)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
+        macos::backend()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = mode;
         unsupported::backend()
