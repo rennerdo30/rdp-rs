@@ -86,11 +86,19 @@ Never on the Mac you work at: the client's input goes to that desktop.
    from the network. The first time, macOS may ask whether `remora-host` may
    accept incoming network connections: allow it, or run with
    `--bind 127.0.0.1` and an SSH tunnel.
-4. Connect from Remora to `<mac>:3390`. Ctrl+C on the host ends it; held
-   keys and mouse buttons are released.
+4. Connect from Remora to `<mac>:3390`. Keys and mouse buttons a client
+   still holds when its session ends are released (the host core does this
+   for every backend). Ctrl+C ends the host process at once without that
+   cleanup, so disconnect the client first.
 
 Limits: the main display only (at its native resolution, 30 frames per
-second at most); no login window or lock screen (the host runs in the user's
+second at most). If macOS stops the capture (display sleep or
+reconfiguration, a permission change) the host restarts it, at most once per
+second, and ends the session only after 30 s without success. A display
+resize or mode change does not resize the session: the new display is scaled
+into the old picture size until the client reconnects. The dirty-rectangle
+unit of the capture (pixels, as the SDK documents) is not yet measured on
+real hardware. No login window or lock screen (the host runs in the user's
 session); the pointer shape is not sent (the client draws its own pointer);
 Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
 the Windows keys are Command and Alt is Option (Apple's own mapping for PC

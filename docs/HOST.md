@@ -74,9 +74,11 @@ tick asks the capturer for a frame (no wait), copies the damaged 64 x 64
 cells into its shadow copy and sends only the cells whose pixels changed,
 plus any area the client asked for again. Nothing is sent while Suppress
 Output is in force. Input goes to the `InputSink` as it arrives; a button
-event at a new position moves the pointer first. A second client is closed
-at once while a session runs; an address with too many wrong passwords is
-closed before TLS.
+event at a new position moves the pointer first. The keys and buttons a
+client still holds when its session ends (it leaves, the connection breaks,
+an error) are released through the sink, on every backend. A second client
+is closed at once while a session runs; an address with too many wrong
+passwords is closed before TLS.
 
 ### Backend traits
 
@@ -111,17 +113,30 @@ rectangles; the first frame covers everything.
   synchronize toggles Caps, Num and Scroll Lock to the client's state.
 - macOS (RDP-92): ScreenCaptureKit of the main display (`SCStream` at the
   display's native pixel size, BGRA, 30 fps at most, no cursor; complete
-  frames only, the dirty rectangles in pixels as damage; the callback copies
-  the changed rows into a shared picture and the capturer hands them over);
+  frames only, the dirty rectangles as damage; the callback copies the
+  changed rows into a shared picture and the capturer hands them over). The
+  SDK header documents the dirty-rectangle unit as pixels and the code
+  relies on that, but it has not been measured on real hardware yet (it
+  needs Screen Recording; `remora-host run -v` traces the first frames'
+  size and rectangle extent to settle it). When ScreenCaptureKit stops the
+  stream with an error (display sleep or reconfiguration, a permission
+  change) the capturer starts a new stream at most once per second, shows no
+  new picture meanwhile, takes the first frame after the restart as
+  wholly changed, re-reads the display geometry for the input mapping, and
+  reports an error (which ends the session) only after 30 s without
+  success. The picture keeps the size the session started with: after a
+  display resize the new display is scaled into the old size, and a client
+  reconnects to get the new size (desktop resize is on the roadmap);
   Quartz events for input (`CGEventPost` at the HID tap from one HID system
   state source): virtual key codes mapped from the scancodes, flagged with
   the modifiers the client holds, Unicode events with paired surrogates, drag
   events while a button is held, click counts from the user's double-click
   time, line scrolling for both wheels, Caps Lock synchronized through IOKit's
-  HID system; held buttons and modifiers are released when the session ends.
-  The pure mapping and the picture logic (`backend/macos/map.rs`,
-  `picture.rs`) are compiled and tested on every platform. It needs Screen
-  Recording (the host refuses to start without it) and Accessibility (the
+  HID system, re-read before every decision and at most once per second on
+  key events.
+  The pure mapping, picture and restart-timing logic (`backend/macos/map.rs`,
+  `picture.rs`, `outage.rs`) are compiled and tested on every platform. It
+  needs Screen Recording (the host refuses to start without it) and Accessibility (the
   host starts without it, says so, and input is dropped until it is granted).
   Main display only; no login window or lock screen (the host runs in the
   user's session); no cursor shape; not a LaunchAgent yet.
