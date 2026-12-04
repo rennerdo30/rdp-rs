@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Remora Host on macOS (experimental).** `remora-host run` on a Mac (built and tested on macOS 27 with Apple silicon; ScreenCaptureKit needs macOS 12.3 or later) shares the main display with keyboard and mouse: ScreenCaptureKit at full Retina resolution, sending only what changed, and Quartz input with Apple's mapping for PC keyboards (Alt is Option, the Windows keys are Command; on Japanese keyboards Muhenkan is Eisu and Henkan is Kana). It needs Screen Recording and, for input, Accessibility in System Settings > Privacy & Security, and says so when they are missing. It wakes a sleeping display and keeps it awake while a client is connected. Checked live: the picture of a locked, sleeping MacBook reaches Remora at 3024x1964; keyboard and mouse are not checked live yet (RDP-92).
+- **No stuck keys after a client leaves.** When a client disconnects while holding a key or mouse button, Remora Host now releases it, on Windows and macOS, so the next client does not get shifted letters or endless drags (RDP-92).
+
 ## 0.1.0-beta.15
 
 - **Caps Lock no longer gets stuck on.** Tabbing back into a session no longer turns the remote Caps Lock on, and Caps Lock (on a Japanese keyboard the 英数 key) switches it on and off each time. When a session connects or gets the keyboard back, the remote Caps, Num and Scroll Lock are set to this PC's. With **Automatic** or **Translate** typing, this PC's Caps Lock already decides the case, so the remote one stays off (RDP-91).

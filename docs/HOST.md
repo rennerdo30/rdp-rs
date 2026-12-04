@@ -12,7 +12,7 @@ and its security model for users: `crates/remora-host/README.md`.
 | Transport | `rdp::server::transport` | TCP, the TLS upgrade (rustls as server), PDU framing; a reader thread, so no socket read timeouts |
 | Core | `crates/remora-host/src/host.rs`, `tiles.rs` | Accept loop, one session at a time, logon check, frame pacing, damage tiles, input delivery |
 | Identity | `auth.rs`, `cert.rs`, `paths.rs` | Argon2id password hash, rate limit, self-signed certificate with a protected key, data directory |
-| Backends | `backend/` | `Capturer`, `InputSink`, `Authenticator`; demo, Windows, unsupported (Linux, macOS) |
+| Backends | `backend/` | `Capturer`, `InputSink`, `Authenticator`; demo, Windows, macOS, unsupported (Linux) |
 
 ### Protocol module (`rdp::server`)
 
@@ -74,9 +74,14 @@ tick asks the capturer for a frame (no wait), copies the damaged 64 x 64
 cells into its shadow copy and sends only the cells whose pixels changed,
 plus any area the client asked for again. Nothing is sent while Suppress
 Output is in force. Input goes to the `InputSink` as it arrives; a button
-event at a new position moves the pointer first. A second client is closed
-at once while a session runs; an address with too many wrong passwords is
-closed before TLS.
+event at a new position moves the pointer first. The sink is told when a
+session becomes active (`session_started`, before any input), so that it can
+drop what the previous client left (the macOS sink takes the real pointer
+position again for the first move). The keys and buttons a
+client still holds when its session ends (it leaves, the connection breaks,
+an error) are released through the sink, on every backend. A second client
+is closed at once while a session runs; an address with too many wrong
+passwords is closed before TLS.
 
 ### Backend traits
 
@@ -92,6 +97,7 @@ trait InputSink: Send {
     fn button(&mut self, b: Button, down: bool);
     fn wheel(&mut self, delta: i16, horizontal: bool);
     fn sync(&mut self, toggles: Toggles);
+    fn session_started(&mut self) {} // default: nothing
 }
 trait Authenticator: Send + Sync {
     fn check(&self, user: &str, domain: &str, password: &str) -> bool;
@@ -109,7 +115,65 @@ rectangles; the first frame covers everything.
   ACCESS_LOST); SendInput with scancodes, Unicode, absolute coordinates over
   the virtual desktop, X buttons and both wheels; Pause (E1) as VK_PAUSE;
   synchronize toggles Caps, Num and Scroll Lock to the client's state.
-- Linux, macOS: an error that says the platform is not supported yet.
+- macOS (RDP-92): ScreenCaptureKit of the main display (`SCStream` at the
+  display's native pixel size, BGRA, 30 fps at most, no cursor; complete
+  frames only, the dirty rectangles as damage; the callback copies the
+  changed rows into a shared picture and the capturer hands them over). The
+  dirty rectangles are in pixels, as the SDK header documents and as
+  measured on a 2x MacBook display (3024x1964 frames, rectangles reaching
+  3024 and 1964; `remora-host run -v` traces the first frames' size and
+  rectangle extent). When ScreenCaptureKit stops the
+  stream with an error (display sleep or reconfiguration, a permission
+  change) the capturer starts a new stream at most once per second, shows no
+  new picture meanwhile, takes the first frame after the restart as
+  wholly changed, re-reads the display geometry for the input mapping, and
+  reports an error (which ends the session) only after 30 s without
+  success while a client's session is active (the outage window starts
+  afresh at every session start; a host without a client never gives up).
+  A restart attempt runs on the session thread and holds up input
+  and frames for at most 7 s (2 s for the display list, 2 s for the start,
+  and up to 3 s of waiting for a display that was just woken; the dead
+  stream is stopped on a separate thread and a start that fails or times
+  out is stopped there too); at the first start the limit is 5 s each.
+  A sleeping display and a locked screen are the normal state of a Mac
+  nobody sits at, and ScreenCaptureKit lists no display then. Before every
+  start attempt that finds the display asleep (`CGDisplayIsAsleep`), or
+  no display listed, the capturer declares user activity to the power
+  manager (`IOPMAssertionDeclareUserActivity`, `kIOPMUserActiveLocal`: a
+  power-management call, not an input event) and repeats the lookup in
+  250 ms steps for up to 3 s. The picture size comes from Quartz
+  (`CGDisplayBounds` and the display mode), which knows the display while
+  it sleeps (measured on a locked, sleeping MacBook: 3024x1964 pixels,
+  1512x982 points), so `ScreenCaptureKitCapturer::new` does not fail
+  because of a sleeping display: if no stream can start it begins with
+  none, in the outage state, and `next_frame` retries. Only a missing
+  Screen Recording grant (checked in `backend()`) or a Mac with no display
+  at all (lid closed without an external display, not tested) refuses to
+  start. While a session is active the capturer holds a
+  `PreventUserIdleDisplaySleep` assertion ("Remora Host session"): the host
+  core calls the new `Capturer::session_started` when a session becomes
+  active and `Capturer::session_ended` at every session end (client left,
+  error, host stop; once per started session, tested end to end), where the
+  keys the client held are released. The picture keeps the size the session started with: after a
+  display resize the new display is scaled into the old size, and a client
+  reconnects to get the new size (desktop resize is on the roadmap);
+  Quartz events for input (`CGEventPost` at the HID tap from one HID system
+  state source): virtual key codes mapped from the scancodes, flagged with
+  the modifiers the client holds, Unicode events with paired surrogates, drag
+  events while a button is held, click counts from the user's double-click
+  time, line scrolling for both wheels, Caps Lock synchronized through IOKit's
+  HID system, re-read before every decision and at most once per second on
+  key events.
+  The pure mapping, picture and restart-timing logic (`backend/macos/map.rs`,
+  `picture.rs`, `outage.rs`) are compiled and tested on every platform. It
+  needs Screen Recording (the host refuses to start without it) and Accessibility (the
+  host starts without it, says so, and input is dropped until it is granted).
+  Main display only; input does not reach the login window or lock screen
+  (the host runs in the user's session; a later issue), although the
+  picture of a locked screen arrives once the display is woken (frames
+  were measured on a locked Mac; the lock window's look in the client has
+  not been checked); no cursor shape; not a LaunchAgent yet.
+- Linux: an error that says the platform is not supported yet.
 
 ## Security model
 
@@ -133,9 +197,9 @@ buffers are not).
   keyboard, Unicode, mouse, both wheels, live updates, a second client
   refused), `wrong_password_is_refused_without_a_picture`,
   `client_without_tls_is_refused`.
-- The Windows capture and input code is compiled and its pure mapping logic
-  is tested; it never runs in tests (it would show the screen and type into
-  the desktop of the machine running them).
+- The Windows and macOS capture and input code is compiled and its pure
+  mapping logic is tested; it never runs in tests (it would show the screen
+  and type into the desktop of the machine running them).
 
 ## Roadmap
 
@@ -151,6 +215,7 @@ buffers are not).
 5. A Windows service that follows the console session and the secure desktop
    (lock screen, UAC), with input for elevated windows.
 6. Linux (xdg-desktop-portal RemoteDesktop and ScreenCast with PipeWire; X11
-   XShm and XTest) and macOS (ScreenCaptureKit, CGEvent, TCC permissions)
-   backends.
+   XShm and XTest) backends. macOS (ScreenCaptureKit, CGEvent, TCC
+   permissions) is done for the MVP (RDP-92); still to do there: several
+   displays, a LaunchAgent, cursor shapes.
 7. The pointer shape (color and large pointers) and a cursor-only update path.

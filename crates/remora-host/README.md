@@ -20,8 +20,9 @@ version: no NLA, no clipboard, no audio, one monitor, one client at a time.
 - Keyboard (scancodes and Unicode) and mouse (move, five buttons, vertical
   and horizontal wheel), fast-path and slow-path.
 - Backends: `--demo` (a test pattern that shows the input it receives, on any
-  platform) and Windows (DXGI Desktop Duplication of the primary monitor,
-  SendInput). Linux and macOS run `--demo` only for now.
+  platform), Windows (DXGI Desktop Duplication of the primary monitor,
+  SendInput) and macOS (ScreenCaptureKit of the main display, Quartz events).
+  Linux runs `--demo` only for now.
 
 ## Try it locally with the demo pattern
 
@@ -61,6 +62,67 @@ The host runs in the user's session: the lock screen, UAC prompts and
 Ctrl+Alt+Del (the secure desktop) are not captured and take no input, and
 windows of elevated programs ignore its input unless the host runs elevated.
 An HDR desktop is not supported yet.
+
+## Run the macOS backend (on another machine)
+
+Never on the Mac you work at: the client's input goes to that desktop.
+
+1. Copy `remora-host` to the Mac and log on there as the user whose desktop
+   should be shared. The host runs in that user's session.
+2. Grant two permissions to the program that runs `remora-host` (the
+   terminal app when you start it from a shell, or the `remora-host` binary
+   itself when something else launches it), in System Settings > Privacy &
+   Security:
+   - **Screen & System Audio Recording** (needed): without it the host
+     refuses to start. The first refusal also makes macOS show its prompt;
+     allow it there or in the settings, then start the host again (macOS
+     applies the grant to programs started afterwards).
+   - **Accessibility** (needed for input): without it the host starts, says
+     so, and clients can watch but their keyboard and mouse input is dropped.
+     The host looks again every few seconds and logs when the grant arrived,
+     so no restart is needed.
+3. `remora-host set-password`, then `remora-host run` (port 3390, all
+   interfaces). It prints the fingerprint and a warning that it is reachable
+   from the network. The first time, macOS may ask whether `remora-host` may
+   accept incoming network connections: allow it, or run with
+   `--bind 127.0.0.1` and an SSH tunnel.
+4. Connect from Remora to `<mac>:3390`. Keys and mouse buttons a client
+   still holds when its session ends are released (the host core does this
+   for every backend). Ctrl+C ends the host process at once without that
+   cleanup, so disconnect the client first.
+
+A Mac nobody sits at has a sleeping display, and ScreenCaptureKit lists no
+display then. The host wakes it (an IOKit power-management call; it posts no
+keyboard or mouse event) when it starts and before every attempt to start the
+capture that finds the display asleep, and holds the display awake while a
+client is connected (`pmset -g assertions` shows "Remora Host session"). If
+the capture cannot start yet, the host starts anyway, listens, and tries
+again while a client is connected: the first picture can take a few seconds
+after the client connects. A MacBook with its lid closed and no external
+display may have no display at all to capture; the host then refuses to
+start and says so.
+
+When the Mac is locked, waking the display brings up the lock screen:
+ScreenCaptureKit delivers frames for it (measured: the capture starts and
+frames arrive while the screen is locked; what the client's picture shows of
+the lock window has not been looked at yet). The client's keyboard and mouse
+input does not reach the login or lock window (the host runs in the user's
+session; that is a later issue), so a locked Mac can be watched but not
+unlocked from the client.
+
+Limits: the main display only (at its native resolution, 30 frames per
+second at most). If macOS stops the capture (display sleep or
+reconfiguration, a permission change) the host restarts it, at most once per
+second, and ends the session only after 30 s without success while a client
+is connected (the host itself never gives up, and every session starts a
+whole 30 s window); while macOS answers slowly, one restart attempt holds up
+the picture and the client's input for at most 7 s. A display
+resize or mode change does not resize the session: the new display is scaled
+into the old picture size until the client reconnects. No input for the login window or lock screen (the host runs in
+the user's session); the pointer shape is not sent (the client draws its own pointer);
+Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
+the Windows keys are Command and Alt is Option (Apple's own mapping for PC
+keyboards). Nothing here runs as a LaunchAgent or daemon yet.
 
 ## Security model
 
