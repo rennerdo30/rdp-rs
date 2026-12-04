@@ -113,12 +113,15 @@ impl Picture {
 
     /// Takes in a frame of `src_size` pixels (`src_stride` bytes per row)
     /// whose changed areas are `rects` (in the frame's pixels), or None
-    /// when the system named none.
+    /// when the system gave no list of them.
     ///
     /// The first frame, a frame of another size than the picture (the
-    /// display changed mode under the stream) and a frame without areas are
-    /// all taken as wholly changed: the overlap is copied and the damage is
-    /// the whole picture. Otherwise only the rows of the areas are copied.
+    /// display changed mode under the stream) and a frame without a list
+    /// of areas are all taken as wholly changed: the overlap is copied and
+    /// the damage is the whole picture. Otherwise only the rows of the
+    /// areas are copied. A list with no area in it (or none inside the
+    /// picture) says nothing changed: the picture and its damage stay as
+    /// they are.
     pub fn update(
         &mut self,
         src: &[u8],
@@ -128,7 +131,6 @@ impl Picture {
     ) {
         let (w, h) = (usize::from(self.size.0), usize::from(self.size.1));
         let same_size = src_size == (w, h) && src_stride >= w * 4;
-        let rects = rects.filter(|r| !r.is_empty());
         match rects {
             Some(rects) if same_size && self.started => {
                 let rects: Vec<Rect> = rects
@@ -226,6 +228,44 @@ mod tests {
     }
 
     #[test]
+    fn a_list_without_any_area_inside_the_picture_is_no_change() {
+        let mut p = Picture::new((8, 8));
+        p.update(&frame(8, 8, 32, 0), (8, 8), 32, None);
+        p.take_into(&mut vec![0; 8 * 8 * 4]);
+        // An empty list, and one whose only area lies outside.
+        p.update(&frame(8, 8, 32, 1), (8, 8), 32, Some(&[]));
+        p.update(
+            &frame(8, 8, 32, 1),
+            (8, 8),
+            32,
+            Some(&[Rect::new(9, 0, 1, 1)]),
+        );
+        assert!(!p.has_damage(), "nothing changed, nothing to send");
+        assert_eq!(blue(&p, 0, 0), 0, "and nothing was copied");
+
+        // Damage that is waiting stays when an empty list follows.
+        p.update(
+            &frame(8, 8, 32, 2),
+            (8, 8),
+            32,
+            Some(&[Rect::new(1, 1, 2, 2)]),
+        );
+        p.update(&frame(8, 8, 32, 3), (8, 8), 32, Some(&[]));
+        assert_eq!(p.damage(), [Rect::new(1, 1, 2, 2)]);
+        assert_eq!(blue(&p, 1, 1), 2);
+    }
+
+    #[test]
+    fn a_frame_without_a_list_of_areas_is_wholly_changed() {
+        let mut p = Picture::new((4, 3));
+        p.update(&frame(4, 3, 16, 1), (4, 3), 16, None);
+        p.take_into(&mut [0; 4 * 3 * 4]);
+        p.update(&frame(4, 3, 16, 5), (4, 3), 16, None);
+        assert_eq!(p.damage(), [Rect::new(0, 0, 4, 3)]);
+        assert_eq!(blue(&p, 3, 2), 5);
+    }
+
+    #[test]
     fn damage_accumulates_until_taken_and_is_clipped() {
         let mut p = Picture::new((8, 8));
         p.update(&frame(8, 8, 32, 0), (8, 8), 32, None);
@@ -307,6 +347,23 @@ mod tests {
             Some(&[Rect::new(0, 2, 4, 2)]),
         );
         assert_eq!(blue(&p, 0, 2), 0, "rows past the buffer are skipped");
+    }
+
+    #[test]
+    fn a_short_source_buffer_with_areas_copies_the_rows_it_has() {
+        let mut p = Picture::new((4, 4));
+        p.update(&frame(4, 4, 16, 1), (4, 4), 16, None);
+        p.take_into(&mut [0; 64]);
+        // The buffer holds one row and a half of the four it claims; the
+        // area covers rows 0 to 2.
+        let mut short = frame(4, 2, 16, 7);
+        short.truncate(16 + 8);
+        p.update(&short, (4, 4), 16, Some(&[Rect::new(0, 0, 4, 3)]));
+        assert_eq!(blue(&p, 0, 0), 7, "the complete row is copied");
+        assert_eq!(blue(&p, 3, 0), 7);
+        assert_eq!(blue(&p, 0, 1), 1, "the cut row is skipped whole");
+        assert_eq!(blue(&p, 0, 2), 1, "rows past the buffer stay");
+        assert_eq!(p.damage(), [Rect::new(0, 0, 4, 3)]);
     }
 
     #[test]

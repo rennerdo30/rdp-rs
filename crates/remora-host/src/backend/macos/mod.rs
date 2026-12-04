@@ -11,10 +11,19 @@
 //! start; without Accessibility clients can watch but their input is
 //! dropped, and the host says so at start.
 //!
+//! A capture stream that ScreenCaptureKit stops with an error (display
+//! sleep, display reconfiguration, a permission change) is restarted at most
+//! once per second and reported as an error only after 30 s without success;
+//! the input mapping follows the display's new geometry. The picture keeps
+//! its starting size (RDP has no resize here yet): after a display mode
+//! change a client reconnects to get the new size.
+//!
 //! [`map`] holds the pure mapping logic (key codes, flags, coordinates,
-//! damage, clicks, wheel) and is tested on every platform.
+//! damage, clicks, wheel), [`picture`] the damage bookkeeping and [`outage`]
+//! the restart timing; all are tested on every platform.
 
 pub mod map;
+pub mod outage;
 pub mod picture;
 
 #[cfg(target_os = "macos")]

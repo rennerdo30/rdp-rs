@@ -10,6 +10,8 @@ type MachPort = u32;
 type KernReturn = i32;
 
 const KERN_SUCCESS: KernReturn = 0;
+/// `kIOMainPortDefault`: IOKit documents MACH_PORT_NULL (0) as the default\n/// main port, so the value is passed directly instead of linking the extern\n/// static (which only macOS 12 and later export).
+const IO_MAIN_PORT_DEFAULT: MachPort = 0;
 /// `kIOHIDParamConnectType`: a connection for reading and setting HID
 /// parameters (`IOHIDLib.h`).
 const IOHID_PARAM_CONNECT_TYPE: u32 = 1;
@@ -27,7 +29,6 @@ unsafe extern "C" {
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
-    static kIOMainPortDefault: MachPort;
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     /// Consumes `matching`.
     fn IOServiceGetMatchingService(main_port: MachPort, matching: *mut c_void) -> MachPort;
@@ -82,7 +83,7 @@ impl CapsLock {
             if matching.is_null() {
                 return Err(io::Error::other("IOServiceMatching(IOHIDSystem) failed"));
             }
-            let service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+            let service = IOServiceGetMatchingService(IO_MAIN_PORT_DEFAULT, matching);
             if service == 0 {
                 return Err(io::Error::other("the IOHIDSystem service was not found"));
             }

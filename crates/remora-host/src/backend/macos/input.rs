@@ -14,6 +14,12 @@
 //! seconds, logs when it was granted, and keeps its key and button state in
 //! step meanwhile.
 //!
+//! Keys and buttons a client still holds when its session ends are released
+//! by the host core, which sends their up events through this sink; the sink
+//! has no session-end hook of its own. Caps Lock is read from the HID system
+//! before every decision and at most once per second on key events, so the
+//! flag it sets follows the Mac's own state.
+//!
 //! The mapping lives in [`map`] with tests; the posting is only run by the
 //! host, never by the tests (it would type into the desktop of the machine
 //! running them).
@@ -29,7 +35,8 @@ use objc2_core_graphics::{
     CGEventType, CGMouseButton, CGScrollEventUnit,
 };
 
-use super::map::{self, DisplayMap, Modifiers, Mouse, MouseKind, Utf16Pairs, Wheel};
+use super::map::{self, Modifiers, Mouse, MouseKind, SharedMap, Utf16Pairs, Wheel};
+use super::outage::Throttle;
 use super::sys::{self, CapsLock};
 use crate::backend::{Button, InputSink, Toggles};
 use crate::info;
@@ -37,6 +44,14 @@ use crate::info;
 /// How often an untrusted sink looks again whether Accessibility was
 /// granted.
 const TRUST_RECHECK: Duration = Duration::from_secs(3);
+
+/// How often the real Caps Lock state is read again on key events, so that
+/// the flag the sink sets never contradicts the Mac's own state for long
+/// (the user may press the Mac's own Caps Lock key).
+const CAPS_REFRESH: Duration = Duration::from_secs(1);
+
+/// How often the user's double-click interval is read again.
+const DOUBLE_CLICK_REFRESH: Duration = Duration::from_secs(5);
 
 /// The double-click time when the user's setting cannot be read (AppKit's
 /// default).
@@ -81,14 +96,21 @@ fn mouse_type(kind: MouseKind) -> CGEventType {
 /// Posts input events into the logged-in user's session.
 pub struct QuartzInputSink {
     source: CFRetained<CGEventSource>,
-    map: DisplayMap,
+    /// The captured display; the capturer updates it after a restart.
+    map: SharedMap,
     mods: Modifiers,
     mouse: Mouse,
     wheel: Wheel,
     pairs: Utf16Pairs,
-    /// The pointer's last position (global points).
+    /// The pointer's last position (global points); only meaningful once
+    /// `moved`.
     pos: (f64, f64),
+    /// True once the client has moved the pointer since the sink started.
+    moved: bool,
     caps: Option<CapsLock>,
+    caps_refresh: Throttle,
+    click_interval: Duration,
+    click_refresh: Throttle,
     trusted: bool,
     /// When an untrusted sink last looked at the permission.
     checked: Instant,
@@ -106,7 +128,7 @@ unsafe impl Send for QuartzInputSink {}
 impl QuartzInputSink {
     /// `map`: the captured display; `trusted`: the Accessibility state the
     /// backend found at start.
-    pub fn new(map: DisplayMap, trusted: bool) -> std::io::Result<QuartzInputSink> {
+    pub fn new(map: SharedMap, trusted: bool) -> std::io::Result<QuartzInputSink> {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .ok_or_else(|| std::io::Error::other("CGEventSourceCreate failed"))?;
         let caps = match CapsLock::open() {
@@ -116,6 +138,7 @@ impl QuartzInputSink {
                 None
             }
         };
+        let pos = map.get().origin;
         Ok(QuartzInputSink {
             source,
             map,
@@ -123,8 +146,12 @@ impl QuartzInputSink {
             mouse: Mouse::default(),
             wheel: Wheel::default(),
             pairs: Utf16Pairs::default(),
-            pos: pointer_position().unwrap_or(map.origin),
+            pos,
+            moved: false,
             caps,
+            caps_refresh: Throttle::new(CAPS_REFRESH),
+            click_interval: DEFAULT_DOUBLE_CLICK,
+            click_refresh: Throttle::new(DOUBLE_CLICK_REFRESH),
             trusted,
             checked: Instant::now(),
             said_untrusted: false,
@@ -218,26 +245,55 @@ impl QuartzInputSink {
         self.post(event);
     }
 
-    /// Brings Caps Lock to `wanted` (None: the opposite of what it is now)
-    /// and returns the state the keyboard has afterwards; None when it
-    /// cannot be read.
-    fn set_caps_lock(&mut self, wanted: Option<bool>) -> Option<bool> {
+    /// Reads the keyboard's real Caps Lock state and makes the modifier
+    /// flags agree with it; None when it cannot be read.
+    fn read_caps(&mut self) -> Option<bool> {
         let caps = self.caps.as_ref()?;
-        let now = match caps.get() {
-            Ok(now) => now,
+        match caps.get() {
+            Ok(now) => {
+                self.mods.set_caps_lock(now);
+                Some(now)
+            }
             Err(e) => {
                 rdp::trace!("cannot read Caps Lock: {e}");
-                return None;
+                None
             }
+        }
+    }
+
+    /// [`read_caps`](Self::read_caps) at most once per [`CAPS_REFRESH`].
+    fn refresh_caps(&mut self) {
+        if self.caps.is_some() && self.caps_refresh.due(Instant::now()) {
+            self.read_caps();
+        }
+    }
+
+    /// Brings Caps Lock to `wanted` (None: the opposite of what it is now),
+    /// deciding from the state the keyboard has right now.
+    fn set_caps_lock(&mut self, wanted: Option<bool>) {
+        let Some(now) = self.read_caps() else {
+            return;
         };
         let wanted = wanted.unwrap_or(!now);
-        if now != wanted
-            && let Err(e) = caps.set(wanted)
-        {
-            rdp::trace!("cannot set Caps Lock: {e}");
-            return Some(now);
+        if now == wanted {
+            return;
         }
-        Some(wanted)
+        let Some(caps) = self.caps.as_ref() else {
+            return;
+        };
+        match caps.set(wanted) {
+            Ok(()) => self.mods.set_caps_lock(wanted),
+            Err(e) => rdp::trace!("cannot set Caps Lock: {e}"),
+        }
+    }
+
+    /// The user's double-click interval, read at most every
+    /// [`DOUBLE_CLICK_REFRESH`].
+    fn click_interval(&mut self) -> Duration {
+        if self.click_refresh.due(Instant::now()) {
+            self.click_interval = double_click_interval();
+        }
+        self.click_interval
     }
 }
 
@@ -250,11 +306,12 @@ impl InputSink for QuartzInputSink {
         if code == map::kvk::CAPS_LOCK {
             // A posted Caps Lock event does not toggle the lock (nor its
             // light): the HID system's lock state does, on the press.
-            if down && let Some(state) = self.set_caps_lock(None) {
-                self.mods.set_caps_lock(state);
+            if down {
+                self.set_caps_lock(None);
             }
             return;
         }
+        self.refresh_caps();
         self.mods.key(code, down);
         self.key_event(code, down);
     }
@@ -269,6 +326,7 @@ impl InputSink for QuartzInputSink {
         if units.is_empty() {
             return;
         }
+        self.refresh_caps();
         for down in [true, false] {
             let event = CGEvent::new_keyboard_event(Some(&self.source), 0, down);
             if let Some(e) = &event {
@@ -287,17 +345,32 @@ impl InputSink for QuartzInputSink {
     }
 
     fn mouse_move(&mut self, x: u16, y: u16) {
-        let to = self.map.to_points(x, y);
-        let delta = (to.0 - self.pos.0, to.1 - self.pos.1);
+        let to = self.map.get().to_points(x, y);
+        // The first move since the start has no previous position of its
+        // own: the pointer is where it is.
+        let from = if self.moved {
+            self.pos
+        } else {
+            pointer_position().unwrap_or(to)
+        };
+        let delta = (to.0 - from.0, to.1 - from.1);
         self.pos = to;
+        self.moved = true;
         let (kind, button) = self.mouse.moved();
         self.mouse_event(kind, button, None, delta);
     }
 
     fn button(&mut self, b: Button, down: bool) {
-        let (kind, button, clicks) =
-            self.mouse
-                .button(b, down, self.pos, Instant::now(), double_click_interval());
+        if !self.moved
+            && let Some(at) = pointer_position()
+        {
+            // No client move yet: the pointer is wherever it was left.
+            self.pos = at;
+        }
+        let interval = self.click_interval();
+        let (kind, button, clicks) = self
+            .mouse
+            .button(b, down, self.pos, Instant::now(), interval);
         self.mouse_event(kind, button, Some(clicks), (0.0, 0.0));
     }
 
@@ -323,21 +396,6 @@ impl InputSink for QuartzInputSink {
 
     fn sync(&mut self, toggles: Toggles) {
         // Scroll, Num and Kana Lock mean nothing on a Mac.
-        if let Some(state) = self.set_caps_lock(Some(toggles.caps_lock)) {
-            self.mods.set_caps_lock(state);
-        }
-    }
-}
-
-impl Drop for QuartzInputSink {
-    /// Nothing stays pressed after the session: held buttons and modifier
-    /// keys are released.
-    fn drop(&mut self) {
-        for (kind, button) in self.mouse.release_all() {
-            self.mouse_event(kind, button, Some(1), (0.0, 0.0));
-        }
-        for code in self.mods.release_all() {
-            self.key_event(code, false);
-        }
+        self.set_caps_lock(Some(toggles.caps_lock));
     }
 }

@@ -21,13 +21,20 @@
 //! 2x display whose first frames have rectangles reaching only half the
 //! frame's width and height, the unit is points and the constant is wrong.
 //!
-//! The pixel and damage handling is [`Picture`] with tests; the stream
-//! itself only runs when the host runs.
+//! A stream that ScreenCaptureKit stops with an error (the display sleeps
+//! or is reconfigured, a permission changes) is restarted by the capturer;
+//! see [`ScreenCaptureKitCapturer`] and [`Outage`]. The session's picture
+//! size cannot change (RDP has no resize here yet), so a display that
+//! changed size is scaled into the old size until the client reconnects.
+//!
+//! The pixel and damage handling is [`Picture`] with tests, the restart
+//! timing is [`Outage`] with tests; the stream itself only runs when the
+//! host runs.
 
 use std::io;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -53,7 +60,8 @@ use objc2_screen_capture_kit::{
     SCWindow,
 };
 
-use super::map::{self, DisplayMap};
+use super::map::{self, DisplayMap, SharedMap};
+use super::outage::{GIVE_UP_AFTER, Outage, Step};
 use super::picture::Picture;
 use crate::backend::{Capturer, Frame, Rect};
 use crate::info;
@@ -73,6 +81,10 @@ const QUEUE_DEPTH: isize = 4;
 
 /// How long the asynchronous start-up calls may take.
 const SYSTEM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The same while restarting: the session loop waits in `next_frame` for
+/// it, so an unresponsive system must not stall the client for long.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The frames after the first this many get their geometry traced (`-v`).
 const TRACED_FRAMES: u32 = 3;
@@ -192,13 +204,38 @@ fn on_sample(shared: &Shared, sample: &CMSampleBuffer) {
         return;
     }
     let rects = dirty_rects(&frame_info);
-    let first_frames = {
+    // SAFETY: the pixel buffer is valid; locked read-only for the copy.
+    if unsafe { CVPixelBufferLockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return;
+    }
+    let base = CVPixelBufferGetBaseAddress(&image);
+    let stride = CVPixelBufferGetBytesPerRow(&image);
+    let mut number = None;
+    if !base.is_null() {
+        let len = stride
+            .saturating_mul(h)
+            .min(CVPixelBufferGetDataSize(&image));
+        // SAFETY: the locked buffer holds `CVPixelBufferGetDataSize` bytes
+        // at its base address, valid until the unlock below.
+        let pixels = unsafe { std::slice::from_raw_parts(base.cast::<u8>().cast_const(), len) };
+        let size = (
+            u16::try_from(w).unwrap_or(u16::MAX),
+            u16::try_from(h).unwrap_or(u16::MAX),
+        );
+        let damage: Option<Vec<Rect>> = rects
+            .as_deref()
+            .map(|r| map::damage(r, DIRTY_RECT_UNIT, size));
         let mut st = shared.lock();
-        let n = st.frames;
+        number = Some(st.frames);
         st.frames = st.frames.saturating_add(1);
-        n < TRACED_FRAMES
-    };
-    if first_frames {
+        st.picture.update(pixels, (w, h), stride, damage.as_deref());
+        drop(st);
+        shared.ready.notify_all();
+    }
+    // SAFETY: balances the lock above.
+    unsafe { CVPixelBufferUnlockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
+
+    if number.is_some_and(|n| n < TRACED_FRAMES) {
         let extent = rects.as_deref().map(|r| {
             r.iter().fold((0.0f64, 0.0f64), |m, &(x, y, rw, rh)| {
                 (m.0.max(x + rw), m.1.max(y + rh))
@@ -213,32 +250,6 @@ fn on_sample(shared: &Shared, sample: &CMSampleBuffer) {
                 .and_then(|n| n.as_f64()),
         );
     }
-
-    // SAFETY: the pixel buffer is valid; locked read-only for the copy.
-    if unsafe { CVPixelBufferLockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) } != 0 {
-        return;
-    }
-    let base = CVPixelBufferGetBaseAddress(&image);
-    let stride = CVPixelBufferGetBytesPerRow(&image);
-    if !base.is_null() {
-        let len = stride
-            .saturating_mul(h)
-            .min(CVPixelBufferGetDataSize(&image));
-        // SAFETY: the locked buffer holds `CVPixelBufferGetDataSize` bytes
-        // at its base address, valid until the unlock below.
-        let pixels = unsafe { std::slice::from_raw_parts(base.cast::<u8>().cast_const(), len) };
-        let size = (
-            u16::try_from(w).unwrap_or(u16::MAX),
-            u16::try_from(h).unwrap_or(u16::MAX),
-        );
-        let damage: Option<Vec<Rect>> = rects.map(|r| map::damage(&r, DIRTY_RECT_UNIT, size));
-        let mut st = shared.lock();
-        st.picture.update(pixels, (w, h), stride, damage.as_deref());
-        drop(st);
-        shared.ready.notify_all();
-    }
-    // SAFETY: balances the lock above.
-    unsafe { CVPixelBufferUnlockBaseAddress(&image, CVPixelBufferLockFlags::ReadOnly) };
 }
 
 fn on_stop(shared: &Shared, error: &NSError) {
@@ -327,7 +338,7 @@ fn display_info() -> io::Result<DisplayInfo> {
 }
 
 /// The main display as ScreenCaptureKit knows it, asked synchronously.
-fn shareable_display(id: u32) -> io::Result<Retained<SCDisplay>> {
+fn shareable_display(id: u32, timeout: Duration) -> io::Result<Retained<SCDisplay>> {
     let (tx, rx) = mpsc::channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -352,14 +363,16 @@ fn shareable_display(id: u32) -> io::Result<Retained<SCDisplay>> {
     );
     // SAFETY: the block lives until the call returns; the system copies it.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
-    match rx.recv_timeout(SYSTEM_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok(Ok(display)) => Ok(display.0),
         Ok(Err(why)) => Err(io::Error::other(format!(
             "ScreenCaptureKit cannot list the displays: {why}"
         ))),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "ScreenCaptureKit did not answer within 5 s (is Screen Recording granted to this program?)",
+            format!(
+                "ScreenCaptureKit did not answer within {timeout:?} (is Screen Recording granted to this program?)"
+            ),
         )),
     }
 }
@@ -367,6 +380,7 @@ fn shareable_display(id: u32) -> io::Result<Retained<SCDisplay>> {
 /// Waits for a stream start or stop completion handler.
 fn wait_completion(
     what: &str,
+    timeout: Duration,
     start: impl FnOnce(&RcBlock<dyn Fn(*mut NSError)>),
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
@@ -379,21 +393,25 @@ fn wait_completion(
         let _ = tx.send(result);
     });
     start(&block);
-    match rx.recv_timeout(SYSTEM_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(why)) => Err(io::Error::other(format!("{what}: {why}"))),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("{what}: no answer within 5 s"),
+            format!("{what}: no answer within {timeout:?}"),
         )),
     }
 }
 
-/// The running stream and what it needs to stay alive.
+/// A running stream, what it needs to stay alive, and the picture state its
+/// callbacks fill. Every stream has its own [`Shared`]: a restarted capture
+/// starts from a fresh picture (so its first frame is full damage) and a
+/// late callback of the dead stream cannot touch it.
 struct Stream {
     stream: Retained<SCStream>,
     handler: Retained<StreamHandler>,
     _queue: DispatchRetained<DispatchQueue>,
+    shared: Arc<Shared>,
 }
 
 // SAFETY: SCStream is documented as thread safe (its methods may be called
@@ -401,23 +419,11 @@ struct Stream {
 // state is an `Arc<Shared>` of Send + Sync parts.
 unsafe impl Send for Stream {}
 
-/// Captures the main display with ScreenCaptureKit.
-pub struct ScreenCaptureKitCapturer {
-    shared: Arc<Shared>,
-    stream: Stream,
-    /// The capturer's own copy of the picture; [`Frame`]s borrow it.
-    local: Vec<u8>,
-    size: (u16, u16),
-    map: DisplayMap,
-}
-
-impl ScreenCaptureKitCapturer {
-    /// Starts capturing the main display. Needs the Screen Recording
-    /// permission (the caller checks it first for a clear message).
-    pub fn new() -> io::Result<ScreenCaptureKitCapturer> {
-        let display_info = display_info()?;
-        let display = shareable_display(display_info.id)?;
-        let size = display_info.size;
+impl Stream {
+    /// Starts capturing display `id`, scaled to `size` pixels. The
+    /// asynchronous system calls get `timeout` each.
+    fn start(id: u32, size: (u16, u16), timeout: Duration) -> io::Result<Stream> {
+        let display = shareable_display(id, timeout)?;
 
         // The whole display, no window excluded.
         let no_windows: Retained<NSArray<SCWindow>> = NSArray::new();
@@ -478,77 +484,25 @@ impl ScreenCaptureKitCapturer {
                 e.localizedDescription()
             ))
         })?;
-        wait_completion("cannot start the screen capture", |block| {
+        wait_completion("cannot start the screen capture", timeout, |block| {
             // SAFETY: the block is kept alive by the caller until it is
             // answered or the wait ends.
             unsafe { stream.startCaptureWithCompletionHandler(Some(block)) }
         })?;
-        info!(
-            "capturing display {} at {}x{} pixels ({}x{} points)",
-            display_info.id, size.0, size.1, display_info.map.points.0, display_info.map.points.1
-        );
-        Ok(ScreenCaptureKitCapturer {
-            local: vec![0; usize::from(size.0) * 4 * usize::from(size.1)],
+        Ok(Stream {
+            stream,
+            handler,
+            _queue: queue,
             shared,
-            stream: Stream {
-                stream,
-                handler,
-                _queue: queue,
-            },
-            size,
-            map: display_info.map,
         })
     }
-
-    /// The captured display's geometry for the input sink.
-    pub fn display_map(&self) -> DisplayMap {
-        self.map
-    }
 }
 
-impl Capturer for ScreenCaptureKitCapturer {
-    fn size(&self) -> (u16, u16) {
-        self.size
-    }
-
-    fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<Frame<'_>>> {
-        let mut st = self.shared.lock();
-        if st.error.is_none() && !st.picture.has_damage() {
-            st = self
-                .shared
-                .ready
-                .wait_timeout_while(st, timeout, |s| {
-                    s.error.is_none() && !s.picture.has_damage()
-                })
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        if let Some(why) = &st.error {
-            return Err(io::Error::other(format!("screen capture stopped: {why}")));
-        }
-        if !st.picture.has_damage() {
-            return Ok(None);
-        }
-        let damage = st.picture.take_into(&mut self.local);
-        drop(st);
-        Ok(Some(Frame {
-            width: self.size.0,
-            height: self.size.1,
-            stride: usize::from(self.size.0) * 4,
-            pixels: &self.local,
-            damage,
-        }))
-    }
-}
-
-impl Drop for ScreenCaptureKitCapturer {
+impl Drop for Stream {
     fn drop(&mut self) {
-        let Stream {
-            stream, handler, ..
-        } = &self.stream;
-        let stopped = wait_completion("cannot stop the screen capture", |block| {
-            // SAFETY: as in `new`.
-            unsafe { stream.stopCaptureWithCompletionHandler(Some(block)) }
+        let stopped = wait_completion("cannot stop the screen capture", SYSTEM_TIMEOUT, |block| {
+            // SAFETY: as in `start`.
+            unsafe { self.stream.stopCaptureWithCompletionHandler(Some(block)) }
         });
         if let Err(e) = stopped {
             // A stream that already failed has stopped; anything else is
@@ -559,10 +513,157 @@ impl Drop for ScreenCaptureKitCapturer {
         }
         // SAFETY: the output was added as the handler.
         let _ = unsafe {
-            stream.removeStreamOutput_type_error(
-                ProtocolObject::from_ref(&**handler),
+            self.stream.removeStreamOutput_type_error(
+                ProtocolObject::from_ref(&*self.handler),
                 SCStreamOutputType::Screen,
             )
         };
+    }
+}
+
+/// Captures the main display with ScreenCaptureKit.
+///
+/// When ScreenCaptureKit stops the stream with an error (display sleep or
+/// reconfiguration, a permission change), `next_frame` starts a new one (see
+/// [`Outage`]): it answers `Ok(None)` meanwhile, re-reads the display
+/// geometry for the input mapping, and the first frame of the new stream is
+/// full damage. The picture keeps the size it was started with, whatever
+/// the display becomes: the RDP session cannot resize yet, so ScreenCaptureKit
+/// scales the new display into the old size, and a client reconnects to get
+/// the new one.
+pub struct ScreenCaptureKitCapturer {
+    stream: Stream,
+    /// The capturer's own copy of the picture; [`Frame`]s borrow it.
+    local: Vec<u8>,
+    /// The picture size of the session, fixed at start.
+    size: (u16, u16),
+    /// Shared with the input sink; updated at every restart.
+    map: SharedMap,
+    outage: Outage,
+    /// The display size the log last said the session does not follow.
+    said_size: Option<(u16, u16)>,
+}
+
+impl ScreenCaptureKitCapturer {
+    /// Starts capturing the main display. Needs the Screen Recording
+    /// permission (the caller checks it first for a clear message).
+    pub fn new() -> io::Result<ScreenCaptureKitCapturer> {
+        let display = display_info()?;
+        let size = display.size;
+        let stream = Stream::start(display.id, size, SYSTEM_TIMEOUT)?;
+        info!(
+            "capturing display {} at {}x{} pixels ({}x{} points)",
+            display.id, size.0, size.1, display.map.points.0, display.map.points.1
+        );
+        Ok(ScreenCaptureKitCapturer {
+            local: vec![0; usize::from(size.0) * 4 * usize::from(size.1)],
+            stream,
+            size,
+            map: SharedMap::new(display.map),
+            outage: Outage::default(),
+            said_size: None,
+        })
+    }
+
+    /// The captured display's geometry for the input sink; the capturer
+    /// keeps it current.
+    pub fn display_map(&self) -> SharedMap {
+        self.map.clone()
+    }
+
+    /// Starts a new stream of the main display as it is now, at the
+    /// session's picture size, and points the input mapping at it.
+    fn restart(&mut self) -> io::Result<()> {
+        let display = display_info()?;
+        let stream = Stream::start(display.id, self.size, RESTART_TIMEOUT)?;
+        if display.size != self.size && self.said_size != Some(display.size) {
+            self.said_size = Some(display.size);
+            info!(
+                "the display is now {}x{} pixels; this session keeps {}x{} and the picture is scaled to it (reconnect to get the new size)",
+                display.size.0, display.size.1, self.size.0, self.size.1
+            );
+        }
+        let before = self.map.get();
+        let map = DisplayMap {
+            pixels: self.size,
+            ..display.map
+        };
+        if map != before {
+            rdp::trace!("the display geometry changed: {before:?} -> {map:?}");
+        }
+        self.map.set(map);
+        // The dead stream is dropped (and stopped) here.
+        self.stream = stream;
+        Ok(())
+    }
+
+    /// The stream stopped with `why`: tries to start a new one, as often as
+    /// the back-off allows, waiting at most `timeout` when it does not.
+    /// Fails only when this has not worked for [`GIVE_UP_AFTER`].
+    fn recover(&mut self, why: &str, timeout: Duration) -> io::Result<()> {
+        let now = Instant::now();
+        self.outage.stopped(now);
+        match self.outage.step(now) {
+            Step::GiveUp => Err(io::Error::other(format!(
+                "screen capture stopped ({why}) and could not be restarted for {} s: is the display awake and Screen Recording still granted to this program? Reconnect to try again",
+                GIVE_UP_AFTER.as_secs()
+            ))),
+            Step::Wait(left) => {
+                std::thread::sleep(left.min(timeout));
+                Ok(())
+            }
+            Step::Attempt => {
+                match self.restart() {
+                    Ok(()) => {
+                        self.outage.restarted(Instant::now());
+                        info!("screen capture restarted");
+                    }
+                    // Said once per outage; the retries are traced.
+                    Err(e) if self.outage.attempts() <= 1 => {
+                        info!("cannot restart the screen capture yet, retrying: {e}");
+                    }
+                    Err(e) => rdp::trace!("screen capture restart failed again: {e}"),
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Capturer for ScreenCaptureKitCapturer {
+    fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<Frame<'_>>> {
+        let shared = self.stream.shared.clone();
+        let mut st = shared.lock();
+        if st.error.is_none() && !st.picture.has_damage() {
+            st = shared
+                .ready
+                .wait_timeout_while(st, timeout, |s| {
+                    s.error.is_none() && !s.picture.has_damage()
+                })
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if let Some(why) = st.error.clone() {
+            drop(st);
+            self.recover(&why, timeout)?;
+            return Ok(None);
+        }
+        if !st.picture.has_damage() {
+            return Ok(None);
+        }
+        let damage = st.picture.take_into(&mut self.local);
+        drop(st);
+        self.outage.frame();
+        Ok(Some(Frame {
+            width: self.size.0,
+            height: self.size.1,
+            stride: usize::from(self.size.0) * 4,
+            pixels: &self.local,
+            damage,
+        }))
     }
 }

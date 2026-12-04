@@ -8,6 +8,7 @@
 //! sends scancodes, these name physical key positions: the Mac's own input
 //! source (keyboard layout) turns them into characters.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::{Button, Rect};
@@ -420,24 +421,6 @@ impl Modifiers {
         before != self.held
     }
 
-    /// Releases every held modifier key (session end): the key codes to
-    /// post as releases, each after the one before has been recorded.
-    pub fn release_all(&mut self) -> Vec<u16> {
-        [
-            kvk::SHIFT,
-            kvk::RIGHT_SHIFT,
-            kvk::CONTROL,
-            kvk::RIGHT_CONTROL,
-            kvk::OPTION,
-            kvk::RIGHT_OPTION,
-            kvk::COMMAND,
-            kvk::RIGHT_COMMAND,
-        ]
-        .into_iter()
-        .filter(|&k| self.key(k, false))
-        .collect()
-    }
-
     pub fn set_caps_lock(&mut self, on: bool) {
         self.caps_lock = on;
     }
@@ -505,6 +488,28 @@ impl DisplayMap {
             axis(x, self.pixels.0, self.points.0, self.origin.0),
             axis(y, self.pixels.1, self.points.1, self.origin.1),
         )
+    }
+}
+
+/// The display geometry the capturer and the input sink share: the
+/// capturer updates it when it re-reads the display (after a stream
+/// restart), the sink maps every pointer position through the current one.
+#[derive(Debug, Clone)]
+pub struct SharedMap(Arc<Mutex<DisplayMap>>);
+
+impl SharedMap {
+    pub fn new(map: DisplayMap) -> SharedMap {
+        SharedMap(Arc::new(Mutex::new(map)))
+    }
+
+    pub fn get(&self) -> DisplayMap {
+        // A DisplayMap is plain data: a panic elsewhere cannot leave it
+        // half written.
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set(&self, map: DisplayMap) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = map;
     }
 }
 
@@ -635,22 +640,6 @@ impl Mouse {
             (_, false) => MouseKind::OtherUp,
         };
         (kind, n, self.clicks.max(1))
-    }
-
-    /// Releases every held button (session end); the events to post.
-    pub fn release_all(&mut self) -> Vec<(MouseKind, u32)> {
-        let mut out = Vec::new();
-        for n in 0..5u32 {
-            if self.held & (1 << n) != 0 {
-                out.push(match n {
-                    0 => (MouseKind::LeftUp, 0),
-                    1 => (MouseKind::RightUp, 1),
-                    _ => (MouseKind::OtherUp, n),
-                });
-            }
-        }
-        self.held = 0;
-        out
     }
 }
 
@@ -856,6 +845,29 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_map_shows_the_capturers_update_to_the_sink() {
+        let before = DisplayMap {
+            origin: (0.0, 0.0),
+            points: (1512.0, 982.0),
+            pixels: (3024, 1964),
+        };
+        let capturer_side = SharedMap::new(before);
+        let sink_side = capturer_side.clone();
+        assert_eq!(sink_side.get().to_points(10, 10), before.to_points(10, 10));
+        // The display moved right and shrank to 1024 x 768 points; the
+        // capture keeps its 3024 x 1964 pixels.
+        let after = DisplayMap {
+            origin: (1512.0, 0.0),
+            points: (1024.0, 768.0),
+            pixels: (3024, 1964),
+        };
+        capturer_side.set(after);
+        assert_eq!(sink_side.get(), after);
+        assert_eq!(sink_side.get().to_points(0, 0), after.to_points(0, 0));
+        assert_ne!(after.to_points(0, 0), before.to_points(0, 0));
+    }
+
+    #[test]
     fn capture_size_is_even_and_in_range() {
         assert_eq!(capture_size((1512.0, 982.0), 2.0), (3024, 1964));
         assert_eq!(capture_size((1440.5, 900.0), 1.0), (1440, 900));
@@ -903,15 +915,11 @@ mod tests {
         assert_eq!(m.moved(), (MouseKind::RightDragged, 1));
         m.button(Button::Left, true, (0.0, 0.0), t, iv);
         assert_eq!(m.moved(), (MouseKind::LeftDragged, 0));
-        let ups = m.release_all();
-        assert_eq!(
-            ups,
-            vec![
-                (MouseKind::LeftUp, 0),
-                (MouseKind::RightUp, 1),
-                (MouseKind::OtherUp, 2)
-            ]
-        );
+        m.button(Button::Left, false, (0.0, 0.0), t, iv);
+        assert_eq!(m.moved(), (MouseKind::RightDragged, 1));
+        m.button(Button::Right, false, (0.0, 0.0), t, iv);
+        assert_eq!(m.moved(), (MouseKind::OtherDragged, 2));
+        m.button(Button::Middle, false, (0.0, 0.0), t, iv);
         assert_eq!(m.moved(), (MouseKind::Moved, 0));
     }
 
@@ -993,15 +1001,15 @@ mod tests {
     }
 
     #[test]
-    fn held_modifiers_are_released_once_each() {
+    fn the_caps_lock_flag_follows_the_state_it_is_given() {
         let mut m = Modifiers::default();
-        assert!(m.release_all().is_empty());
-        m.key(kvk::SHIFT, true);
-        m.key(kvk::RIGHT_COMMAND, true);
-        m.key(kvk::A, true);
+        assert_eq!(m.flags(), flags::NON_COALESCED);
         m.set_caps_lock(true);
-        assert_eq!(m.release_all(), vec![kvk::SHIFT, kvk::RIGHT_COMMAND]);
+        assert!(m.caps_lock());
         assert_eq!(m.flags(), flags::ALPHA_SHIFT | flags::NON_COALESCED);
-        assert!(m.release_all().is_empty());
+        m.key(kvk::SHIFT, true);
+        assert_ne!(m.flags() & flags::ALPHA_SHIFT, 0);
+        m.set_caps_lock(false);
+        assert_eq!(m.flags() & flags::ALPHA_SHIFT, 0, "the Mac's state wins");
     }
 }
