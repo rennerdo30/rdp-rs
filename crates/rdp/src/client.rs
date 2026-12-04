@@ -209,6 +209,11 @@ pub struct Config {
     /// while setting it up keeps the session on TCP. Off by default, until
     /// proven against servers.
     pub multitransport: bool,
+    /// Offer NLA (CredSSP, PROTOCOL_HYBRID and PROTOCOL_HYBRID_EX) next to
+    /// TLS, as every Windows client does. On by default; off, only TLS is
+    /// offered and the password goes in the Client Info PDU (tests of a
+    /// server's TLS-only path).
+    pub nla: bool,
 }
 
 impl Config {
@@ -249,6 +254,7 @@ impl Config {
             legacy_security: false,
             assistance: None,
             multitransport: false,
+            nla: true,
         }
     }
 }
@@ -933,6 +939,7 @@ impl Client {
         // A sharer authenticates the invitation, not the user: no NLA.
         let mut requested = match assistance {
             Some(_) => x224::PROTOCOL_SSL,
+            None if !cfg.nla => x224::PROTOCOL_SSL,
             None => x224::PROTOCOL_SSL | x224::PROTOCOL_HYBRID | x224::PROTOCOL_HYBRID_EX,
         };
         let rdstls = redirection.filter(|r| !r.no_redirect() && r.wants_rdstls());

@@ -399,6 +399,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stand-in for DPAPI: XOR with a byte plus a tag, so that "another
+    /// user" (another byte) cannot unprotect it.
+    struct Fake(u8);
+
+    impl Protector for Fake {
+        fn protect(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+            let mut v = vec![b'T', self.0];
+            v.extend(plain.iter().map(|b| b ^ self.0));
+            Ok(v)
+        }
+        fn unprotect(&self, blob: &[u8]) -> io::Result<Vec<u8>> {
+            if blob.len() < 2 || blob[..2] != [b'T', self.0] {
+                return Err(io::Error::other("bad blob"));
+            }
+            Ok(blob[2..].iter().map(|b| b ^ self.0).collect())
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("remora-host-nt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// MS-NLMP 4.2.2.1.2: NTOWFv1("Password").
+    const PASSWORD_NT_HASH: [u8; 16] = [
+        0xa4, 0xf4, 0x9c, 0x40, 0x65, 0x10, 0xbd, 0xca, 0xb6, 0x82, 0x4e, 0xe7, 0xc3, 0x0f, 0xd8,
+        0x52,
+    ];
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn set_password_stores_the_nt_hash_protected() {
+        let dir = temp("store");
+        set_password_with(&dir, "Password", &Fake(0x5A)).unwrap();
+        // The spec's NT hash of "Password", read back with the same protector.
+        let hash = load_nt_hash(&dir, &Fake(0x5A)).unwrap().unwrap();
+        assert_eq!(*hash, PASSWORD_NT_HASH);
+        assert_eq!(*nt_hash_of("Password"), PASSWORD_NT_HASH);
+        // On disk it is neither in the clear nor readable by another user.
+        let file = std::fs::read(nt_hash_path(&dir)).unwrap();
+        assert!(!contains(&file, &PASSWORD_NT_HASH));
+        assert_eq!(&file[..4], b"RHN1");
+        assert!(load_nt_hash(&dir, &Fake(0x5B)).is_err());
+        // The Argon2id hash is there as before and does not hold the NT hash.
+        let argon = std::fs::read(password_path(&dir)).unwrap();
+        assert!(!contains(&argon, &PASSWORD_NT_HASH));
+        assert!(PasswordAuthenticator::load_with(&dir, Arc::new(Fake(0x5A))).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_password_replaces_the_nt_hash() {
+        let dir = temp("replace");
+        set_password_with(&dir, "Password", &Fake(1)).unwrap();
+        set_password_with(&dir, "another one", &Fake(1)).unwrap();
+        let hash = load_nt_hash(&dir, &Fake(1)).unwrap().unwrap();
+        assert_eq!(*hash, *nt_hash_of("another one"));
+        assert_ne!(*hash, PASSWORD_NT_HASH);
+        // A password that is refused changes nothing.
+        assert!(set_password_with(&dir, "short", &Fake(1)).is_err());
+        assert_eq!(
+            *load_nt_hash(&dir, &Fake(1)).unwrap().unwrap(),
+            *nt_hash_of("another one")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusable_nt_hash_files_are_errors_not_hashes() {
+        let dir = temp("bad");
+        assert!(
+            load_nt_hash(&dir, &Fake(1)).unwrap().is_none(),
+            "none stored"
+        );
+        set_password_with(&dir, "Password", &Fake(1)).unwrap();
+        let good = std::fs::read(nt_hash_path(&dir)).unwrap();
+        // Every cut of the file, a changed magic and trailing bytes.
+        for n in 0..good.len() {
+            std::fs::write(nt_hash_path(&dir), &good[..n]).unwrap();
+            assert!(load_nt_hash(&dir, &Fake(1)).is_err(), "cut at {n}");
+        }
+        let mut bad = good.clone();
+        bad[0] = b'X';
+        std::fs::write(nt_hash_path(&dir), &bad).unwrap();
+        assert!(load_nt_hash(&dir, &Fake(1)).is_err());
+        let mut longer = good.clone();
+        longer.push(0);
+        std::fs::write(nt_hash_path(&dir), &longer).unwrap();
+        assert!(load_nt_hash(&dir, &Fake(1)).is_err());
+        // A protected blob that is not 16 bytes.
+        let blob = Fake(1).protect(&[7u8; 15]).unwrap();
+        std::fs::write(nt_hash_path(&dir), cert::encode_protected(NT_MAGIC, &blob)).unwrap();
+        assert!(load_nt_hash(&dir, &Fake(1)).is_err());
+        // The host still starts, with NLA off and the reason.
+        let a = PasswordAuthenticator::load_with(&dir, Arc::new(Fake(1))).unwrap();
+        assert!(a.nt_hash().is_none());
+        assert!(matches!(a.nt_state(), NtState::Unusable(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_data_directory_starts_without_nla_and_learns_the_hash() {
+        let dir = temp("migrate");
+        // Only the Argon2id hash, as before NLA.
+        let p = Params::new(64, 1, 1, None).unwrap();
+        let phc = hash_with("Password", p).unwrap();
+        crate::paths::write_private(&password_path(&dir), phc.as_bytes()).unwrap();
+        let a = PasswordAuthenticator::load_with(&dir, Arc::new(Fake(9))).unwrap();
+        assert_eq!(a.nt_state(), NtState::Missing);
+        assert!(a.nt_hash().is_none());
+        assert!(a.check("u", "", "Password"), "TLS logons still work");
+
+        // A TLS logon with the right password stores the NT hash...
+        a.password_accepted("Password");
+        assert_eq!(a.nt_state(), NtState::Available);
+        assert_eq!(*a.nt_hash().unwrap(), PASSWORD_NT_HASH);
+        assert_eq!(
+            *load_nt_hash(&dir, &Fake(9)).unwrap().unwrap(),
+            PASSWORD_NT_HASH
+        );
+        // ...and keeps it: a later call never replaces it.
+        a.password_accepted("something else entirely");
+        assert_eq!(*a.nt_hash().unwrap(), PASSWORD_NT_HASH);
+        // The next start has NLA.
+        let b = PasswordAuthenticator::load_with(&dir, Arc::new(Fake(9))).unwrap();
+        assert_eq!(b.nt_state(), NtState::Available);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn failures_back_off_and_lock_out() {
         let l = RateLimiter::new(RateLimit {

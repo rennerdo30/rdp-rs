@@ -14,6 +14,7 @@ use rdp::input::{PTRFLAGS_BUTTON1, PTRFLAGS_BUTTON2};
 use rdp::{CertificateCheck, Client, Config, InputEvent};
 use remora_host::auth::{PasswordAuthenticator, RateLimit, RateLimiter};
 use remora_host::backend::demo;
+use remora_host::host::NlaIdentity;
 use remora_host::{Button, Capturer, Desktop, Frame, Host, HostConfig, InputSink, Toggles, cert};
 
 const PASSWORD: &str = "correct horse battery";
@@ -107,6 +108,7 @@ struct TestHost {
     capture: CaptureLog,
     /// Makes the capturer fail its next frame.
     fail_capture: Arc<AtomicBool>,
+    limiter: Arc<RateLimiter>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     dir: PathBuf,
@@ -122,7 +124,22 @@ impl Drop for TestHost {
     }
 }
 
+/// How much of NLA the test host has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nla {
+    /// No NLA identity, as before RDP-95: TLS only.
+    Off,
+    /// The certificate's identity and the password's NT hash.
+    On,
+    /// The identity but no NT hash: a data directory from before NLA.
+    NoHash,
+}
+
 fn start_host(name: &str) -> TestHost {
+    start_host_with(name, Nla::Off, RateLimit::default())
+}
+
+fn start_host_with(name: &str, nla: Nla, limit: RateLimit) -> TestHost {
     let dir = std::env::temp_dir().join(format!("remora-host-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let id = cert::load_or_create(&dir, &cert::FileModeOnly).unwrap();
@@ -131,13 +148,21 @@ fn start_host(name: &str) -> TestHost {
     let mut config = HostConfig::new(tls);
     config.handshake_timeout = Duration::from_secs(15);
     config.write_timeout = Duration::from_secs(10);
+    if nla != Nla::Off {
+        config = config.with_nla(NlaIdentity::new(&id.certificate, "E2E-HOST").unwrap());
+    }
+    let mut auth = PasswordAuthenticator::from_hash(&hash).unwrap();
+    if nla == Nla::On {
+        auth = auth.with_nt_hash(remora_host::auth::nt_hash_of(PASSWORD));
+    }
+    let limiter = Arc::new(RateLimiter::new(RateLimit {
+        base_delay: Duration::from_millis(10),
+        ..limit
+    }));
     let host = Host {
         config,
-        auth: Arc::new(PasswordAuthenticator::from_hash(&hash).unwrap()),
-        limiter: Arc::new(RateLimiter::new(RateLimit {
-            base_delay: Duration::from_millis(10),
-            ..RateLimit::default()
-        })),
+        auth: Arc::new(auth),
+        limiter: limiter.clone(),
     };
     let (capturer, demo_input) = demo::demo(W, H, false, false);
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -170,6 +195,7 @@ fn start_host(name: &str) -> TestHost {
         log,
         capture,
         fail_capture,
+        limiter,
         stop,
         thread: Some(thread),
         dir,
@@ -496,4 +522,246 @@ fn client_without_tls_is_refused() {
         // The host is free for the next client (the session thread ended).
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+// ---- NLA (RDP-95) ----
+
+/// Connects, retrying while the host frees itself from the previous client.
+fn connect_when_free(cfg: &Config) -> Client {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Client::connect(cfg) {
+            Ok(c) => return c,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "the host stayed busy: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// A client with a wrong password until the host answers with the NLA
+/// refusal; a connection closed because the host was still busy with the
+/// previous client does not count and is tried again.
+fn refused_over_nla(cfg: &Config) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Client::connect(cfg) {
+            Ok(_) => panic!("a wrong password connected"),
+            Err(rdp::Error::Auth(m)) if m.contains("STATUS_LOGON_FAILURE") => return,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "no NLA refusal, last: {e:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+#[test]
+fn nla_logon_shows_the_desktop_and_its_input_arrives() {
+    let host = start_host_with("nla", Nla::On, RateLimit::default());
+    let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+    // mstsc and this client offer all three; the host takes the best.
+    assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
+    let want = expected_picture();
+    poll_until(&mut client, "the first full frame", |c| {
+        c.is_active() && c.framebuffer().pixels == want
+    });
+    client
+        .send_input(&[
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: true,
+            },
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: false,
+            },
+            InputEvent::mouse_move(100, 50),
+        ])
+        .unwrap();
+    let expected = vec![
+        Rec::SessionStarted,
+        Rec::Key(0x1E, false, true),
+        Rec::Key(0x1E, false, false),
+        Rec::Move(100, 50),
+    ];
+    let log = host.log.clone();
+    poll_until(&mut client, "the input events", |_| {
+        log.lock().unwrap().len() >= expected.len()
+    });
+    assert_eq!(*host.log.lock().unwrap(), expected);
+    poll_until(&mut client, "the crosshair", |c| {
+        c.framebuffer().pixels[50 * usize::from(W) + 100] == 0x00FF_FFFF
+    });
+    client.disconnect();
+}
+
+/// A client whose NTLM password is `ntlm_password` while the Client Info
+/// PDU carries `client_info_password`: mstsc sends none there.
+fn split_password_config(host: &TestHost, ntlm_password: &str, info: &str) -> Config {
+    let mut cfg = client_config(host, info);
+    let ntlm = ntlm_password.to_string();
+    cfg.auth = Some(Arc::new(move |p: &rdp::AuthParams<'_>| {
+        let p = rdp::AuthParams {
+            password: &ntlm,
+            ..*p
+        };
+        Ok(Box::new(rdp::credssp::NtlmPackage::new(&p)) as Box<dyn rdp::AuthPackage>)
+    }));
+    cfg
+}
+
+#[test]
+fn nla_logon_does_not_check_the_client_info_password_again() {
+    let host = start_host_with("nla-info", Nla::On, RateLimit::default());
+    // The password only in NTLM, an empty one in the Client Info PDU.
+    let mut client = Client::connect(&split_password_config(&host, PASSWORD, "")).unwrap();
+    assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
+    poll_until(&mut client, "activation", Client::is_active);
+    client.disconnect();
+
+    // The right password in the Client Info PDU does not rescue a wrong one
+    // in NTLM: the logon is decided by CredSSP.
+    let cfg = split_password_config(&host, "not the password", PASSWORD);
+    refused_over_nla(&cfg);
+    assert!(
+        host.log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| *r == Rec::SessionStarted)
+    );
+    assert_eq!(
+        host.log.lock().unwrap().len(),
+        1,
+        "only the first session started"
+    );
+}
+
+#[test]
+fn a_wrong_nla_password_is_refused_and_counted() {
+    let limit = RateLimit {
+        max_failures: 2,
+        ..RateLimit::default()
+    };
+    let host = start_host_with("nla-wrong", Nla::On, limit);
+    let ip = "127.0.0.1".parse().unwrap();
+    assert!(host.limiter.allowed(ip, Instant::now()));
+    refused_over_nla(&client_config(&host, "not the password"));
+    // One failure: still allowed, and it was counted (the second one
+    // reaches the limit).
+    assert!(host.limiter.allowed(ip, Instant::now()), "one failure");
+    refused_over_nla(&client_config(&host, "not the password"));
+    assert!(
+        !host.limiter.allowed(ip, Instant::now()),
+        "two NLA failures use up the limit"
+    );
+    // The address is refused now, even with the right password.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(Client::connect(&client_config(&host, PASSWORD)).is_err());
+    assert!(host.log.lock().unwrap().is_empty(), "no session started");
+}
+
+#[test]
+fn a_tls_only_client_still_logs_on_with_the_client_info_password() {
+    let host = start_host_with("nla-tls", Nla::On, RateLimit::default());
+    let mut cfg = client_config(&host, PASSWORD);
+    cfg.nla = false;
+    let mut client = Client::connect(&cfg).unwrap();
+    assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_SSL);
+    let want = expected_picture();
+    poll_until(&mut client, "the first full frame", |c| {
+        c.is_active() && c.framebuffer().pixels == want
+    });
+    client.disconnect();
+
+    // And its wrong password is refused as before.
+    let mut wrong = client_config(&host, "not the password");
+    wrong.nla = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Client::connect(&wrong) {
+            Err(rdp::Error::Disconnected(_) | rdp::Error::ConnectionLost(_)) => {
+                if host.log.lock().unwrap().len() == 1 {
+                    break;
+                }
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("a wrong password connected"),
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_host_without_the_nt_hash_serves_nla_clients_over_tls_and_learns_it() {
+    let host = start_host_with("nla-migrate", Nla::NoHash, RateLimit::default());
+    // The client offers NLA; the host has none to give and uses TLS.
+    let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+    assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_SSL);
+    poll_until(&mut client, "activation", Client::is_active);
+    client.disconnect();
+    // The TLS logon with the right password gave the host the NT hash: the
+    // next client gets NLA.
+    let mut next = connect_when_free(&client_config(&host, PASSWORD));
+    assert_eq!(next.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
+    poll_until(&mut next, "activation", Client::is_active);
+    next.disconnect();
+}
+
+/// Plays a client up to the end of TLS, sends `bytes` where CredSSP's first
+/// TSRequest belongs and returns whether the host closed the connection.
+fn send_after_tls(host: &TestHost, bytes: &[u8]) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut s = TcpStream::connect(("127.0.0.1", host.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let all =
+            rdp::x224::PROTOCOL_SSL | rdp::x224::PROTOCOL_HYBRID | rdp::x224::PROTOCOL_HYBRID_EX;
+        s.write_all(&rdp::x224::connection_request("probe", all))
+            .unwrap();
+        let mut confirm = vec![0u8; 19];
+        if s.read_exact(&mut confirm).is_err() {
+            // Busy with the previous connection.
+            assert!(Instant::now() < deadline, "the host stayed busy");
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        assert_eq!(
+            rdp::x224::parse_connection_confirm(&confirm).unwrap(),
+            rdp::x224::PROTOCOL_HYBRID_EX
+        );
+        let mut f = rdp::transport::Framer::new(s);
+        f.set_read_timeout(Duration::from_millis(20)).unwrap();
+        f.upgrade_tls("127.0.0.1", Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        f.write(bytes).unwrap();
+        return f
+            .read_exact(1, Instant::now() + Duration::from_secs(5))
+            .is_err();
+    }
+}
+
+#[test]
+fn garbage_where_credssp_belongs_ends_the_connection_and_the_host_serves_on() {
+    let host = start_host_with("nla-garbage", Nla::On, RateLimit::default());
+    for garbage in [
+        &b"GET / HTTP/1.1\r\n\r\n"[..],
+        b"\x30\x84\xff\xff\xff\xff",
+        b"\x30\x05\x02\x01\x06",
+        b"\x30\x00",
+        b"\x00",
+    ] {
+        assert!(send_after_tls(&host, garbage), "{garbage:?}");
+    }
+    // Garbage is no password guess: nothing was counted, and a real
+    // client logs on.
+    let mut client = connect_when_free(&client_config(&host, PASSWORD));
+    assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
+    poll_until(&mut client, "activation", Client::is_active);
+    client.disconnect();
 }
