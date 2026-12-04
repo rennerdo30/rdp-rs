@@ -39,6 +39,10 @@ const TARGET_TYPE_SERVER: u32 = 0x0002_0000;
 /// asked for it.
 const NEGOTIATE_56: u32 = 0x8000_0000;
 
+/// The first byte of a GSS-API InitialContextToken (RFC 2743 3.1), what
+/// SPNEGO's NegTokenInit starts with.
+const GSS_INITIAL_CONTEXT_TOKEN: u8 = 0x60;
+
 /// NTLMSSP_MESSAGE_SIGNATURE Version (MS-NLMP 2.2.2.9.1).
 const SIGNATURE_VERSION: u32 = 1;
 
@@ -183,6 +187,14 @@ impl ServerNtlm {
         }
         if negotiate.len() > MAX_MESSAGE_LEN {
             return proto("NTLM NEGOTIATE_MESSAGE too long");
+        }
+        if negotiate.first() == Some(&GSS_INITIAL_CONTEXT_TOKEN) {
+            // A client that wraps NTLM in SPNEGO (RFC 4178) is not served
+            // yet; say so instead of "not NTLM".
+            return Err(Error::Unsupported(
+                "the client wrapped NTLM in SPNEGO (GSS-API), which this server does not speak yet"
+                    .into(),
+            ));
         }
         let mut r = Reader::new(negotiate);
         if r.bytes(8)? != SIGNATURE || r.u32()? != NEGOTIATE_MESSAGE {
@@ -423,12 +435,20 @@ fn field(msg: &[u8], at: usize) -> Result<&[u8]> {
 }
 
 fn utf16_name(b: &[u8]) -> Result<String> {
-    if b.len() % 2 != 0 {
-        return proto("NTLM name is not UTF-16");
+    utf16_text(b)
+}
+
+/// UTF-16LE text of an even number of bytes (the whole field, not up to a
+/// null); invalid units become U+FFFD.
+pub(super) fn utf16_text(b: &[u8]) -> Result<String> {
+    if !b.len().is_multiple_of(2) {
+        return proto("text field is not UTF-16");
     }
     let units: Vec<u16> = b
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Ok(String::from_utf16_lossy(&units))
 }

@@ -356,18 +356,26 @@ fn the_wrong_kind_of_binding_for_the_version_is_refused() {
 
 #[test]
 fn the_nonce_must_be_there_and_be_the_one_hashed() {
-    let cases: [(&str, Option<Vec<u8>>); 5] = [
-        ("missing", None),
-        ("empty", Some(Vec::new())),
-        ("31 bytes", Some(NONCE[..31].to_vec())),
-        ("33 bytes", Some([&NONCE[..], &[0]].concat())),
-        ("another nonce than the hashed one", Some(vec![0x11; 32])),
+    // (what, the nonce sent, the nonce the binding hashes): all but the last
+    // are consistent, so that only the nonce itself can be refused.
+    let thirty_three = [&NONCE[..], &[0]].concat();
+    type Case = (&'static str, Option<Vec<u8>>, Vec<u8>);
+    let cases: [Case; 5] = [
+        ("missing", None, NONCE.to_vec()),
+        ("empty", Some(Vec::new()), Vec::new()),
+        ("31 bytes", Some(NONCE[..31].to_vec()), NONCE[..31].to_vec()),
+        ("33 bytes", Some(thirty_three.clone()), thirty_three),
+        (
+            "another nonce than the hashed one",
+            Some(vec![0x11; 32]),
+            NONCE.to_vec(),
+        ),
     ];
-    for (what, nonce) in cases {
+    for (what, nonce, hashed) in cases {
         let mut srv = fresh();
         let mut peer = Peer::new(PASSWORD, 6);
         let challenge = reply_of(srv.handle(&peer.first()).unwrap());
-        let binding = client_binding(6, &NONCE, KEY);
+        let binding = client_binding(6, &hashed, KEY);
         let req = peer.second(&challenge, &binding, nonce.as_deref());
         let (reply, _, _) = refused(srv.handle(&req.encode()).unwrap());
         assert!(reply.is_some(), "{what}");

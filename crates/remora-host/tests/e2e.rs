@@ -135,8 +135,16 @@ enum Nla {
     NoHash,
 }
 
+/// The default limits with a short first delay, to keep the tests quick.
+fn fast_limit() -> RateLimit {
+    RateLimit {
+        base_delay: Duration::from_millis(10),
+        ..RateLimit::default()
+    }
+}
+
 fn start_host(name: &str) -> TestHost {
-    start_host_with(name, Nla::Off, RateLimit::default())
+    start_host_with(name, Nla::Off, fast_limit())
 }
 
 fn start_host_with(name: &str, nla: Nla, limit: RateLimit) -> TestHost {
@@ -155,10 +163,7 @@ fn start_host_with(name: &str, nla: Nla, limit: RateLimit) -> TestHost {
     if nla == Nla::On {
         auth = auth.with_nt_hash(remora_host::auth::nt_hash_of(PASSWORD));
     }
-    let limiter = Arc::new(RateLimiter::new(RateLimit {
-        base_delay: Duration::from_millis(10),
-        ..limit
-    }));
+    let limiter = Arc::new(RateLimiter::new(limit));
     let host = Host {
         config,
         auth: Arc::new(auth),
@@ -559,7 +564,7 @@ fn refused_over_nla(cfg: &Config) {
 
 #[test]
 fn nla_logon_shows_the_desktop_and_its_input_arrives() {
-    let host = start_host_with("nla", Nla::On, RateLimit::default());
+    let host = start_host_with("nla", Nla::On, fast_limit());
     let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
     // mstsc and this client offer all three; the host takes the best.
     assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
@@ -616,7 +621,7 @@ fn split_password_config(host: &TestHost, ntlm_password: &str, info: &str) -> Co
 
 #[test]
 fn nla_logon_does_not_check_the_client_info_password_again() {
-    let host = start_host_with("nla-info", Nla::On, RateLimit::default());
+    let host = start_host_with("nla-info", Nla::On, fast_limit());
     // The password only in NTLM, an empty one in the Client Info PDU.
     let mut client = Client::connect(&split_password_config(&host, PASSWORD, "")).unwrap();
     assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
@@ -645,7 +650,7 @@ fn nla_logon_does_not_check_the_client_info_password_again() {
 fn a_wrong_nla_password_is_refused_and_counted() {
     let limit = RateLimit {
         max_failures: 2,
-        ..RateLimit::default()
+        ..fast_limit()
     };
     let host = start_host_with("nla-wrong", Nla::On, limit);
     let ip = "127.0.0.1".parse().unwrap();
@@ -665,9 +670,33 @@ fn a_wrong_nla_password_is_refused_and_counted() {
     assert!(host.log.lock().unwrap().is_empty(), "no session started");
 }
 
+/// The refusal is answered after the limiter's delay, which doubles with
+/// each failure, not at once.
+#[test]
+fn a_refused_nla_logon_is_answered_after_the_delay() {
+    let delay = Duration::from_millis(600);
+    let limit = RateLimit {
+        base_delay: delay,
+        ..RateLimit::default()
+    };
+    let host = start_host_with("nla-delay", Nla::On, limit);
+    let cfg = client_config(&host, "not the password");
+    let started = Instant::now();
+    refused_over_nla(&cfg);
+    assert!(
+        started.elapsed() >= delay,
+        "refused after {:?}, before the {delay:?} delay",
+        started.elapsed()
+    );
+    // The second failure waits twice as long.
+    let started = Instant::now();
+    refused_over_nla(&cfg);
+    assert!(started.elapsed() >= delay * 2, "{:?}", started.elapsed());
+}
+
 #[test]
 fn a_tls_only_client_still_logs_on_with_the_client_info_password() {
-    let host = start_host_with("nla-tls", Nla::On, RateLimit::default());
+    let host = start_host_with("nla-tls", Nla::On, fast_limit());
     let mut cfg = client_config(&host, PASSWORD);
     cfg.nla = false;
     let mut client = Client::connect(&cfg).unwrap();
@@ -699,7 +728,7 @@ fn a_tls_only_client_still_logs_on_with_the_client_info_password() {
 
 #[test]
 fn a_host_without_the_nt_hash_serves_nla_clients_over_tls_and_learns_it() {
-    let host = start_host_with("nla-migrate", Nla::NoHash, RateLimit::default());
+    let host = start_host_with("nla-migrate", Nla::NoHash, fast_limit());
     // The client offers NLA; the host has none to give and uses TLS.
     let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
     assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_SSL);
@@ -748,7 +777,7 @@ fn send_after_tls(host: &TestHost, bytes: &[u8]) -> bool {
 
 #[test]
 fn garbage_where_credssp_belongs_ends_the_connection_and_the_host_serves_on() {
-    let host = start_host_with("nla-garbage", Nla::On, RateLimit::default());
+    let host = start_host_with("nla-garbage", Nla::On, fast_limit());
     for garbage in [
         &b"GET / HTTP/1.1\r\n\r\n"[..],
         b"\x30\x84\xff\xff\xff\xff",

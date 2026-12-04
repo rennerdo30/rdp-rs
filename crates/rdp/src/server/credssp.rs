@@ -27,7 +27,7 @@ use crate::crypto::{ct_eq, sha256};
 use crate::der::{DerReader, parse_integer};
 use crate::error::{Error, Result, proto};
 
-use super::ntlm::{Authenticated, ServerNames, ServerNtlm};
+use super::ntlm::{Authenticated, ServerNames, ServerNtlm, utf16_text};
 
 /// The newest TSRequest version spoken (Windows 10 and later).
 const MAX_VERSION: u32 = 6;
@@ -305,20 +305,10 @@ fn parse_ts_credentials(data: &[u8]) -> Result<(String, String, Zeroizing<String
     let domain = text(0xA0)?;
     let user = text(0xA1)?;
     let password = text(0xA2)?;
-    let utf16 = |b: &[u8]| -> Result<String> {
-        if b.len() % 2 != 0 {
-            return proto("TSPasswordCreds field is not UTF-16");
-        }
-        let units: Vec<u16> = b
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&units))
-    };
     Ok((
-        utf16(&domain)?,
-        utf16(&user)?,
-        Zeroizing::new(utf16(&password)?),
+        utf16_text(&domain)?,
+        utf16_text(&user)?,
+        Zeroizing::new(utf16_text(&password)?),
     ))
 }
 

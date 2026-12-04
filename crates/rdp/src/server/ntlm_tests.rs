@@ -291,23 +291,40 @@ const FLAGS: u32 = NEGOTIATE_UNICODE
 /// it: NTLMv2 response whose target info says "MIC present", encrypted
 /// random session key, MIC.
 fn valid(user: &str, domain: &str) -> Msg {
-    let target_info = write_av_pairs(&[(AV_FLAGS, AV_FLAG_MIC_PRESENT.to_le_bytes().to_vec())]);
+    let mic_flag = (AV_FLAGS, AV_FLAG_MIC_PRESENT.to_le_bytes().to_vec());
+    valid_with(user, domain, &[mic_flag], |_| {})
+}
+
+/// As [`valid`], with the AV pairs of the client's response and a change to
+/// the client challenge blob that is made before the response is signed:
+/// the NtProofStr is right for what the blob says, so only the server's own
+/// checks of it can refuse the message.
+fn valid_with(
+    user: &str,
+    domain: &str,
+    av_pairs: &[(u16, Vec<u8>)],
+    tweak: impl FnOnce(&mut Vec<u8>),
+) -> Msg {
     let key = ntlm::ntowf_v2(PASSWORD, user, domain);
     let v2 = compute_v2(
         &key,
         &SERVER_CHALLENGE,
         &[0xaa; 8],
         &TIMESTAMP,
-        &target_info,
+        &write_av_pairs(av_pairs),
         true,
     );
+    let mut blob = v2.nt_response[16..].to_vec();
+    tweak(&mut blob);
+    let proof = hmac_md5(&key, &[&SERVER_CHALLENGE[..], &blob].concat());
+    let base = hmac_md5(&key, &proof);
     Msg {
         lm: vec![0; 24],
-        nt: v2.nt_response,
+        nt: [&proof[..], &blob].concat(),
         domain: utf16le(domain),
         user: utf16le(user),
         workstation: utf16le("WS"),
-        key: rc4_once(&v2.session_base_key, &EXPORTED),
+        key: rc4_once(&base, &EXPORTED),
         flags: FLAGS,
         mic_key: Some(EXPORTED),
     }
@@ -359,10 +376,14 @@ fn the_hand_made_message_is_accepted() {
 /// Applies `f` to a valid message and expects a refusal that is no accident
 /// of a malformed layout: the server says no, it does not accept.
 fn refuses(what: &str, f: impl FnOnce(&mut Msg)) {
-    let (mut s, n, c) = challenged();
     let mut m = valid("Bob", "Dom");
     f(&mut m);
-    let r = s.authenticate(&build(&m, &n, &c));
+    refuses_msg(what, &m);
+}
+
+fn refuses_msg(what: &str, m: &Msg) {
+    let (mut s, n, c) = challenged();
+    let r = s.authenticate(&build(m, &n, &c));
     assert!(r.is_err(), "{what}: accepted");
     // And the context is unusable afterwards.
     assert!(s.encrypt(b"x").is_err(), "{what}: sealing after a refusal");
@@ -399,10 +420,19 @@ fn empty_and_short_responses_never_authenticate() {
 
 #[test]
 fn anonymous_and_malformed_logons_never_authenticate() {
-    refuses("empty user name", |m| m.user = Vec::new());
+    // Right for the empty user name, MIC and all: only the refusal of
+    // anonymous logons stops it.
+    refuses_msg("empty user name", &valid("", "Dom"));
     refuses("odd-length user name", |m| m.user = vec![b'B', 0, b'o']);
-    refuses("response type 2", |m| m.nt[16] = 2);
-    refuses("high response type 0", |m| m.nt[17] = 0);
+    let mic_flag = (AV_FLAGS, AV_FLAG_MIC_PRESENT.to_le_bytes().to_vec());
+    refuses_msg(
+        "response type 2",
+        &valid_with("Bob", "Dom", std::slice::from_ref(&mic_flag), |b| b[0] = 2),
+    );
+    refuses_msg(
+        "high response type 0",
+        &valid_with("Bob", "Dom", &[mic_flag], |b| b[1] = 0),
+    );
     refuses("no extended session security", |m| {
         m.flags &= !NEGOTIATE_EXTENDED_SESSIONSECURITY;
     });
@@ -413,41 +443,50 @@ fn anonymous_and_malformed_logons_never_authenticate() {
 
 #[test]
 fn oversized_fields_are_refused() {
-    refuses("long user name", |m| m.user = utf16le(&"u".repeat(257)));
-    refuses("long domain", |m| m.domain = utf16le(&"d".repeat(257)));
+    // Each is a complete and correct message but for its size.
+    refuses_msg("long user name", &valid(&"u".repeat(257), "Dom"));
+    refuses_msg("long domain", &valid("Bob", &"d".repeat(257)));
     refuses("long workstation", |m| {
         m.workstation = utf16le(&"w".repeat(257))
     });
     refuses("long LM response", |m| m.lm = vec![0; 25]);
-    refuses("huge NT response", |m| {
-        m.nt.resize(MAX_NT_RESPONSE_LEN + 1, 0);
-    });
+    let mic_flag = (AV_FLAGS, AV_FLAG_MIC_PRESENT.to_le_bytes().to_vec());
+    refuses_msg(
+        "huge NT response",
+        &valid_with("Bob", "Dom", &[mic_flag], |b| {
+            b.resize(MAX_NT_RESPONSE_LEN, 0)
+        }),
+    );
     // A whole message beyond any sensible size.
     let (mut s, n, c) = challenged();
     let mut msg = build(&valid("Bob", "Dom"), &n, &c);
     msg.resize(MAX_MESSAGE_LEN + 1, 0);
-    assert!(s.authenticate(&msg).is_err());
+    let err = s.authenticate(&msg).unwrap_err();
+    assert!(
+        matches!(&err, Error::Protocol(m) if m.contains("too long")),
+        "{err:?}"
+    );
 }
 
 #[test]
 fn the_mic_is_required_and_checked() {
     refuses("MIC left zero", |m| m.mic_key = None);
     refuses("MIC of another key", |m| m.mic_key = Some([0x66; 16]));
-    refuses("no MsvAvFlags in the response", |m| {
-        // A response that is right for the password but says nothing about a MIC.
-        let key = ntlm::ntowf_v2(PASSWORD, "Bob", "Dom");
-        let ti = write_av_pairs(&[]);
-        let v2 = compute_v2(&key, &SERVER_CHALLENGE, &[0xaa; 8], &TIMESTAMP, &ti, true);
-        m.nt = v2.nt_response;
-        m.key = rc4_once(&v2.session_base_key, &EXPORTED);
-    });
-    refuses("MsvAvFlags without the MIC bit", |m| {
-        let key = ntlm::ntowf_v2(PASSWORD, "Bob", "Dom");
-        let ti = write_av_pairs(&[(AV_FLAGS, 1u32.to_le_bytes().to_vec())]);
-        let v2 = compute_v2(&key, &SERVER_CHALLENGE, &[0xaa; 8], &TIMESTAMP, &ti, true);
-        m.nt = v2.nt_response;
-        m.key = rc4_once(&v2.session_base_key, &EXPORTED);
-    });
+    // Responses that are right for the password and carry a correct MIC,
+    // but say nothing about one in their AV pairs.
+    refuses_msg(
+        "no MsvAvFlags in the response",
+        &valid_with("Bob", "Dom", &[], |_| {}),
+    );
+    refuses_msg(
+        "MsvAvFlags without the MIC bit",
+        &valid_with(
+            "Bob",
+            "Dom",
+            &[(AV_FLAGS, 1u32.to_le_bytes().to_vec())],
+            |_| {},
+        ),
+    );
     // The MIC covers NEGOTIATE and CHALLENGE too: a message made for other
     // ones does not fit this exchange.
     let (mut s, _, c) = challenged();
@@ -577,6 +616,19 @@ fn negotiate_must_offer_what_credssp_needs() {
     ] {
         assert!(server(PASSWORD).challenge(&bad).is_err());
     }
+}
+
+#[test]
+fn a_spnego_wrapped_token_is_named_as_such() {
+    // The start of a NegTokenInit: GSS-API tag, SPNEGO OID 1.3.6.1.5.5.2.
+    let spnego = [
+        0x60, 0x20, 0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02, 0xa0, 0x16,
+    ];
+    let err = server(PASSWORD).challenge(&spnego).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(m) if m.contains("SPNEGO")),
+        "{err:?}"
+    );
 }
 
 #[test]
