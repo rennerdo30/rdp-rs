@@ -13,11 +13,16 @@ const FRAGMENT_LAST: u8 = 1;
 const FRAGMENT_FIRST: u8 = 2;
 const FRAGMENT_NEXT: u8 = 3;
 
-/// The largest fast-path PDU: its length field has 15 bits (2.2.9.1.2).
-pub const MAX_FASTPATH_PDU: usize = 0x7FFF;
+/// The Windows RDP client rejects fast-path output above 0x3FFF bytes,
+/// although the wire length field has 15 bits (2.2.9.1.2).
+pub const MAX_FASTPATH_PDU: usize = 0x3FFF;
 /// The update data in one fast-path PDU: the PDU less its header (1),
 /// length (2), update header (1) and size (2).
 pub const MAX_FRAGMENT: usize = MAX_FASTPATH_PDU - 6;
+
+const TILE_EDGE: u16 = 64;
+const BITMAP_UPDATE_HEADER_LEN: usize = 4;
+const BITMAP_DATA_HEADER_LEN: usize = 18;
 
 /// One fast-path output PDU (2.2.9.1.2) carrying one update or fragment,
 /// uncompressed: fpOutputHeader (action FASTPATH_OUTPUT_ACTION_FASTPATH,
@@ -83,7 +88,7 @@ pub struct Tile<'a> {
 
 /// The encoded size of one tile's TS_BITMAP_DATA.
 pub fn bitmap_data_len(w: u16, h: u16) -> usize {
-    18 + usize::from(w.next_multiple_of(4)) * usize::from(h) * 4
+    BITMAP_DATA_HEADER_LEN + usize::from(w.next_multiple_of(4)) * usize::from(h) * 4
 }
 
 /// Appends one uncompressed 32 bpp TS_BITMAP_DATA (2.2.9.1.1.3.1.2.2): the
@@ -117,9 +122,8 @@ pub fn put_bitmap_data(out: &mut Vec<u8>, t: &Tile) {
 }
 
 /// Groups tiles into bitmap updates (TS_UPDATE_BITMAP_DATA, 2.2.9.1.1.3.1.2)
-/// of at most `max_update` bytes each and returns the fast-path PDUs for
-/// them, fragmented. Tiles are sent as pieces of at most 64 x 64 (16 KiB at
-/// 32 bpp), so one piece always fits `max_update` (at least 16 KiB + 22).
+/// of at most `max_update` bytes each and fragments them across fast-path
+/// PDUs as needed. Pass `MAX_FRAGMENT` for a client without reassembly.
 pub fn bitmap_updates(tiles: &[Tile], max_update: usize) -> Vec<Vec<u8>> {
     let mut pdus = Vec::new();
     let mut update = Vec::new();
@@ -133,19 +137,25 @@ pub fn bitmap_updates(tiles: &[Tile], max_update: usize) -> Vec<Vec<u8>> {
         update.clear();
         *count = 0;
     };
-    // bitmapLength has 16 bits: larger tiles go out as 64 x 64 pieces.
+    // A full 64 x 64 tile cannot fit in one fast-path PDU. Use shorter
+    // pieces when the update budget leaves no room for fragmentation.
+    let tile_bytes = max_update.saturating_sub(BITMAP_UPDATE_HEADER_LEN + BITMAP_DATA_HEADER_LEN);
+    let tile_height =
+        (tile_bytes / (usize::from(TILE_EDGE) * 4)).clamp(1, usize::from(TILE_EDGE)) as u16;
     let pieces = tiles.iter().flat_map(|t| {
         let w = t.w.min(t.image_width.saturating_sub(t.x));
         let h = t.h.min(t.image_height.saturating_sub(t.y));
-        (0..h).step_by(64).flat_map(move |dy| {
-            (0..w).step_by(64).map(move |dx| Tile {
-                x: t.x + dx,
-                y: t.y + dy,
-                w: (w - dx).min(64),
-                h: (h - dy).min(64),
-                ..*t
+        (0..h)
+            .step_by(usize::from(tile_height))
+            .flat_map(move |dy| {
+                (0..w).step_by(usize::from(TILE_EDGE)).map(move |dx| Tile {
+                    x: t.x + dx,
+                    y: t.y + dy,
+                    w: (w - dx).min(TILE_EDGE),
+                    h: (h - dy).min(tile_height),
+                    ..*t
+                })
             })
-        })
     });
     for t in pieces {
         let t = &t;
@@ -219,18 +229,26 @@ mod tests {
                 });
             }
         }
-        // Updates of up to 40 KiB: several rectangles each, fragmented.
-        let pdus = bitmap_updates(&tiles, 40 * 1024);
-        assert!(pdus.iter().all(|p| p.len() <= MAX_FASTPATH_PDU));
-        let mut fb = Framebuffer::new(w.into(), h.into());
-        let updates = draw(&pdus, &mut fb);
-        assert!(updates >= 2, "split into several updates");
-        for y in 0..usize::from(h) {
-            for x in 0..usize::from(w) {
-                let i = (y * usize::from(w) + x) * 4;
-                let want =
-                    u32::from(px[i]) | u32::from(px[i + 1]) << 8 | u32::from(px[i + 2]) << 16;
-                assert_eq!(fb.pixels[y * usize::from(w) + x], want, "pixel {x},{y}");
+        // Windows' RDP client rejects packets over 0x3FFF bytes. A peer
+        // without the Multifragment Update capability also needs each
+        // complete bitmap update to fit in one packet (six header bytes).
+        for (budget, fragmented) in [(40 * 1024, true), (0x3FFF - 6, false)] {
+            let pdus = bitmap_updates(&tiles, budget);
+            assert!(pdus.iter().all(|p| p.len() <= 0x3FFF));
+            assert_eq!(
+                pdus.iter().any(|p| p[3] >> 4 != FRAGMENT_SINGLE),
+                fragmented
+            );
+            let mut fb = Framebuffer::new(w.into(), h.into());
+            let updates = draw(&pdus, &mut fb);
+            assert!(updates >= 2, "split into several updates");
+            for y in 0..usize::from(h) {
+                for x in 0..usize::from(w) {
+                    let i = (y * usize::from(w) + x) * 4;
+                    let want =
+                        u32::from(px[i]) | u32::from(px[i + 1]) << 8 | u32::from(px[i + 2]) << 16;
+                    assert_eq!(fb.pixels[y * usize::from(w) + x], want, "pixel {x},{y}");
+                }
             }
         }
     }
