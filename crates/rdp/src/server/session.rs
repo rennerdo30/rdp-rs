@@ -296,11 +296,11 @@ impl ServerSession {
                             "the client takes no fast-path output".into(),
                         ));
                     }
-                    // The reassembly buffer bounds one update (2.2.7.2.6).
-                    self.max_update = ca
-                        .max_request_size
-                        .map_or(output::MAX_FRAGMENT, |m| (m as usize).min(1 << 20))
-                        .max(output::bitmap_data_len(64, 64) + 4);
+                    // MaxRequestSize bounds reassembly (2.2.7.2.6). A
+                    // client without room to reassemble gets single PDUs.
+                    self.max_update = ca.max_request_size.map_or(output::MAX_FRAGMENT, |m| {
+                        (m as usize).clamp(output::MAX_FRAGMENT, 1 << 20)
+                    });
                     trace!("server: confirm active {ca:?}");
                     self.confirm = Some(ca);
                     self.state = State::Finalizing;

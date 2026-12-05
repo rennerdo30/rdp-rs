@@ -18,8 +18,8 @@ use crate::trace;
 use crate::transport::Framer;
 
 const CLIENT_VERSION: u32 = 6;
-const CLIENT_SERVER_MAGIC: &[u8] = b"CredSSP Client-To-Server Binding Hash\0";
-const SERVER_CLIENT_MAGIC: &[u8] = b"CredSSP Server-To-Client Binding Hash\0";
+pub(crate) const CLIENT_SERVER_MAGIC: &[u8] = b"CredSSP Client-To-Server Binding Hash\0";
+pub(crate) const SERVER_CLIENT_MAGIC: &[u8] = b"CredSSP Server-To-Client Binding Hash\0";
 
 #[derive(Default, Debug)]
 pub struct TsRequest {
@@ -42,6 +42,11 @@ impl TsRequest {
         }
         if let Some(p) = &self.pub_key_auth {
             c.extend(ctx(3, &octet(p)));
+        }
+        // errorCode [4] sits between pubKeyAuth and clientNonce; only a
+        // server sends it (MS-CSSP 2.2.1).
+        if let Some(e) = self.error_code {
+            c.extend(ctx(4, &integer(e)));
         }
         if let Some(n) = &self.client_nonce {
             c.extend(ctx(5, &octet(n)));
@@ -110,7 +115,7 @@ fn read_request(f: &mut Framer, deadline: Instant) -> Result<TsRequest> {
     Ok(req)
 }
 
-fn ts_credentials(domain: &str, user: &str, password: &str) -> Vec<u8> {
+pub(crate) fn ts_credentials(domain: &str, user: &str, password: &str) -> Vec<u8> {
     let mut pw = ctx(0, &octet(&utf16le(domain)));
     pw.extend(ctx(1, &octet(&utf16le(user))));
     pw.extend(ctx(2, &octet(&utf16le(password))));

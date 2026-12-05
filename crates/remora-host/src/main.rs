@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use remora_host::auth::{self, PasswordAuthenticator, RateLimit, RateLimiter};
 use remora_host::backend::{self, demo};
+use remora_host::host::NlaIdentity;
 use remora_host::{Desktop, Host, HostConfig, cert, info, paths};
 use zeroize::Zeroizing;
 
@@ -17,7 +18,8 @@ Remora Host (experimental): an RDP server for Remora and other RDP clients.
 Usage:
   remora-host set-password [--data-dir DIR] [--password-file FILE]
       Asks for a new host password twice (not shown) and stores its
-      Argon2id hash. Clients log on with this password and any user name.
+      Argon2id hash and its NT hash (for NLA, protected like the TLS key).
+      Clients log on with this password and any user name.
       --password-file takes the file's first line instead (scripted tests).
   remora-host run [--port 3390] [--bind 0.0.0.0] [--demo [WIDTHxHEIGHT]]
                   [--capture auto|dxgi|gdi] [--data-dir DIR] [--verbose]
@@ -122,7 +124,7 @@ fn set_password(o: &Options) -> Result<(), String> {
         );
         let line = text.lines().next().unwrap_or("");
         auth::set_password(&dir, line).map_err(|e| e.to_string())?;
-        println!("Password set ({}).", auth::password_path(&dir).display());
+        report_password_set(&dir);
         return Ok(());
     }
     let first = Zeroizing::new(
@@ -135,8 +137,16 @@ fn set_password(o: &Options) -> Result<(), String> {
         return Err("the passwords differ; nothing was changed".into());
     }
     auth::set_password(&dir, &first).map_err(|e| e.to_string())?;
-    println!("Password set ({}).", auth::password_path(&dir).display());
+    report_password_set(&dir);
     Ok(())
+}
+
+fn report_password_set(dir: &std::path::Path) {
+    println!(
+        "Password set ({}). NLA hash stored ({}; password-equivalent for NTLM, protected like the TLS key).",
+        auth::password_path(dir).display(),
+        auth::nt_hash_path(dir).display()
+    );
 }
 
 fn identity(dir: &std::path::Path) -> Result<cert::Identity, String> {
@@ -199,10 +209,24 @@ fn run(o: &Options) -> Result<(), String> {
             o.port
         );
     }
-    info!("experimental: TLS without NLA; one client at a time; Ctrl+C stops");
+    // Said once, here: NLA needs the NT hash that `set-password` stores.
+    match password.nt_state() {
+        auth::NtState::Available => {
+            info!("NLA is on (CredSSP with NTLMv2); TLS-only clients are served too");
+        }
+        auth::NtState::Missing => info!(
+            "NLA is off: no NT hash is stored for the password (it was set before NLA existed). Run `remora-host set-password` again to turn it on; until then TLS clients are served, and a TLS logon with the right password stores the hash"
+        ),
+        auth::NtState::Unusable(why) => info!(
+            "NLA is off: the stored NT hash cannot be used ({why}). Run `remora-host set-password` again; TLS clients are served meanwhile"
+        ),
+    }
+    info!("experimental: one client at a time; Ctrl+C stops");
+    let nla = NlaIdentity::new(&id.certificate, &cert::host_name())
+        .map_err(|e| format!("NLA setup: {e}"))?;
 
     let host = Host {
-        config: HostConfig::new(tls),
+        config: HostConfig::new(tls).with_nla(nla),
         auth: Arc::new(password),
         limiter: Arc::new(RateLimiter::new(RateLimit::default())),
     };

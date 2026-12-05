@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rdp::server::connect;
+use rdp::server::credssp::early_user_authorization_result;
 use rdp::server::input::{
     PTRFLAGS_BUTTON1, PTRFLAGS_BUTTON2, PTRFLAGS_BUTTON3, PTRFLAGS_DOWN, PTRFLAGS_HWHEEL,
     PTRFLAGS_MOVE, PTRFLAGS_WHEEL, PTRXFLAGS_BUTTON1, PTRXFLAGS_BUTTON2, PTRXFLAGS_DOWN,
@@ -17,8 +18,10 @@ use rdp::server::input::{
 };
 use rdp::server::pdu::{ERRINFO_RPC_INITIATED_DISCONNECT, ERRINFO_SERVER_DENIED_CONNECTION};
 use rdp::server::{
-    ClientInput, Event, Rect, ServerSession, ServerTransport, SessionConfig, TlsConfig,
+    ClientInput, CredsspServer, Event, NlaLogon, Rect, ServerNames, ServerSession, ServerStep,
+    ServerTransport, SessionConfig, TlsConfig,
 };
+use rdp::x224::{PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX};
 
 use crate::auth::RateLimiter;
 use crate::backend::{Authenticator, Button, Capturer, InputSink, Toggles};
@@ -43,6 +46,29 @@ pub struct HostConfig {
     pub handshake_timeout: Duration,
     /// A client that takes no data for this long is dropped.
     pub write_timeout: Duration,
+    /// What CredSSP needs of the host's identity; None: no NLA is offered.
+    /// NLA also needs the authenticator's NT hash
+    /// ([`Authenticator::nt_hash`]).
+    pub nla: Option<NlaIdentity>,
+}
+
+/// The host's identity for CredSSP (MS-CSSP 3.1.5): the public key of the
+/// TLS certificate, which clients bind their authentication to, and the
+/// names the NTLM CHALLENGE_MESSAGE carries.
+#[derive(Clone)]
+pub struct NlaIdentity {
+    pub public_key: Vec<u8>,
+    pub names: ServerNames,
+}
+
+impl NlaIdentity {
+    /// For a DER certificate and the machine's name.
+    pub fn new(certificate: &[u8], host_name: &str) -> rdp::Result<NlaIdentity> {
+        Ok(NlaIdentity {
+            public_key: rdp::der::subject_public_key(certificate)?,
+            names: ServerNames::for_host(host_name),
+        })
+    }
 }
 
 impl HostConfig {
@@ -52,7 +78,15 @@ impl HostConfig {
             max_fps: 30,
             handshake_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
+            nla: None,
         }
+    }
+
+    /// Offers NLA to clients that ask for it, while the authenticator has
+    /// the password's NT hash.
+    pub fn with_nla(mut self, nla: NlaIdentity) -> HostConfig {
+        self.nla = Some(nla);
+        self
     }
 }
 
@@ -252,7 +286,16 @@ fn serve(
         .read_frame(handshake_deadline)?
         .ok_or(rdp::Error::Timeout)?;
     let request = connect::parse_connection_request(&frame)?;
-    let selected = match connect::select_protocol(request.requested_protocols) {
+    // NLA needs the host's identity and the NT hash of the password.
+    let nla = cfg.nla.as_ref().zip(auth.nt_hash());
+    let offered = request.requested_protocols.unwrap_or(0);
+    if offered & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) != 0 && nla.is_none() {
+        info!(
+            "{} asks for NLA, which is not available (no NT hash stored: run `remora-host set-password` again); using TLS",
+            show(ip)
+        );
+    }
+    let selected = match connect::select_protocol_nla(request.requested_protocols, nla.is_some()) {
         Ok(p) => {
             t.write(&connect::connection_confirm(p, 0))?;
             p
@@ -264,6 +307,18 @@ fn serve(
         }
     };
     t.accept_tls(cfg.tls.clone(), handshake_deadline)?;
+
+    // CredSSP (MS-RDPBCGR 5.4.5.2) runs inside TLS, before the MCS connect.
+    let nla_user = match nla.filter(|_| selected & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) != 0) {
+        Some((identity, nt_hash)) => {
+            let logon = nla_logon(&mut t, identity, &nt_hash, ip, limiter, handshake_deadline)?;
+            if selected == PROTOCOL_HYBRID_EX {
+                t.write(&early_user_authorization_result(true))?;
+            }
+            Some(logon)
+        }
+        None => None,
+    };
 
     let (width, height) = desk.capturer.size();
     let mut s = ServerSession::new(SessionConfig {
@@ -308,11 +363,22 @@ fn serve(
             for event in s.handle(&frame)? {
                 match event {
                     Event::Logon(c) => {
-                        if auth.check(&c.user, &c.domain, &c.password) {
+                        // Over NLA the password was proven by CredSSP; the
+                        // Client Info PDU's password (mstsc sends none) is
+                        // not looked at again.
+                        if let Some(logon) = &nla_user {
+                            info!(
+                                "logon of {:?} from {} accepted (NLA)",
+                                logon.authenticated.user,
+                                show(ip)
+                            );
+                            s.accept_logon()?;
+                        } else if auth.check(&c.user, &c.domain, &c.password) {
                             if let Some(ip) = ip {
                                 limiter.success(ip);
                             }
-                            info!("logon of {:?} from {} accepted", c.user, show(ip));
+                            info!("logon of {:?} from {} accepted (TLS)", c.user, show(ip));
+                            auth.password_accepted(&c.password);
                             s.accept_logon()?;
                         } else {
                             let delay =
@@ -369,6 +435,73 @@ fn serve(
             if !pending.suppressed {
                 send_picture(&mut s, desk, &mut pending).map_err(SessionError::Capture)?;
                 flush(&mut s, &mut t)?;
+            }
+        }
+    }
+}
+
+/// Runs CredSSP as the server (MS-CSSP 3.1.5) over the TLS connection until
+/// the client's logon is complete. A refused logon counts in the rate
+/// limiter like a wrong Client Info password: the answer waits for the
+/// doubling delay, then the connection ends.
+fn nla_logon(
+    t: &mut ServerTransport,
+    identity: &NlaIdentity,
+    nt_hash: &[u8; 16],
+    ip: Option<IpAddr>,
+    limiter: &RateLimiter,
+    deadline: Instant,
+) -> Result<NlaLogon, SessionError> {
+    let mut server =
+        CredsspServer::new(nt_hash, identity.names.clone(), identity.public_key.clone())?;
+    loop {
+        let request = t.read_der(deadline)?.ok_or(rdp::Error::Timeout)?;
+        let step = match server.handle(&request) {
+            Ok(step) => step,
+            Err(e) => {
+                // A token we cannot serve: say what kind (first byte and
+                // length, nothing more of it), tell the client with a
+                // TSRequest errorCode, then close. No password was tried,
+                // so the limiter does not count it.
+                let token = server
+                    .first_token_summary()
+                    .map_or_else(String::new, |(b, n)| {
+                        format!(" (first negoToken: byte {b:#04x}, {n} bytes)")
+                    });
+                info!("NLA from {} failed: {e}{token}", show(ip));
+                if let Some(reply) = server.error_reply() {
+                    let _ = t.write(&reply);
+                }
+                t.close();
+                return Err(e.into());
+            }
+        };
+        match step {
+            ServerStep::Reply(reply) => t.write(&reply)?,
+            ServerStep::Done(logon) => {
+                if let Some(ip) = ip {
+                    limiter.success(ip);
+                }
+                return Ok(*logon);
+            }
+            ServerStep::Refused {
+                reply,
+                user,
+                reason,
+            } => {
+                let delay = ip.map_or(Duration::ZERO, |ip| limiter.failure(ip, Instant::now()));
+                info!(
+                    "NLA logon of {} from {} refused ({reason}); answered after {} ms",
+                    user.map_or_else(|| "an unknown user".into(), |u| format!("{u:?}")),
+                    show(ip),
+                    delay.as_millis()
+                );
+                std::thread::sleep(delay);
+                if let Some(reply) = reply {
+                    let _ = t.write(&reply);
+                }
+                t.close();
+                return Err(SessionError::LogonFailed);
             }
         }
     }

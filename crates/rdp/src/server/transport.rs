@@ -24,6 +24,46 @@ enum Incoming {
     Failed(io::Error),
 }
 
+/// The largest TSRequest accepted: Windows' biggest (a Kerberos ticket
+/// inside negoTokens) is a few tens of KiB; its length takes two bytes.
+pub const MAX_TS_REQUEST_LEN: usize = 64 * 1024;
+
+/// The total length of the DER SEQUENCE at the start of `buf`, once its
+/// header is complete; Ok(None) while it is not. A first byte other than
+/// SEQUENCE, a length form that is not definite or too long, or a size over
+/// [`MAX_TS_REQUEST_LEN`] is an error.
+pub(crate) fn ts_request_len(buf: &[u8]) -> Result<Option<usize>> {
+    let Some(&tag) = buf.first() else {
+        return Ok(None);
+    };
+    if tag != 0x30 {
+        return proto(format!("expected a CredSSP TSRequest, got byte {tag:#04x}"));
+    }
+    let Some(&first) = buf.get(1) else {
+        return Ok(None);
+    };
+    let (header, len) = if first < 0x80 {
+        (2, usize::from(first))
+    } else {
+        let n = usize::from(first & 0x7F);
+        if n == 0 || n > 2 {
+            return proto("CredSSP TSRequest length form not accepted");
+        }
+        let Some(bytes) = buf.get(2..2 + n) else {
+            return Ok(None);
+        };
+        (
+            2 + n,
+            bytes.iter().fold(0, |l, &b| (l << 8) | usize::from(b)),
+        )
+    };
+    let total = header + len;
+    if total > MAX_TS_REQUEST_LEN {
+        return proto(format!("CredSSP TSRequest of {total} bytes refused"));
+    }
+    Ok(Some(total))
+}
+
 /// The server's TLS settings (rustls), shared by every connection.
 pub type TlsConfig = Arc<ServerConfig>;
 
@@ -230,6 +270,29 @@ impl ServerTransport {
                 if self.plain.len() >= n {
                     return Ok(Some(self.plain.drain(..n).collect()));
                 }
+            }
+            if self.closed {
+                return Err(Error::ConnectionLost(
+                    "connection closed by the client".into(),
+                ));
+            }
+            if !self.receive(deadline)? {
+                return Ok(None);
+            }
+            self.pump()?;
+        }
+    }
+
+    /// The next complete DER SEQUENCE (a CredSSP TSRequest, MS-CSSP 2.2.1),
+    /// waiting until `deadline`; Ok(None) when none is complete by then.
+    /// Anything that is not a SEQUENCE of at most [`MAX_TS_REQUEST_LEN`]
+    /// bytes is an error.
+    pub fn read_der(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(n) = ts_request_len(&self.plain)?
+                && self.plain.len() >= n
+            {
+                return Ok(Some(self.plain.drain(..n).collect()));
             }
             if self.closed {
                 return Err(Error::ConnectionLost(

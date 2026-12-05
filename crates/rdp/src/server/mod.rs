@@ -10,18 +10,27 @@
 //! - [`session`]: the sans-IO connection sequence and session
 //! - [`transport`]: a blocking TCP and TLS (rustls) driver
 //!
-//! Security: TLS only (PROTOCOL_SSL). Legacy RDP security and plaintext
-//! are refused at negotiation, and NLA (CredSSP) is not implemented yet,
-//! so the password arrives in the Client Info PDU inside TLS.
+//! - [`credssp`] and [`ntlm`]: network level authentication, CredSSP with
+//!   NTLMv2 as the server (MS-CSSP, MS-NLMP)
+//!
+//! Security: TLS (PROTOCOL_SSL) or TLS with CredSSP (PROTOCOL_HYBRID,
+//! PROTOCOL_HYBRID_EX) when the host has the NT hash of its password.
+//! Legacy RDP security and plaintext are refused at negotiation. Over TLS
+//! alone the password arrives in the Client Info PDU inside TLS.
 
 pub mod connect;
+pub mod credssp;
 pub mod input;
+pub mod ntlm;
 pub mod output;
 pub mod pdu;
 pub mod session;
+pub mod spnego;
 pub mod transport;
 
+pub use credssp::{CredsspServer, NlaLogon, ServerStep};
 pub use input::ClientInput;
+pub use ntlm::ServerNames;
 pub use output::Tile;
 pub use pdu::Credentials;
 pub use session::{Event, ServerSession, SessionConfig};

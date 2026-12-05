@@ -225,3 +225,42 @@ fn domain_pdus_round_trip_with_the_client() {
     assert!(parse_client_domain_pdu(&join[..3]).is_err());
     assert!(parse_client_domain_pdu(&send[..send.len() - 1]).is_err());
 }
+
+#[test]
+fn negotiation_selects_nla_when_the_host_has_it() {
+    let all = PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX;
+    // HYBRID_EX first, then HYBRID, then TLS (2.2.1.1.1, 3.3.5.3.1).
+    assert_eq!(select_protocol_nla(Some(all), true), Ok(PROTOCOL_HYBRID_EX));
+    assert_eq!(
+        select_protocol_nla(Some(PROTOCOL_SSL | PROTOCOL_HYBRID), true),
+        Ok(PROTOCOL_HYBRID)
+    );
+    assert_eq!(
+        select_protocol_nla(Some(PROTOCOL_HYBRID), true),
+        Ok(PROTOCOL_HYBRID)
+    );
+    assert_eq!(
+        select_protocol_nla(Some(PROTOCOL_HYBRID_EX), true),
+        Ok(PROTOCOL_HYBRID_EX)
+    );
+    assert_eq!(
+        select_protocol_nla(Some(PROTOCOL_SSL), true),
+        Ok(PROTOCOL_SSL)
+    );
+    // Never plaintext, with or without NLA.
+    for nla in [true, false] {
+        assert_eq!(
+            select_protocol_nla(Some(PROTOCOL_RDP), nla),
+            Err(SSL_REQUIRED_BY_SERVER)
+        );
+        assert_eq!(select_protocol_nla(None, nla), Err(SSL_REQUIRED_BY_SERVER));
+    }
+    // Without NLA: TLS if offered; a client that offers only CredSSP is told
+    // SSL_REQUIRED_BY_SERVER ("if only CredSSP was requested then the server
+    // only supports TLS", 2.2.1.2.2).
+    assert_eq!(select_protocol_nla(Some(all), false), Ok(PROTOCOL_SSL));
+    assert_eq!(
+        select_protocol_nla(Some(PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX), false),
+        Err(SSL_REQUIRED_BY_SERVER)
+    );
+}

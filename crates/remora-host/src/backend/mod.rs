@@ -100,6 +100,18 @@ pub trait InputSink: Send {
 pub trait Authenticator: Send + Sync {
     /// True when the credentials of a Client Info PDU are accepted.
     fn check(&self, user: &str, domain: &str, password: &str) -> bool;
+
+    /// The NT hash of the password, for NLA (CredSSP with NTLMv2); None
+    /// when there is none, and the host then offers no NLA. The default has
+    /// none.
+    fn nt_hash(&self) -> Option<crate::auth::NtHash> {
+        None
+    }
+
+    /// A TLS logon with this password was accepted. An authenticator that
+    /// lacks the NT hash may derive and keep it now; the default does
+    /// nothing.
+    fn password_accepted(&self, _password: &str) {}
 }
 
 /// The capturer and input sink of the platform's real desktop.
