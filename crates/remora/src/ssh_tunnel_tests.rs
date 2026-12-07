@@ -49,22 +49,38 @@ fn parses_jump_hosts() {
 
 #[test]
 fn known_keys_decide_whether_to_ask() {
-    let fp = "SHA256:aaa";
-    assert_eq!(known(Some(fp), None, fp), Known::Trusted);
-    assert_eq!(known(None, Some(true), fp), Known::Trusted);
+    use crate::known_hosts::Lookup;
+    assert_eq!(known(&Lookup::Trusted, None), Known::Trusted);
+    assert_eq!(known(&Lookup::New, Some(true)), Known::Trusted);
     assert_eq!(
-        known(Some("SHA256:old"), Some(true), fp),
+        known(&Lookup::Changed("SHA256:old".into()), Some(true)),
         Known::Trusted,
         "OpenSSH trusts it"
     );
     assert_eq!(
-        known(Some(fp), Some(false), fp),
+        known(&Lookup::Trusted, Some(false)),
         Known::Trusted,
         "trusted in Remora after a change"
     );
-    assert_eq!(known(None, None, fp), Known::New);
-    assert_eq!(known(Some("SHA256:old"), None, fp), Known::Changed);
-    assert_eq!(known(None, Some(false), fp), Known::Changed);
+    assert_eq!(known(&Lookup::New, None), Known::New);
+    assert_eq!(
+        known(&Lookup::Changed("SHA256:old".into()), None),
+        Known::Changed
+    );
+    assert_eq!(known(&Lookup::New, Some(false)), Known::Changed);
+    assert_eq!(
+        known(&Lookup::StoreError("bad json".into()), Some(true)),
+        Known::StoreError("bad json".into()),
+        "store error always fails closed"
+    );
+    assert_eq!(
+        known(&Lookup::StoreError("bad json".into()), None),
+        Known::StoreError("bad json".into())
+    );
+    assert_eq!(
+        known(&Lookup::StoreError("bad json".into()), Some(false)),
+        Known::StoreError("bad json".into())
+    );
 }
 
 /// A jump host that accepts one client key and forwards direct-tcpip
@@ -303,6 +319,28 @@ fn a_changed_key_asks_with_a_warning() {
 }
 
 #[test]
+fn a_corrupted_known_hosts_refuses_without_asking() {
+    let lab = lab("corrupt");
+    let opts = lab.options();
+    std::fs::write(opts.pins.as_ref().unwrap(), b"{not json").unwrap();
+    // Even if OpenSSH's known_hosts trusts this host, a damaged Remora store
+    // must fail closed without trusting or prompting.
+    let line = format!(
+        "[127.0.0.1]:{} {}\n",
+        lab.jump.port,
+        lab.host_key.to_openssh().unwrap()
+    );
+    std::fs::write(opts.openssh.as_ref().unwrap(), line).unwrap();
+    let (check, asked) = answering(true);
+    let c = connector_with(lab.jump.clone(), check, opts.clone());
+    let e = c.open("127.0.0.1", lab.echo_port, soon()).err().unwrap();
+    assert!(e.to_string().contains("known_hosts"), "{e}");
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(opts.pins.as_ref().unwrap()).unwrap(), b"{not json");
+}
+
+#[test]
 fn a_key_in_openssh_known_hosts_connects_without_asking() {
     let lab = lab("openssh");
     let opts = lab.options();
@@ -360,9 +398,14 @@ fn a_pinned_key_connects_and_another_is_refused_without_asking() {
     let e = c.open("127.0.0.1", lab.echo_port, soon()).err().unwrap();
     assert!(e.to_string().contains("not trusted"), "{e}");
     assert!(asked.lock().unwrap().is_empty(), "a pinned key never asks");
-    assert!(
-        crate::known_hosts::lookup_ssh_in(opts.pins.as_ref().unwrap(), "127.0.0.1", lab.jump.port)
-            .is_none(),
+    assert_eq!(
+        crate::known_hosts::check_ssh_in(
+            opts.pins.as_ref().unwrap(),
+            "127.0.0.1",
+            lab.jump.port,
+            &lab.fingerprint(),
+        ),
+        crate::known_hosts::Lookup::New,
         "nor is it remembered"
     );
 }

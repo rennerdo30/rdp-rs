@@ -116,7 +116,7 @@ pub struct HostKeyPrompt {
 pub type HostKeyCheck = Arc<dyn Fn(&HostKeyPrompt) -> bool + Send + Sync>;
 
 /// What a host key's records say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
     /// Remora or OpenSSH trusts this key.
     Trusted,
@@ -124,18 +124,22 @@ enum Known {
     New,
     /// A record of another key.
     Changed,
+    /// Remora's `known_hosts.json` could not be read or parsed; fail closed.
+    StoreError(String),
 }
 
-/// `pinned`: Remora's fingerprint for the host; `openssh`: what OpenSSH's
-/// known_hosts says (Some(true) a match, Some(false) another key, None no
-/// entry or no file).
-fn known(pinned: Option<&str>, openssh: Option<bool>, fingerprint: &str) -> Known {
-    if pinned == Some(fingerprint) || openssh == Some(true) {
-        Known::Trusted
-    } else if pinned.is_some() || openssh == Some(false) {
-        Known::Changed
-    } else {
-        Known::New
+/// Combines Remora's `known_hosts.json` lookup with OpenSSH's `known_hosts`
+/// (`Some(true)` a match, `Some(false)` another key, `None` no entry or no
+/// file). A store error always fails closed.
+fn known(remora: &crate::known_hosts::Lookup, openssh: Option<bool>) -> Known {
+    use crate::known_hosts::Lookup;
+    match remora {
+        Lookup::StoreError(e) => Known::StoreError(e.clone()),
+        Lookup::Trusted => Known::Trusted,
+        _ if openssh == Some(true) => Known::Trusted,
+        Lookup::Changed(_) => Known::Changed,
+        Lookup::New if openssh == Some(false) => Known::Changed,
+        Lookup::New => Known::New,
     }
 }
 
@@ -167,6 +171,11 @@ struct Paused {
     millis: AtomicU64,
 }
 
+enum Refused {
+    Untrusted(String),
+    StoreError(String),
+}
+
 /// The SSH client handler: checks the jump host's key.
 struct Handler {
     host: String,
@@ -174,7 +183,7 @@ struct Handler {
     check: HostKeyCheck,
     paused: Arc<Paused>,
     /// Set when the user (or the records) refused the key, for the error.
-    refused: Arc<Mutex<Option<String>>>,
+    refused: Arc<Mutex<Option<Refused>>>,
     /// Where Remora keeps trusted fingerprints; None: the default file.
     pins: Option<PathBuf>,
     openssh: Option<PathBuf>,
@@ -199,24 +208,47 @@ impl client::Handler for Handler {
                 return Ok(true);
             }
             rdp::trace!("ssh: the jump host's key is {fingerprint}, not the pinned one");
-            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::Untrusted(fingerprint));
             return Ok(false);
         }
-        let pinned = match &self.pins {
-            Some(p) => crate::known_hosts::lookup_ssh_in(p, &self.host, self.port),
-            None => crate::known_hosts::lookup_ssh(&self.host, self.port),
+        let remora = match &self.pins {
+            Some(p) => crate::known_hosts::check_ssh_in(p, &self.host, self.port, &fingerprint),
+            None => crate::known_hosts::check_ssh(&self.host, self.port, &fingerprint),
         };
+        if let crate::known_hosts::Lookup::StoreError(err) = remora {
+            rdp::trace!(
+                "ssh: known_hosts store error for {}:{}: {err}",
+                self.host,
+                self.port
+            );
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::StoreError(err));
+            return Ok(false);
+        }
+        if let crate::known_hosts::Lookup::Changed(ref prev) = remora {
+            rdp::trace!(
+                "ssh: {}:{} host key changed (previously {prev})",
+                self.host,
+                self.port
+            );
+        }
         let openssh = self
             .openssh
             .as_deref()
             .and_then(|f| openssh_known(f, &self.host, self.port, &key));
-        let changed = match known(pinned.as_deref(), openssh, &fingerprint) {
+        let changed = match known(&remora, openssh) {
             Known::Trusted => {
                 rdp::trace!("ssh: {}:{} host key known", self.host, self.port);
                 return Ok(true);
             }
             Known::New => false,
             Known::Changed => true,
+            Known::StoreError(err) => {
+                *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Refused::StoreError(err));
+                return Ok(false);
+            }
         };
         let prompt = HostKeyPrompt {
             host: self.host.clone(),
@@ -235,7 +267,8 @@ impl client::Handler for Handler {
             .fetch_add(t0.elapsed().as_millis() as u64, Ordering::SeqCst);
         self.paused.asking.store(false, Ordering::SeqCst);
         if !trusted {
-            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::Untrusted(fingerprint));
             return Ok(false);
         }
         let saved = match &self.pins {
@@ -487,10 +520,15 @@ async fn setup(
     let mut session = match client::connect_stream(config, sock, handler).await {
         Ok(s) => s,
         Err(e) => {
-            if let Some(fp) = refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                return Err(Error::Protocol(format!(
-                    "the jump host's SSH key was not trusted ({fp})"
-                )));
+            if let Some(reason) = refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(Error::Protocol(match reason {
+                    Refused::Untrusted(fp) => {
+                        format!("the jump host's SSH key was not trusted ({fp})")
+                    }
+                    Refused::StoreError(err) => {
+                        format!("cannot verify the jump host's SSH key: known_hosts store error: {err}")
+                    }
+                }));
             }
             return Err(ssh_error(e));
         }
