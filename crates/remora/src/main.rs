@@ -2,9 +2,12 @@
 //!
 //!   remora                                       connection manager
 //!   remora <host[:port]> -u <[DOMAIN\]user> [-d domain] [--size WxH] [-v]
+//!          [--gateway gwhost[:port]] [--gateway-user user] [--gateway-password pass]
 //!          [--compression off|rdp4|rdp5|rdp6|rdp61] [--gfx [--video]] [--multimon] [--kerberos]
 //!          [--surface-commands] [--drawing-orders] [--legacy-security]
+//!          [--admin] [--shell program] [--workdir dir]
 //!                                                one session window
+//!   remora <file.rdp> [options]                  open a Microsoft .rdp file
 //!   remora <host> -u <user> --screenshot out.png [--wait SECONDS]
 //!                                                headless: save the desktop as PNG
 //!   remora <host> -u <user> --record out.mp4 [--wait SECONDS] [--screenshot out.png]
@@ -13,7 +16,8 @@
 //!   remora --icon-png out.png [--icon-size N]    write the app icon as a PNG
 //!   remora --version                             print `Remora <version>`
 //!
-//! The password comes from RDP_PASSWORD or an interactive prompt.
+//! The password comes from RDP_PASSWORD (and RDP_GATEWAY_PASSWORD for
+//! `--gateway-user`) or an interactive prompt.
 
 mod app;
 mod audio;
@@ -45,6 +49,7 @@ mod printing;
 mod recorder;
 mod remoteapp;
 mod scale;
+mod screenshot;
 mod serial;
 mod session;
 mod settings;
@@ -73,14 +78,27 @@ use rdp::{Client, Config};
 
 #[derive(Default)]
 struct Args {
+    /// `<file.rdp>`: open a standard Microsoft `.rdp` file directly.
+    rdp_file: Option<String>,
     host: String,
     port: u16,
     user: String,
     domain: String,
-    /// RD Gateway `host[:port]`; it takes the RDP credentials.
+    /// RD Gateway `host[:port]`; defaults to the RDP credentials unless
+    /// `--gateway-user` or `--gateway-password` is given.
     gateway: Option<(String, u16)>,
     /// `--gateway-rpc`: reach the gateway over RPC over HTTP only.
     gateway_rpc: bool,
+    /// `--gateway-user <user>`: separate RD Gateway user (`DOMAIN\user` or `user@domain`).
+    gateway_user: Option<String>,
+    /// `--gateway-password <pass>`: separate RD Gateway password.
+    gateway_password: Option<zeroize::Zeroizing<String>>,
+    /// `--admin` / `/admin`: connect to the administrative/console session.
+    admin_console: bool,
+    /// `--shell <program>`: initial alternate shell instead of the desktop.
+    alternate_shell: Option<String>,
+    /// `--workdir <dir>`: initial working directory for `--shell`.
+    working_dir: Option<String>,
     /// `--jump user@host[:port]`: an SSH jump host (RDP-88), with
     /// `--jump-key FILE` and `--expect-jump-fingerprint SHA256:...`.
     jump: Option<String>,
@@ -147,9 +165,13 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "usage: remora                                 (connection manager)\n\
+         \x20      remora <file.rdp> [options]             (open a Microsoft .rdp file)\n\
          \x20      remora <host[:port]> -u <[DOMAIN\\]user> [-d domain] [--size WxH] [-v]\n\
-         \x20           [--gateway gwhost[:port]]   (RD Gateway, same credentials)\n\
+         \x20           [--gateway gwhost[:port]]   (RD Gateway)\n\
+         \x20           [--gateway-user user] [--gateway-password pass]\n\
          \x20           [--gateway-rpc]   (the gateway over RPC over HTTP only)\n\
+         \x20           [--admin]   (connect to the administrative/console session)\n\
+         \x20           [--shell program] [--workdir dir]   (alternate shell and working dir)\n\
          \x20           [--compression off|rdp4|rdp5|rdp6|rdp61]\n\
          \x20           [--gfx]   (graphics pipeline, MS-RDPEGFX)\n\
          \x20           [--video]   (with --gfx: video redirection, MS-RDPEVOR)\n\
@@ -174,12 +196,77 @@ fn usage() -> ! {
          \x20      remora --snapshot-ui out.png [--scale 1.5] [--only TEXT]\n\
          \x20      remora --icon-png out.png [--icon-size N]\n\
          \x20      remora --version\n\
-         password: RDP_PASSWORD environment variable, otherwise prompted"
+         password: RDP_PASSWORD (and RDP_GATEWAY_PASSWORD), otherwise prompted"
     );
     std::process::exit(2)
 }
 
+fn is_rdp_path(s: &str) -> bool {
+    std::path::Path::new(s)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
+}
+
+fn parse_host_port_default(s: &str, default_port: u16) -> Result<(String, u16), String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty host".into());
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "invalid IPv6 host syntax".to_string())?;
+        let host = host.trim();
+        if host.is_empty() {
+            return Err("empty IPv6 host".into());
+        }
+        if tail.is_empty() {
+            return Ok((host.to_string(), default_port));
+        }
+        let port_str = tail
+            .strip_prefix(':')
+            .ok_or_else(|| "unexpected trailing characters after IPv6 host".to_string())?;
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid port {port_str:?}"))?;
+        if port == 0 {
+            return Err("port must be non-zero".into());
+        }
+        return Ok((host.to_string(), port));
+    }
+    if let Some((h, p)) = s.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let h = h.trim();
+        if h.is_empty() {
+            return Err("empty host".into());
+        }
+        let port: u16 = p.parse().map_err(|_| format!("invalid port {p:?}"))?;
+        if port == 0 {
+            return Err("port must be non-zero".into());
+        }
+        return Ok((h.to_string(), port));
+    }
+    Ok((s.to_string(), default_port))
+}
+
 fn parse_args() -> Args {
+    match parse_args_from(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("error: {msg}");
+            }
+            usage()
+        }
+    }
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut a = Args {
         port: 3389,
         scale: 1.0,
@@ -187,53 +274,70 @@ fn parse_args() -> Args {
         icon_size: 256,
         ..Default::default()
     };
-    let mut it = std::env::args().skip(1).peekable();
+    let mut it = args.into_iter().map(Into::into).peekable();
     while let Some(arg) = it.next() {
-        let mut val = || it.next().unwrap_or_else(|| usage());
+        let val = |it: &mut std::iter::Peekable<_>| -> Result<String, String> {
+            it.next().ok_or_else(|| "missing flag value".to_string())
+        };
         match arg.as_str() {
-            "-u" | "--user" => a.user = val(),
-            "-d" | "--domain" => a.domain = val(),
+            "-u" | "--user" => a.user = val(&mut it)?,
+            "-d" | "--domain" => a.domain = val(&mut it)?,
             "--gateway" => {
-                let v = val();
-                a.gateway = Some(match v.rsplit_once(':') {
-                    Some((h, p)) => (h.into(), p.parse().unwrap_or_else(|_| usage())),
-                    None => (v, 443),
-                });
+                let v = val(&mut it)?;
+                a.gateway = Some(parse_host_port_default(&v, 443)?);
             }
             "--gateway-rpc" => a.gateway_rpc = true,
-            "--jump" => a.jump = Some(val()),
-            "--jump-key" => a.jump_key = Some(val()),
-            "--expect-jump-fingerprint" => a.expect_jump_fingerprint = Some(val()),
-            "--ssh" => a.ssh = Some(val()),
-            "--ssh-key" => a.ssh_key = Some(val()),
-            "--title" => a.title = Some(val()),
+            "--gateway-user" => a.gateway_user = Some(val(&mut it)?),
+            "--gateway-password" => {
+                a.gateway_password = Some(zeroize::Zeroizing::new(val(&mut it)?));
+            }
+            "--admin" | "/admin" => a.admin_console = true,
+            "--shell" => a.alternate_shell = Some(val(&mut it)?),
+            "--workdir" => a.working_dir = Some(val(&mut it)?),
+            "--jump" => a.jump = Some(val(&mut it)?),
+            "--jump-key" => a.jump_key = Some(val(&mut it)?),
+            "--expect-jump-fingerprint" => a.expect_jump_fingerprint = Some(val(&mut it)?),
+            "--ssh" => a.ssh = Some(val(&mut it)?),
+            "--ssh-key" => a.ssh_key = Some(val(&mut it)?),
+            "--title" => a.title = Some(val(&mut it)?),
             "--size" => {
-                let v = val();
-                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                let v = val(&mut it)?;
+                let (w, h) = v
+                    .split_once('x')
+                    .ok_or_else(|| format!("invalid size {v:?}"))?;
                 a.size = Some((
-                    w.parse().unwrap_or_else(|_| usage()),
-                    h.parse().unwrap_or_else(|_| usage()),
+                    w.parse().map_err(|_| format!("invalid width {w:?}"))?,
+                    h.parse().map_err(|_| format!("invalid height {h:?}"))?,
                 ));
             }
-            "--screenshot" => a.screenshot = Some(val()),
-            "--expect-fingerprint" => a.expect_fingerprint = Some(val()),
-            "--record" => a.record = Some(val()),
-            "--snapshot-ui" => a.snapshot_ui = Some(val()),
-            "--only" => a.snapshot_only = Some(val()),
-            "--icon-png" => a.icon_png = Some(val()),
+            "--screenshot" => a.screenshot = Some(val(&mut it)?),
+            "--expect-fingerprint" => a.expect_fingerprint = Some(val(&mut it)?),
+            "--record" => a.record = Some(val(&mut it)?),
+            "--snapshot-ui" => a.snapshot_ui = Some(val(&mut it)?),
+            "--only" => a.snapshot_only = Some(val(&mut it)?),
+            "--icon-png" => a.icon_png = Some(val(&mut it)?),
             "--icon-size" => {
-                a.icon_size = val()
+                let v = val(&mut it)?;
+                a.icon_size = v
                     .parse()
                     .ok()
                     .filter(|n| (16..=1024).contains(n))
-                    .unwrap_or_else(|| usage())
+                    .ok_or_else(|| format!("invalid icon size {v:?}"))?;
             }
             "-V" | "--version" => a.version = true,
-            "--scale" => a.scale = val().parse().unwrap_or_else(|_| usage()),
-            "--wait" => a.wait = val().parse().unwrap_or_else(|_| usage()),
+            "--scale" => {
+                let v = val(&mut it)?;
+                a.scale = v.parse().map_err(|_| format!("invalid scale {v:?}"))?;
+            }
+            "--wait" => {
+                let v = val(&mut it)?;
+                a.wait = v.parse().map_err(|_| format!("invalid wait {v:?}"))?;
+            }
             "-v" | "--verbose" => a.verbose = true,
             "--compression" => {
-                a.compression = rdp::Compression::from_name(&val()).unwrap_or_else(|| usage())
+                let v = val(&mut it)?;
+                a.compression = rdp::Compression::from_name(&v)
+                    .ok_or_else(|| format!("invalid compression {v:?}"))?;
             }
             "--microphone" => {
                 let index = it.next_if(|v| v.parse::<u32>().is_ok());
@@ -252,20 +356,34 @@ fn parse_args() -> Args {
             "--kerberos" => a.kerberos = true,
             "--legacy-security" => a.legacy_security = true,
             "--list-sessions" => a.list_sessions = true,
-            "--shadow" => a.shadow = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--shadow" => {
+                let v = val(&mut it)?;
+                a.shadow = Some(v.parse().map_err(|_| format!("invalid session id {v:?}"))?);
+            }
             "--control" => a.control = true,
             "--no-consent-prompt" => a.no_consent = true,
-            "--invitation" => a.invitation = Some(val()),
+            "--invitation" => a.invitation = Some(val(&mut it)?),
             "--preconnection" => a.preconnection = true,
             "--udp" => a.udp = true,
-            "-h" | "--help" => usage(),
-            s if s.starts_with('-') => usage(),
+            "-h" | "--help" => return Err(String::new()),
+            s if s.starts_with('-') => return Err(format!("unknown option {s:?}")),
             s => {
-                if let Some((h, p)) = s.rsplit_once(':').filter(|(h, _)| !h.contains(':')) {
-                    a.host = h.into();
-                    a.port = p.parse().unwrap_or_else(|_| usage());
+                let clean = strip_quotes(s);
+                if is_rdp_path(&clean) {
+                    if a.rdp_file.is_some() || !a.host.is_empty() {
+                        return Err("unexpected extra positional target".into());
+                    }
+                    a.rdp_file = Some(clean);
                 } else {
-                    a.host = s.into();
+                    if a.rdp_file.is_some() || !a.host.is_empty() {
+                        return Err("unexpected extra positional target".into());
+                    }
+                    if let Some((h, p)) = s.rsplit_once(':').filter(|(h, _)| !h.contains(':')) {
+                        a.host = h.into();
+                        a.port = p.parse().map_err(|_| format!("invalid port {p:?}"))?;
+                    } else {
+                        a.host = s.into();
+                    }
                 }
             }
         }
@@ -273,23 +391,25 @@ fn parse_args() -> Args {
     // cmd.exe passes single quotes through literally: 'DOMAIN\user' keeps its quotes.
     a.user = strip_quotes(&a.user);
     a.domain = strip_quotes(&a.domain);
+    a.gateway_user = a.gateway_user.map(|u| strip_quotes(&u));
     // Shadowing and invitations need no RDP logon: the RPC runs as the
     // logged-on Windows user and the sharer checks the invitation.
     let shared = a.list_sessions || a.shadow.is_some() || a.invitation.is_some();
     if (a.list_sessions || a.shadow.is_some()) && a.host.is_empty()
-        || a.invitation.is_some() && (a.shadow.is_some() || a.list_sessions)
+        || a.invitation.is_some() && (a.shadow.is_some() || a.list_sessions || a.rdp_file.is_some())
     {
-        usage();
+        return Err("invalid shared desktop option combination".into());
     }
     // --kerberos without -u signs on as the logged-on Windows user.
     if !a.host.is_empty() && a.user.is_empty() && !a.kerberos && !shared
         || (a.screenshot.is_some() || a.record.is_some())
             && a.host.is_empty()
+            && a.rdp_file.is_none()
             && a.invitation.is_none()
     {
-        usage();
+        return Err("missing host or user".into());
     }
-    a
+    Ok(a)
 }
 
 /// The connection to a shared desktop (RDP-77): `--shadow` asks the server
@@ -484,7 +604,7 @@ fn main() {
     if args.list_sessions || args.shadow.is_some() || args.invitation.is_some() {
         std::process::exit(shared_desktop(&args));
     }
-    if args.host.is_empty() {
+    if args.host.is_empty() && args.rdp_file.is_none() {
         #[cfg(windows)]
         if !args.verbose {
             release_own_console();
@@ -492,77 +612,111 @@ fn main() {
         std::process::exit(app::run(None));
     }
 
-    let password = match std::env::var("RDP_PASSWORD") {
-        Ok(p) => p,
-        // Single sign-on: SSPI takes the logged-on user's credentials.
-        Err(_) if args.kerberos && args.user.is_empty() => String::new(),
-        Err(_) => rpassword::prompt_password(format!("Password for {}: ", args.user))
-            .unwrap_or_else(|e| {
-                eprintln!("cannot read password: {e}");
-                std::process::exit(2)
-            }),
-    };
-    let mut cfg = Config::new(&args.host, &args.user, &password);
-    cfg.port = args.port;
-    cfg.domain = args.domain.clone();
-    cfg.license_store = settings::license_dir();
-    cfg.bitmap_cache_dir = settings::bitmap_cache_dir(&args.host, args.port);
-    if let Some((host, port)) = &args.gateway {
-        let mut gw = rdp::GatewayConfig::new(host, &args.user, &password);
-        gw.port = *port;
-        gw.domain = args.domain.clone();
-        if args.gateway_rpc {
-            gw.transport = rdp::gateway::GatewayTransport::Rpc;
+    let rdp_parsed = match &args.rdp_file {
+        Some(path) => {
+            let bytes = match import::read_file(std::path::Path::new(path)) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match import::rdpfile::parse(&bytes) {
+                Ok(parsed) => Some((path.as_str(), parsed)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
-        cfg.gateway = Some(gw);
-    }
-    if let Some(j) = &args.jump {
-        if cfg.gateway.is_some() {
-            eprintln!("--jump and --gateway exclude each other");
+        None => None,
+    };
+
+    let effective_user = if !args.user.is_empty() {
+        args.user.as_str()
+    } else if let Some((_, parsed)) = &rdp_parsed {
+        parsed.connection.user.as_str()
+    } else {
+        ""
+    };
+    let password: zeroize::Zeroizing<String> =
+        zeroize::Zeroizing::new(match std::env::var("RDP_PASSWORD") {
+            Ok(p) => p,
+            // Single sign-on: SSPI takes the logged-on user's credentials.
+            Err(_) if args.kerberos && effective_user.is_empty() => String::new(),
+            // Opening a .rdp file without a terminal (e.g., Explorer double-click)
+            // skips the console prompt so the GUI / NLA flow handles sign-in cleanly.
+            Err(_)
+                if rdp_parsed.is_some() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) =>
+            {
+                String::new()
+            }
+            Err(_) => {
+                let prompt = if effective_user.is_empty() {
+                    "Password: ".to_string()
+                } else {
+                    format!("Password for {effective_user}: ")
+                };
+                rpassword::prompt_password(prompt).unwrap_or_else(|e| {
+                    eprintln!("cannot read password: {e}");
+                    std::process::exit(2)
+                })
+            }
+        });
+    let gateway_password: Option<zeroize::Zeroizing<String>> =
+        if let Some(p) = &args.gateway_password {
+            Some(p.clone())
+        } else if let Ok(p) = std::env::var("RDP_GATEWAY_PASSWORD") {
+            Some(zeroize::Zeroizing::new(p))
+        } else if let Some(gw_user) = args
+            .gateway_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        {
+            let prompt = format!("Gateway password for {gw_user}: ");
+            Some(zeroize::Zeroizing::new(
+                rpassword::prompt_password(prompt).unwrap_or_else(|e| {
+                    eprintln!("cannot read gateway password: {e}");
+                    std::process::exit(2)
+                }),
+            ))
+        } else {
+            None
+        };
+
+    let mut launch = match build_connect_config(
+        &args,
+        rdp_parsed.as_ref().map(|(p, f)| (*p, f)),
+        &password,
+        gateway_password.as_deref().map(String::as_str),
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: {e}");
             std::process::exit(2);
         }
+    };
+    if let Some(j) = &args.jump {
         let me = std::env::var("USERNAME").unwrap_or_default();
         let Some(mut jump) = ssh_tunnel::parse(j, &me) else {
             eprintln!("--jump needs user@host or user@host:port");
             std::process::exit(2);
         };
         jump.key_file = args.jump_key.as_ref().map(std::path::PathBuf::from);
-        cfg.connector = Some(match &args.expect_jump_fingerprint {
+        launch.cfg.connector = Some(match &args.expect_jump_fingerprint {
             Some(fp) => ssh_tunnel::connector_pinned(jump, fp),
             None => ssh_tunnel::connector(jump, console_ssh_key_check()),
         });
     }
-    cfg.compression = args.compression;
-    if args.kerberos {
-        #[cfg(windows)]
-        {
-            cfg.auth = Some(sspi::factory());
-        }
-        #[cfg(not(windows))]
-        {
-            eprintln!("--kerberos needs Windows SSPI");
-            std::process::exit(2);
-        }
-    }
-    if let Some((w, h)) = args.size {
-        cfg.width = w;
-        cfg.height = h;
-    }
-    if args.multimon {
-        cfg.monitors = monitors::list().into_iter().map(|m| m.monitor).collect();
-        eprintln!("{} local monitors: {:?}", cfg.monitors.len(), cfg.monitors);
-    }
-    cfg.surface_commands = args.surface_commands;
-    cfg.drawing_orders = args.drawing_orders;
-    cfg.legacy_security = args.legacy_security;
-    cfg.multitransport = args.udp;
     if let Some(expected) = &args.expect_fingerprint {
         let want = normalize_fingerprint(expected);
         if want.len() != 64 {
             eprintln!("--expect-fingerprint needs a SHA-256 (64 hex digits)");
             std::process::exit(2);
         }
-        cfg.verify_certificate = Some(rdp::CertificateCheck(std::sync::Arc::new(
+        launch.cfg.verify_certificate = Some(rdp::CertificateCheck(std::sync::Arc::new(
             move |c: &rdp::ServerCertificate| {
                 let got = known_hosts::hex(&c.sha256);
                 if got != want {
@@ -575,7 +729,106 @@ fn main() {
         // Trust on first use, as the connection manager does (RDP-54): a
         // known certificate passes; a new or changed one is asked about on
         // a console and refused without one.
-        cfg.verify_certificate = Some(console_certificate_check());
+        launch.cfg.verify_certificate = Some(console_certificate_check());
+    }
+    if launch.options.microphone && args.microphone.is_none() {
+        controls::enable_microphone_for_all(None);
+    }
+
+    if args.screenshot.is_some() || args.record.is_some() {
+        let wait = Duration::from_secs(args.wait);
+        let (png, mp4) = (args.screenshot.as_deref(), args.record.as_deref());
+        if let Err(e) = screenshot(&launch.cfg, png, mp4, wait) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    } else {
+        #[cfg(windows)]
+        if args.rdp_file.is_some() && !args.verbose {
+            release_own_console();
+        }
+        std::process::exit(app::run(Some((launch.name, launch.cfg))));
+    }
+}
+
+struct LaunchConfig {
+    name: String,
+    cfg: Config,
+    options: store::SessionOptions,
+}
+
+fn split_gateway_user(user: &str) -> (String, String) {
+    match user.split_once('\\') {
+        Some((d, u)) if !d.is_empty() => (u.to_string(), d.to_string()),
+        _ => (user.to_string(), String::new()),
+    }
+}
+
+fn build_connect_config(
+    args: &Args,
+    rdp_file: Option<(&str, &import::rdpfile::RdpFile)>,
+    password: &str,
+    gateway_password: Option<&str>,
+) -> Result<LaunchConfig, String> {
+    let (host, port) = if let Some((_, parsed)) = rdp_file {
+        (parsed.connection.host.clone(), parsed.connection.port)
+    } else {
+        (args.host.clone(), args.port)
+    };
+    let user = if !args.user.is_empty() {
+        args.user.clone()
+    } else if let Some((_, parsed)) = rdp_file {
+        parsed.connection.user.clone()
+    } else {
+        String::new()
+    };
+    let domain = args.domain.clone();
+    let name = if let Some(title) = args
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        title.to_string()
+    } else if let Some((path, parsed)) = rdp_file {
+        std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| parsed.connection.name.clone())
+    } else {
+        host.clone()
+    };
+
+    let mut cfg = Config::new(&host, &user, password);
+    cfg.port = port;
+    cfg.domain = domain;
+    cfg.license_store = settings::license_dir();
+    cfg.bitmap_cache_dir = settings::bitmap_cache_dir(&host, port);
+
+    if let Some((_, parsed)) = rdp_file {
+        parsed.connection.options.quality.apply(&mut cfg);
+        if parsed.connection.width > 0 && parsed.connection.height > 0 {
+            cfg.width = parsed.connection.width;
+            cfg.height = parsed.connection.height;
+        }
+        if parsed.connection.opens == store::Opens::Apps {
+            cfg.remote_app = parsed
+                .connection
+                .apps
+                .first()
+                .map(store::AppEntry::remote_app);
+        }
+    }
+
+    if let Some((w, h)) = args.size {
+        cfg.width = w;
+        cfg.height = h;
+    }
+    if rdp_file.is_none() || args.compression != rdp::Compression::Off {
+        cfg.compression = args.compression;
     }
     if args.gfx {
         cfg.graphics = rdp::Graphics::Gfx;
@@ -584,18 +837,93 @@ fn main() {
             cfg.h264 = Some(h264_mf::factory());
         }
         cfg.video = args.video;
+    } else if args.video && rdp_file.is_some() {
+        cfg.video = cfg.graphics == rdp::Graphics::Gfx;
     }
 
-    if args.screenshot.is_some() || args.record.is_some() {
-        let wait = Duration::from_secs(args.wait);
-        let (png, mp4) = (args.screenshot.as_deref(), args.record.as_deref());
-        if let Err(e) = screenshot(&cfg, png, mp4, wait) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
+    cfg.surface_commands = args.surface_commands;
+    cfg.drawing_orders = args.drawing_orders;
+    cfg.legacy_security =
+        args.legacy_security || rdp_file.is_some_and(|(_, f)| f.connection.legacy_security);
+    cfg.multitransport |= args.udp;
+
+    if args.kerberos {
+        #[cfg(windows)]
+        {
+            cfg.auth = Some(sspi::factory());
         }
-    } else {
-        std::process::exit(app::run(Some((args.host.clone(), cfg))));
+        #[cfg(not(windows))]
+        {
+            return Err("--kerberos needs Windows SSPI".into());
+        }
     }
+    if args.multimon {
+        cfg.monitors = monitors::list().into_iter().map(|m| m.monitor).collect();
+        eprintln!("{} local monitors: {:?}", cfg.monitors.len(), cfg.monitors);
+    }
+
+    cfg.admin_console =
+        args.admin_console || rdp_file.is_some_and(|(_, f)| f.connection.admin_console);
+    cfg.alternate_shell = args
+        .alternate_shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rdp_file
+                .map(|(_, f)| f.connection.alternate_shell.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+    cfg.working_dir = args
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rdp_file
+                .map(|(_, f)| f.connection.working_dir.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+
+    let gateway_endpoint = if let Some((h, p)) = &args.gateway {
+        Some((h.clone(), *p))
+    } else if args.jump.is_none()
+        && let Some((_, parsed)) = rdp_file
+        && !parsed.connection.gateway.trim().is_empty()
+    {
+        Some(parse_host_port_default(&parsed.connection.gateway, 443)?)
+    } else {
+        None
+    };
+    if let Some((gw_host, gw_port)) = gateway_endpoint {
+        if args.jump.is_some() {
+            return Err("--jump and --gateway exclude each other".into());
+        }
+        let (gw_user, gw_domain) = match args
+            .gateway_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => split_gateway_user(u),
+            None => (cfg.username.clone(), cfg.domain.clone()),
+        };
+        let gw_pw = gateway_password.unwrap_or(password);
+        let mut gw = rdp::GatewayConfig::new(&gw_host, &gw_user, gw_pw);
+        gw.port = gw_port;
+        gw.domain = gw_domain;
+        if args.gateway_rpc || rdp_file.is_some_and(|(_, f)| f.connection.gateway_rpc) {
+            gw.transport = rdp::gateway::GatewayTransport::Rpc;
+        }
+        cfg.gateway = Some(gw);
+    }
+
+    let options = rdp_file
+        .map(|(_, f)| f.connection.options.clone())
+        .unwrap_or_default();
+    Ok(LaunchConfig { name, cfg, options })
 }
 
 fn check_console_cert_with(
@@ -841,7 +1169,7 @@ fn screenshot(
     }
     if let Some(path) = path {
         let fb = client.framebuffer();
-        write_png(path, fb.width, fb.height, &fb.pixels)?;
+        screenshot::save_png(fb, std::path::Path::new(path))?;
         eprintln!("saved {}x{} screenshot to {path}", fb.width, fb.height);
     }
     client.disconnect();
@@ -1242,5 +1570,190 @@ mod tests {
             },
         ));
         assert!(!saved_changed);
+    }
+
+    #[test]
+    fn parse_args_supports_rdp_file_paths_and_enterprise_flags() {
+        // Windows drive path, uppercase extension, and relative .rdp path without `-u`.
+        let win_rdp = parse_args_from([r"C:\Users\alice\Prod Server.RDP"]).unwrap();
+        assert_eq!(
+            win_rdp.rdp_file.as_deref(),
+            Some(r"C:\Users\alice\Prod Server.RDP")
+        );
+        assert!(win_rdp.host.is_empty());
+
+        let rel_rdp = parse_args_from([
+            "./lab.rdp",
+            "--screenshot",
+            "out.png",
+            "--admin",
+            "--shell",
+            "powershell.exe",
+            "--workdir",
+            r"C:\Ops",
+        ])
+        .unwrap();
+        assert_eq!(rel_rdp.rdp_file.as_deref(), Some("./lab.rdp"));
+        assert_eq!(rel_rdp.screenshot.as_deref(), Some("out.png"));
+        assert!(rel_rdp.admin_console);
+        assert_eq!(rel_rdp.alternate_shell.as_deref(), Some("powershell.exe"));
+        assert_eq!(rel_rdp.working_dir.as_deref(), Some(r"C:\Ops"));
+
+        // `/admin` alias and separate gateway credentials.
+        let slash_admin = parse_args_from([
+            "srv.corp:3390",
+            "-u",
+            "alice",
+            "-d",
+            "CORP",
+            "/admin",
+            "--gateway",
+            "rdg.corp:8443",
+            "--gateway-user",
+            r"GW\gw_alice",
+            "--gateway-password",
+            "gw-secret-pw",
+        ])
+        .unwrap();
+        assert_eq!(slash_admin.host, "srv.corp");
+        assert_eq!(slash_admin.port, 3390);
+        assert!(slash_admin.admin_console);
+        assert_eq!(
+            slash_admin.gateway.as_ref(),
+            Some(&("rdg.corp".to_string(), 8443))
+        );
+        assert_eq!(slash_admin.gateway_user.as_deref(), Some(r"GW\gw_alice"));
+        assert_eq!(
+            slash_admin.gateway_password.as_deref().map(String::as_str),
+            Some("gw-secret-pw")
+        );
+
+        // Conflicting positional targets are rejected cleanly.
+        assert!(parse_args_from(["host1.corp", "prod.rdp"]).is_err());
+        assert!(parse_args_from(["prod.rdp", "host2.corp"]).is_err());
+    }
+
+    #[test]
+    fn build_connect_config_wires_enterprise_flags_gateway_creds_and_rdp_file() {
+        // Direct CLI: separate gateway user (DOMAIN\user) & password, /admin, shell, workdir.
+        let args = parse_args_from([
+            "app.corp:3390",
+            "-u",
+            "alice",
+            "-d",
+            "TARGET",
+            "--admin",
+            "--shell",
+            "cmd.exe",
+            "--workdir",
+            r"C:\Scripts",
+            "--gateway",
+            "rdg.corp",
+            "--gateway-user",
+            r"GW\gw_alice",
+            "--gateway-password",
+            "gw-secret-123",
+        ])
+        .unwrap();
+        let launch = build_connect_config(
+            &args,
+            None,
+            "target-secret-456",
+            args.gateway_password.as_deref().map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(launch.cfg.host, "app.corp");
+        assert_eq!(launch.cfg.port, 3390);
+        assert_eq!(launch.cfg.username, "alice");
+        assert_eq!(launch.cfg.domain, "TARGET");
+        assert_eq!(launch.cfg.password, "target-secret-456");
+        assert!(launch.cfg.admin_console);
+        assert_eq!(launch.cfg.alternate_shell.as_deref(), Some("cmd.exe"));
+        assert_eq!(launch.cfg.working_dir.as_deref(), Some(r"C:\Scripts"));
+        let gw = launch.cfg.gateway.as_ref().unwrap();
+        assert_eq!(gw.host, "rdg.corp");
+        assert_eq!(gw.port, 443);
+        assert_eq!(gw.username, "gw_alice");
+        assert_eq!(gw.domain, "GW");
+        assert_eq!(gw.password, "gw-secret-123");
+
+        // Debug representation must redact both target and gateway passwords.
+        let dbg = format!("{:?}", launch.cfg);
+        assert!(!dbg.contains("target-secret-456"), "{dbg}");
+        assert!(!dbg.contains("gw-secret-123"), "{dbg}");
+
+        // Bare/UPN --gateway-user must NOT inherit target `-d` domain.
+        let bare_gw = parse_args_from([
+            "app.corp",
+            "-u",
+            "alice",
+            "-d",
+            "TARGET",
+            "--gateway",
+            "rdg.corp",
+            "--gateway-user",
+            "gw_upn@edge.example",
+        ])
+        .unwrap();
+        let bare_launch = build_connect_config(&bare_gw, None, "pw", None).unwrap();
+        let gw = bare_launch.cfg.gateway.as_ref().unwrap();
+        assert_eq!(gw.username, "gw_upn@edge.example");
+        assert_eq!(gw.domain, "");
+        assert_eq!(gw.password, "pw");
+
+        // .rdp file launch populates size, gateway, admin, shell, workdir, RemoteApp, and allows CLI override.
+        let rdp_bytes = b"full address:s:db.corp:3395\r\n\
+                          username:s:CORP\\dbadmin\r\n\
+                          gatewayhostname:s:gw.corp:8443\r\n\
+                          gatewayusagemethod:i:1\r\n\
+                          desktopwidth:i:1600\r\n\
+                          desktopheight:i:900\r\n\
+                          smart sizing:i:1\r\n\
+                          administrative session:i:1\r\n\
+                          alternate shell:s:powershell.exe\r\n\
+                          shell working directory:s:C:\\Admin\r\n";
+        let parsed = import::rdpfile::parse(rdp_bytes).unwrap();
+        let rdp_args = parse_args_from([r"C:\Temp\Prod DB.rdp", "--shell", "cmd.exe"]).unwrap();
+        let rdp_launch = build_connect_config(
+            &rdp_args,
+            Some((r"C:\Temp\Prod DB.rdp", &parsed)),
+            "rdp-pw",
+            Some("gw-only-pw"),
+        )
+        .unwrap();
+        assert_eq!(rdp_launch.name, "Prod DB");
+        assert_eq!(rdp_launch.cfg.host, "db.corp");
+        assert_eq!(rdp_launch.cfg.port, 3395);
+        assert_eq!(rdp_launch.cfg.username, r"CORP\dbadmin");
+        assert_eq!((rdp_launch.cfg.width, rdp_launch.cfg.height), (1600, 900));
+        assert!(rdp_launch.cfg.admin_console);
+        assert_eq!(rdp_launch.cfg.alternate_shell.as_deref(), Some("cmd.exe"));
+        assert_eq!(rdp_launch.cfg.working_dir.as_deref(), Some(r"C:\Admin"));
+        assert_eq!(
+            rdp_launch.options.display_mode,
+            store::DisplayMode::SmartSize
+        );
+        let rdp_gw = rdp_launch.cfg.gateway.as_ref().unwrap();
+        assert_eq!(rdp_gw.host, "gw.corp");
+        assert_eq!(rdp_gw.port, 8443);
+        assert_eq!(rdp_gw.username, r"CORP\dbadmin");
+        assert_eq!(rdp_gw.password, "gw-only-pw");
+
+        // RemoteApp .rdp wiring sets cfg.remote_app.
+        let app_rdp = import::rdpfile::parse(
+            b"full address:s:apps.corp\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||Excel\n",
+        )
+        .unwrap();
+        let app_args = parse_args_from(["apps.rdp"]).unwrap();
+        let app_launch =
+            build_connect_config(&app_args, Some(("apps.rdp", &app_rdp)), "", None).unwrap();
+        assert_eq!(
+            app_launch
+                .cfg
+                .remote_app
+                .as_ref()
+                .map(|r| r.program.as_str()),
+            Some("||Excel")
+        );
     }
 }

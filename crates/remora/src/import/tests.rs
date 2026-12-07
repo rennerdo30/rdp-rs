@@ -1015,6 +1015,10 @@ fn rdp_file_display_sizing_and_color_depth() {
     assert!(!windowed.fullscreen);
     assert!(windowed.smart_sizing);
     assert_eq!(
+        windowed.connection.options.display_mode,
+        crate::store::DisplayMode::SmartSize
+    );
+    assert_eq!(
         (windowed.connection.width, windowed.connection.height),
         (1600, 900)
     );
@@ -1026,6 +1030,10 @@ fn rdp_file_display_sizing_and_color_depth() {
     .unwrap();
     assert!(fullscreen.fullscreen);
     assert!(!fullscreen.smart_sizing);
+    assert_eq!(
+        fullscreen.connection.options.display_mode,
+        crate::store::DisplayMode::Resize
+    );
     assert_eq!(
         (fullscreen.connection.width, fullscreen.connection.height),
         (0, 0)
@@ -1101,11 +1109,30 @@ fn rdp_file_remoteapp_and_metadata_fields() {
     assert_eq!(app.connection.apps[0].args, "/r book.xlsx");
     assert_eq!(app.connection.apps[0].working_dir, r"C:\Docs");
     assert!(app.admin);
+    assert!(app.connection.admin_console);
     assert_eq!(app.alternate_shell.as_deref(), Some("cmd.exe"));
+    assert_eq!(app.connection.alternate_shell, "cmd.exe");
     assert_eq!(app.working_dir.as_deref(), Some(r"C:\Docs"));
+    assert_eq!(app.connection.working_dir, "");
     assert_eq!(app.authentication_level, Some(2));
     assert_eq!(app.enable_credssp, Some(false));
     assert!(!app.connection.legacy_security);
+
+    let admin_desktop = rdpfile::parse(
+        b"full address:s:srv.corp\n\
+          smart sizing:i:1\n\
+          administrative session:i:1\n\
+          alternate shell:s:powershell.exe\n\
+          shell working directory:s:C:\\Admin\n",
+    )
+    .unwrap();
+    assert_eq!(
+        admin_desktop.connection.options.display_mode,
+        crate::store::DisplayMode::SmartSize
+    );
+    assert!(admin_desktop.connection.admin_console);
+    assert_eq!(admin_desktop.connection.alternate_shell, "powershell.exe");
+    assert_eq!(admin_desktop.connection.working_dir, r"C:\Admin");
 
     let fallback_name = rdpfile::parse(
         b"full address:s:app.corp\n\
@@ -1127,15 +1154,21 @@ fn rdp_file_remoteapp_and_metadata_fields() {
 
 #[test]
 fn rdp_file_round_trip_and_export_safety() {
-    use crate::store::{AppEntry, Connection, Opens, SessionOptions};
+    use crate::store::{AppEntry, Connection, DisplayMode, Opens, Quality, SessionOptions};
 
-    let mut options = SessionOptions::default();
-    options.quality.color_depth = 24;
-    options.clipboard = true;
-    options.sound = true;
-    options.printers = true;
-    options.smart_cards = true;
-    options.microphone = true;
+    let options = SessionOptions {
+        display_mode: DisplayMode::SmartSize,
+        quality: Quality {
+            color_depth: 24,
+            ..Quality::default()
+        },
+        clipboard: true,
+        sound: true,
+        printers: true,
+        smart_cards: true,
+        microphone: true,
+        ..SessionOptions::default()
+    };
 
     let desktop = Connection {
         name: "rdp.corp".into(),
@@ -1147,16 +1180,43 @@ fn rdp_file_round_trip_and_export_safety() {
         options,
         password: Some("s3cret-pw".into()),
         gateway: "gw.corp".into(),
+        gateway_user: r"GW\alice".into(),
+        gateway_password: Some("gw-s3cret-pw".into()),
+        admin_console: true,
+        alternate_shell: r"C:\Tools\shell.exe".into(),
+        working_dir: r"C:\Tools".into(),
         ..Connection::default()
     };
     let exported = rdpfile::export_rdp(&desktop);
     assert!(
-        !exported.contains("s3cret-pw"),
+        !exported.contains("s3cret-pw") && !exported.contains("gw-s3cret-pw"),
         "passwords are never written to .rdp exports"
+    );
+    assert!(
+        exported.lines().any(|l| l == "smart sizing:i:1"),
+        "{exported}"
+    );
+    assert!(
+        exported.lines().any(|l| l == "administrative session:i:1"),
+        "{exported}"
+    );
+    assert!(
+        exported
+            .lines()
+            .any(|l| l == r"alternate shell:s:C:\Tools\shell.exe"),
+        "{exported}"
+    );
+    assert!(
+        exported
+            .lines()
+            .any(|l| l == r"shell working directory:s:C:\Tools"),
+        "{exported}"
     );
     let parsed = rdpfile::parse(exported.as_bytes()).unwrap();
     let mut expected = desktop.clone();
     expected.password = None;
+    expected.gateway_user.clear();
+    expected.gateway_password = None;
     assert_eq!(parsed.connection, expected);
     assert!(!parsed.fullscreen);
 
@@ -1193,6 +1253,8 @@ fn rdp_file_round_trip_and_export_safety() {
         host: "srv.corp\r\nredirectdrives:i:1".into(),
         user: "u\nredirectclipboard:i:1".into(),
         gateway: "gw\r\ngatewayusagemethod:i:0".into(),
+        alternate_shell: "cmd.exe\r\nredirectdrives:i:1\0".into(),
+        working_dir: "C:\\Work\nredirectclipboard:i:1".into(),
         ..Connection::default()
     };
     let exported_safe = rdpfile::export_rdp(&injected);
@@ -1201,6 +1263,31 @@ fn rdp_file_round_trip_and_export_safety() {
     let parsed_safe = rdpfile::parse(exported_safe.as_bytes()).unwrap();
     assert!(!parsed_safe.redirect_drives);
     assert!(!parsed_safe.connection.options.clipboard);
+}
+
+#[test]
+fn drop_passwords_strips_and_counts_gateway_passwords() {
+    let mut imported = Imported {
+        groups: vec![Group {
+            path: "Corp".into(),
+            password: Some("g-pw".into()),
+            gateway_password: Some("g-gw-pw".into()),
+            ..Group::default()
+        }],
+        connections: vec![Connection {
+            name: "db".into(),
+            password: Some("c-pw".into()),
+            gateway_password: Some("c-gw-pw".into()),
+            ..Connection::default()
+        }],
+        report: Report::default(),
+    };
+    imported.drop_passwords();
+    assert_eq!(imported.report.no_vault, 4);
+    assert_eq!(imported.groups[0].password, None);
+    assert_eq!(imported.groups[0].gateway_password, None);
+    assert_eq!(imported.connections[0].password, None);
+    assert_eq!(imported.connections[0].gateway_password, None);
 }
 
 #[test]

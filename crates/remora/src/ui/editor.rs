@@ -294,6 +294,7 @@ impl Ui {
             pinned: kept.0,
             last_used: kept.1,
             last_duration: kept.2,
+            ..Default::default()
         })
     }
 
@@ -471,6 +472,7 @@ impl Ui {
             options: self.opts.clone(),
             inherit,
             color: self.group_color,
+            ..Default::default()
         })
     }
 
