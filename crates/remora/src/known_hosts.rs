@@ -81,8 +81,9 @@ fn update_store<R>(
         if !changed {
             return Ok((None, out));
         }
-        let json = serde_json::to_vec_pretty(&all)
-            .map_err(|e| remora_link::Error::Malformed(format!("cannot encode {}: {e}", p.display())))?;
+        let json = serde_json::to_vec_pretty(&all).map_err(|e| {
+            remora_link::Error::Malformed(format!("cannot encode {}: {e}", p.display()))
+        })?;
         Ok((Some(json), out))
     })
     .map_err(|e| match e {
@@ -212,10 +213,7 @@ pub fn list() -> Result<Vec<KnownEntry>, String> {
 #[allow(dead_code)]
 pub(crate) fn list_in(p: &Path) -> Result<Vec<KnownEntry>, String> {
     let all = load_strict(p)?;
-    Ok(all
-        .into_iter()
-        .map(|(k, fp)| parse_entry(k, fp))
-        .collect())
+    Ok(all.into_iter().map(|(k, fp)| parse_entry(k, fp)).collect())
 }
 
 /// Removes an entry from `known_hosts.json` by its map key (`host:port` or `ssh:host:port`).
@@ -229,8 +227,8 @@ pub fn forget(entry_key: &str) -> Result<(), String> {
 pub(crate) fn forget_in(p: &Path, entry_key: &str) -> Result<(), String> {
     let lower = entry_key.to_lowercase();
     update_store(p, LOCK_WAIT, |all| {
-        let removed = all.remove(entry_key).is_some()
-            || (lower != entry_key && all.remove(&lower).is_some());
+        let removed =
+            all.remove(entry_key).is_some() || (lower != entry_key && all.remove(&lower).is_some());
         (removed, ())
     })
 }
@@ -290,10 +288,7 @@ mod tests {
         remember_ssh_in(&p, "PC", 22, "SHA256:x").unwrap();
 
         assert_eq!(check_in(&p, "pc", 3389, "aa"), Lookup::Trusted);
-        assert_eq!(
-            check_in(&p, "pc", 3389, "bb"),
-            Lookup::Changed("aa".into())
-        );
+        assert_eq!(check_in(&p, "pc", 3389, "bb"), Lookup::Changed("aa".into()));
         assert_eq!(check_in(&p, "pc", 3390, "aa"), Lookup::New);
         assert_eq!(check_in(&p, "pc", 22, "SHA256:x"), Lookup::New);
 
@@ -398,7 +393,10 @@ mod tests {
         let p = dir.join("known_hosts.json");
         assert_eq!(list_in(&p).unwrap(), Vec::new());
         forget_in(&p, "missing:3389").unwrap();
-        assert!(!p.exists(), "forgetting from missing store does not create file");
+        assert!(
+            !p.exists(),
+            "forgetting from missing store does not create file"
+        );
 
         remember_in(&p, "PC", 3389, "aa").unwrap();
         remember_in(&p, "fd00::1", 3390, "bb").unwrap();
@@ -445,7 +443,10 @@ mod tests {
         assert_eq!(check_in(&p, "pc", 3389, "aa"), Lookup::New);
         assert_eq!(check_ssh_in(&p, "bastion", 22, "SHA256:b"), Lookup::New);
         assert_eq!(check_in(&p, "fd00::1", 3390, "bb"), Lookup::Trusted);
-        assert_eq!(check_ssh_in(&p, "fd00::2", 2222, "SHA256:v6"), Lookup::Trusted);
+        assert_eq!(
+            check_ssh_in(&p, "fd00::2", 2222, "SHA256:v6"),
+            Lookup::Trusted
+        );
         assert_eq!(list_in(&p).unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);

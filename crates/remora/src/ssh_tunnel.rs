@@ -526,7 +526,9 @@ async fn setup(
                         format!("the jump host's SSH key was not trusted ({fp})")
                     }
                     Refused::StoreError(err) => {
-                        format!("cannot verify the jump host's SSH key: known_hosts store error: {err}")
+                        format!(
+                            "cannot verify the jump host's SSH key: known_hosts store error: {err}"
+                        )
                     }
                 }));
             }

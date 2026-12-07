@@ -337,7 +337,10 @@ fn a_corrupted_known_hosts_refuses_without_asking() {
     assert!(e.to_string().contains("known_hosts"), "{e}");
     assert!(asked.lock().unwrap().is_empty());
     assert_eq!(lab.opened.load(Ordering::SeqCst), 0);
-    assert_eq!(std::fs::read(opts.pins.as_ref().unwrap()).unwrap(), b"{not json");
+    assert_eq!(
+        std::fs::read(opts.pins.as_ref().unwrap()).unwrap(),
+        b"{not json"
+    );
 }
 
 #[test]

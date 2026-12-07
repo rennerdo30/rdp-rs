@@ -2054,6 +2054,9 @@ mod tests {
         let group_none = Group::default();
         let group_none_dbg = format!("{group_none:?}");
         assert!(!group_none_dbg.contains("<redacted>"), "{group_none_dbg}");
-        assert!(group_none_dbg.contains("password: None"), "{group_none_dbg}");
+        assert!(
+            group_none_dbg.contains("password: None"),
+            "{group_none_dbg}"
+        );
     }
 }
