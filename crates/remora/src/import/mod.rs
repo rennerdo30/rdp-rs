@@ -1,7 +1,7 @@
 //! Importing connections: a Remora backup, mRemoteNG's `confCons.xml`, a
-//! Remote Desktop Connection Manager (RDCMan) `.rdg` file, or MobaXterm's
-//! sessions (`MobaXterm.ini`, `.mxtsessions`). The format is told from the
-//! content, never from the file name.
+//! Remote Desktop Connection Manager (RDCMan) `.rdg` file, MobaXterm's
+//! sessions (`MobaXterm.ini`, `.mxtsessions`), or a Microsoft `.rdp` file.
+//! The format is told from the content, never from the file name.
 //!
 //! The parsers are pure: they take the file's bytes, the password the user
 //! typed (if any) and a DPAPI hook, and return groups, connections and a
@@ -10,6 +10,7 @@
 mod mobaxterm;
 mod mremoteng;
 mod rdcman;
+pub mod rdpfile;
 #[cfg(test)]
 mod tests;
 mod xml;
@@ -29,6 +30,7 @@ pub enum Format {
     MRemoteNg,
     RdcMan,
     MobaXterm,
+    RdpFile,
 }
 
 /// What a picked file is, and whether the import needs a password.
@@ -221,6 +223,8 @@ enum Parsed {
     Xml(xml::Elem),
     /// MobaXterm's INI-style sessions, decoded.
     Ini(String),
+    /// A standard Microsoft `.rdp` file, decoded.
+    Rdp(String),
 }
 
 /// Another app's connections found where it keeps them on this PC.
@@ -292,10 +296,16 @@ fn parse(bytes: &[u8]) -> Result<(Format, Parsed), String> {
         return Ok((Format::Remora, Parsed::Remora));
     }
     let not_known = "This is not a Remora backup, an mRemoteNG connections file, \
-                     a Remote Desktop Connection Manager (.rdg) file or MobaXterm sessions.";
+                     a Remote Desktop Connection Manager (.rdg) file, MobaXterm sessions \
+                     or a Remote Desktop (.rdp) file.";
     let ini = mobaxterm::decode(bytes);
     if !ini.trim_start().starts_with('<') && mobaxterm::looks_like(&ini) {
         return Ok((Format::MobaXterm, Parsed::Ini(ini)));
+    }
+    if let Ok(rdp) = rdpfile::decode(bytes)
+        && rdpfile::looks_like(&rdp)
+    {
+        return Ok((Format::RdpFile, Parsed::Rdp(rdp)));
     }
     let text = xml::decode(bytes).map_err(|_| not_known.to_string())?;
     if !text.trim_start().starts_with('<') {
@@ -318,7 +328,7 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, String> {
     let needs_password = match &parsed {
         Parsed::Remora => true,
         Parsed::Xml(root) if format == Format::MRemoteNg => mremoteng::needs_password(root),
-        Parsed::Xml(_) | Parsed::Ini(_) => false,
+        Parsed::Xml(_) | Parsed::Ini(_) | Parsed::Rdp(_) => false,
     };
     Ok(Probe {
         format,
@@ -349,6 +359,14 @@ pub fn read(bytes: &[u8], password: &str, dpapi: &dyn Dpapi) -> Result<Imported,
         // RDCMan's file already is a group named after it.
         (_, Parsed::Xml(root)) => rdcman::read(&root, dpapi),
         (_, Parsed::Ini(text)) => Ok(under("MobaXterm", mobaxterm::read(&text))),
+        (_, Parsed::Rdp(text)) => {
+            let parsed = rdpfile::parse_str(&text, None)?;
+            Ok(Imported {
+                groups: Vec::new(),
+                connections: vec![parsed.connection],
+                report: Report::default(),
+            })
+        }
     }
 }
 
