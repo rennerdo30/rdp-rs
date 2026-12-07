@@ -167,7 +167,7 @@ right now. Try again later, or ask its administrator.
 ### This server needs a feature Remora lacks
 
 **Copy details** shows which feature. Please report it; the
-[README](../README.md#rdp-coverage-about-78-) lists what Remora supports.
+[README](../README.md#rdp-coverage-about-91-) lists what Remora supports.
 
 ### Unexpected answer from the server
 
@@ -216,18 +216,24 @@ A session that ends without an error shows why and how long it ran, with
 ## Other problems
 
 - **Keys type the wrong characters.** Your keyboard layout and the session's
-  differ. The side panel's Session page (or the editor's Experience page) has
-  three keyboard modes; **Automatic** is right for most people, **Translate**
-  always sends text as you type it here. See the
+  differ. By default **Keyboard** is set to **Remote** (sends keys directly so
+  the session's layout decides the characters). On the side panel's Session
+  page (or the editor's Experience page), switch to **Automatic** (types as on
+  this PC, using the session's layout when known) or **Translate** (always
+  sends text as you type it here). See the
   [user guide](USER-GUIDE.md#keyboard).
-- **Alt+Tab or the Windows key work on this PC instead of the session.** That
-  is the **Windows keys** setting: by default they go to the session only in
-  full screen.
+- **Alt+Tab or the Windows key work on this PC instead of the session.**
+  Click into the remote picture so the session has the keyboard
+  (**Ctrl+Alt+Home** gives it back), and check the **Windows keys** setting
+  (side panel's Session page or editor's Advanced page): the default is
+  **Remote** (**On the remote** in the editor), which sends them whenever the
+  session has the keyboard, rather than only in **Full screen** or **This PC**
+  (**On this PC**).
 - **A change of quality did nothing.** Quality settings apply at logon. The
   Quality page offers **Reconnect now**.
-- **The picture looks wrong with GFX (H.264).** The graphics pipeline is
-  experimental. Switch the connection back to **Bitmaps** on the editor's
-  Advanced page, and please report it.
+- **The picture looks wrong with GFX (H.264).** Switch the connection to
+  **Bitmaps** on the editor's Advanced page (or the side panel's Quality page)
+  and reconnect, and please report it.
 - **A shared COM or LPT port does not show in the session, or cannot be
   opened there.** The port must be on this PC when you switch it on (the
   message says so otherwise). The server must allow port redirection: its

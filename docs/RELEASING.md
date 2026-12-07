@@ -5,7 +5,7 @@ Every release needs the owner's yes. CI builds and tests the packages and prepar
 ## What is released
 
 - **Remora for Windows (x64):** a per-user setup and a portable zip.
-- **The server helper (x64):** `remora-agent-<version>-windows-x64.exe`, to copy onto a server as `remora-agent.exe` (also in the zip; the setup installs Remora only). Listed in `SHA256SUMS.txt`; no updater reads it.
+- **The server helper (x64):** `remora-agent-<version>-windows-x64.exe`, to copy onto a server as `remora-agent.exe` (also in the portable zip, and offered in the setup as the optional **Server helper** component `SecHelper`, preselected on Windows Server or inside a remote session, `/COMPONENTS=helper` or `/COMPONENTS=app,helper`). Listed in `SHA256SUMS.txt` and downloaded by Remora's in-app helper updater (`crates/remora-update`), so keep the asset name.
 - **crates.io:** `rdp-proto` (the protocol library), `remora-link`, `remora-update` and `remora-client` (the app; `cargo install remora-client` installs `remora`). A separate manual step; see [crates.io](#cratesio).
 - **Not packaged:** macOS and Linux. The `rdp` protocol library builds and is tested there in CI, but Remora, the client, is a Windows program today (window chrome, clipboard, printers, smart cards and sound use Windows APIs) and is neither built nor tested there, so the release has no archives for them.
 
@@ -58,7 +58,7 @@ A taskbar button pinned to rdpc points at the removed `rdpc.exe`; the user pins 
 
 Four crates go out in dependency order: `rdp-proto`, `remora-link`, `remora-update`, then `remora-client`. `remora-agent` and `remora-host` are not published. Every upload needs the owner's yes; a crates.io version can never be overwritten, only yanked.
 
-**From the owner's PC (how 0.1.0-beta.11 went out).** The owner's `cargo login` credentials there (`%USERPROFILE%\.cargo\credentials.toml`) are used by cargo directly; nobody reads or copies them. From a clean checkout of the tag, outside the main checkout:
+**From the owner's PC.** The owner's `cargo login` credentials there (`%USERPROFILE%\.cargo\credentials.toml`) are used by cargo directly; nobody reads or copies them. From a clean checkout of the tag, outside the main checkout:
 ```sh
 git worktree add <dir> vX.Y.Z
 cd <dir>
@@ -71,7 +71,7 @@ cargo publish --locked --no-verify -p rdp-proto -p remora-link -p remora-update 
 - **Names:** `rdp` and `remora` on crates.io belong to other projects. The packages are `rdp-proto` and `remora-client`; the library is still `rdp` in code and the program is still `remora.exe`.
 - **Versions:** the published crates depend on each other at exactly the workspace version, in `[workspace.dependencies]` of the root `Cargo.toml`. Change those three `version = "=…"` entries together with the workspace version; cargo refuses a mismatch.
 - **Prereleases:** a plain `cargo install remora-client` skips them; a beta needs `--version`.
-- **After a publication:** the `cargo install … --version` command in the main README, `docs/INSTALL.md` and the website's download section names the published version; update all three (the website then needs a Pages deploy).
+- **After a publication:** stable releases install directly with `cargo install remora-client --locked`; if publishing a prerelease, update the `--version` pin in the main README, `docs/INSTALL.md` and the website's download section (the website then needs a Pages deploy).
 - **The workflow checks** that the tag matches the workspace version and is on `main`, and that each crate's `LICENSE-MIT` and `LICENSE-APACHE` match the repository's (crates cannot ship files from outside their folder, so each has a copy). Then `cargo package` builds every crate from its packaged sources without a token. Only the last step, `cargo publish --no-verify`, gets the token.
 - **What ships:** `include` in each crate's `Cargo.toml`: `src`, `Cargo.toml`, the crate's `README.md` and the two licence files; the app also ships `build.rs` and its icon. `cargo package --list -p <crate>` shows it.
 
