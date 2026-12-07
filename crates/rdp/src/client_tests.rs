@@ -1296,3 +1296,12 @@ fn a_connector_and_a_gateway_are_refused_together() {
     assert!(e.to_string().contains("cannot be combined"), "{e}");
     assert!(asked.lock().unwrap().is_empty());
 }
+
+#[test]
+fn open_honors_expired_deadline() {
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = Config::new("127.0.0.1", "u", "p");
+    cfg.port = live.local_addr().unwrap().port();
+    let res = open(&cfg, Instant::now() - Duration::from_millis(1));
+    assert!(matches!(res, Err(Error::Timeout)));
+}

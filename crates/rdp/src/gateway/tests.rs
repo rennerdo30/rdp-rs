@@ -449,3 +449,12 @@ fn tls_upgrade_sends_rfc5929_channel_bindings() {
     assert!(matches!(res, Err(Error::Auth(_))));
     assert_eq!(server.join().unwrap(), want_cb);
 }
+
+#[test]
+fn gateway_tcp_honors_expired_deadline() {
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gw = GatewayConfig::new("127.0.0.1", "u", "p");
+    gw.port = live.local_addr().unwrap().port();
+    let res = tcp(&gw, Instant::now() - Duration::from_millis(1));
+    assert!(matches!(res, Err(Error::Timeout)));
+}

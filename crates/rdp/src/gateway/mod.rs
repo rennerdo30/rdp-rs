@@ -180,17 +180,14 @@ pub(crate) struct Target<'a> {
 
 /// A TCP connection to the gateway.
 fn tcp(gw: &GatewayConfig, deadline: Instant) -> Result<TcpStream> {
-    let addr = (gw.host.as_str(), gw.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| Error::Protocol(format!("cannot resolve gateway {}", gw.host)))?;
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
+    if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let sock = TcpStream::connect_timeout(&addr, left)?;
-    sock.set_nodelay(true)?;
-    Ok(sock)
+    let addrs: Vec<std::net::SocketAddr> = (gw.host.as_str(), gw.port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return proto(format!("cannot resolve gateway {}", gw.host));
+    }
+    crate::transport::connect_addrs(&addrs, deadline)
 }
 
 fn not_offered(status: u16) -> Error {

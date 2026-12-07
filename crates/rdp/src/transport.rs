@@ -12,7 +12,7 @@
 //! tunnel ([`crate::gateway`]) that carries them in HTTP_DATA_PACKETs.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
@@ -383,6 +383,40 @@ impl Framer {
     }
 }
 
+/// Connects to the first reachable address in `addrs` within `deadline`.
+pub(crate) fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream> {
+    if addrs.is_empty() {
+        return proto("no addresses to connect to");
+    }
+    let mut last: Option<io::Error> = None;
+    for (i, addr) in addrs.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let remaining = (addrs.len() - i) as u32;
+        let slice = left / remaining;
+        let budget = if slice.is_zero() { left } else { slice };
+        match TcpStream::connect_timeout(addr, budget) {
+            Ok(sock) => {
+                sock.set_nodelay(true)?;
+                return Ok(sock);
+            }
+            Err(e) => {
+                crate::trace!("cannot reach {addr}: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    match last {
+        Some(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+            Err(Error::Timeout)
+        }
+        Some(e) => Err(e.into()),
+        None => proto("no addresses to connect to"),
+    }
+}
+
 /// Length of the TPKT or fast-path PDU at the start of `b`, once known. The
 /// server uses it for fast-path input too: the same header layout.
 pub(crate) fn frame_len(b: &[u8]) -> Result<Option<usize>> {
@@ -560,5 +594,38 @@ mod tests {
         assert!(!reader.has_pending());
         assert!(reader.pending.is_empty());
         assert_eq!(reader.pending_off, 0);
+    }
+
+    #[test]
+    fn connect_addrs_falls_back_from_closed_to_live_socket() {
+        let closed_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept = std::thread::spawn(move || live_listener.accept().is_ok());
+
+        let sock = connect_addrs(
+            &[closed_addr, live_addr],
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("should fall back to live second address");
+        assert_eq!(sock.peer_addr().unwrap(), live_addr);
+        assert!(accept.join().unwrap());
+    }
+
+    #[test]
+    fn connect_addrs_honors_expired_deadline() {
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let res = connect_addrs(&[live_addr], Instant::now() - Duration::from_millis(1));
+        assert!(matches!(res, Err(Error::Timeout)));
+    }
+
+    #[test]
+    fn connect_addrs_rejects_empty_list() {
+        let res = connect_addrs(&[], Instant::now() + Duration::from_secs(5));
+        assert!(matches!(res, Err(Error::Protocol(_))));
     }
 }
