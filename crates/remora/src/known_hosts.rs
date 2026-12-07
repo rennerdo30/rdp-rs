@@ -147,16 +147,12 @@ pub(crate) fn check_in(p: &Path, host: &str, port: u16, sha256_hex: &str) -> Loo
     check_key_in(p, &key(host, port), sha256_hex)
 }
 
-/// The remembered fingerprint (lower-case hex SHA-256) of a host.
-pub fn lookup(host: &str, port: u16) -> Option<String> {
-    lookup_in(&path()?, host, port)
-}
-
 pub fn remember(host: &str, port: u16, sha256_hex: &str) -> Result<(), String> {
     let p = path().ok_or("no settings folder")?;
     remember_in(&p, host, port, sha256_hex)
 }
 
+#[cfg(test)]
 fn lookup_in(p: &Path, host: &str, port: u16) -> Option<String> {
     load_strict(p).ok()?.get(&key(host, port)).cloned()
 }
@@ -183,18 +179,12 @@ pub(crate) fn check_ssh_in(p: &Path, host: &str, port: u16, fingerprint: &str) -
     check_key_in(p, &key(&ssh_host(host), port), fingerprint)
 }
 
-/// The remembered SSH host key fingerprint of a jump host.
-#[allow(dead_code)] // Kept for callers migrating from Option to Lookup.
-pub fn lookup_ssh(host: &str, port: u16) -> Option<String> {
-    lookup_in(&path()?, &ssh_host(host), port)
-}
-
 pub fn remember_ssh(host: &str, port: u16, fingerprint: &str) -> Result<(), String> {
     let p = path().ok_or("no settings folder")?;
     remember_ssh_in(&p, host, port, fingerprint)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn lookup_ssh_in(p: &Path, host: &str, port: u16) -> Option<String> {
     lookup_in(p, &ssh_host(host), port)
 }
