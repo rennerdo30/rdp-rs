@@ -50,6 +50,8 @@ jobs:
       # remora-host: the core, the demo backend and the unsupported-platform stub.
       - run: cargo clippy -p rdp-proto -p remora-update -p remora-host --all-targets --locked -- -D warnings
       - run: cargo test -p rdp-proto -p remora-update -p remora-host --locked
+      # remora-client: keep non-Windows builds compiling (RDP-93).
+      - run: cargo check -p remora-client --locked
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest
