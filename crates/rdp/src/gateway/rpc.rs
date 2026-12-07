@@ -431,10 +431,14 @@ impl Shared {
         if let InRecycle::WaitA4(pending) = std::mem::replace(&mut tx.in_recycle, InRecycle::Idle) {
             let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
         }
+        if let Some((pending_rx, _)) = tx.next_in_rx.take() {
+            let _ = lock(&pending_rx).sock.shutdown(Shutdown::Both);
+        }
         if tx.in_recycle_err.is_none() {
             tx.in_recycle_err = Some(err);
         }
         tx.closed = true;
+        let _ = lock(&tx.link).sock.shutdown(Shutdown::Both);
         self.window.notify_all();
         self.shutdown_out_links();
     }
@@ -1221,7 +1225,7 @@ pub(crate) fn open(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_with_lifetime(
     out_sock: TcpStream,
     in_sock: TcpStream,
