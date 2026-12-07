@@ -152,13 +152,23 @@ fn rng() -> impl rand::CryptoRng {
 
 /// Starts the jump host and an echo server on loopback threads.
 fn lab(name: &str) -> Lab {
+    lab_with_key(name, None)
+}
+
+fn lab_with_key(name: &str, passphrase: Option<&str>) -> Lab {
     let dir = std::env::temp_dir().join(format!("remora-ssh-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let client_key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).unwrap();
+    let allowed = client_key.public_key().clone();
+    let encoded_key = match passphrase {
+        Some(pass) => client_key.encrypt(&mut rng(), pass).unwrap(),
+        None => client_key,
+    };
     let key_file = dir.join("id_ed25519");
     std::fs::write(
         &key_file,
-        client_key
+        encoded_key
             .to_openssh(keys::ssh_key::LineEnding::LF)
             .unwrap()
             .as_bytes(),
@@ -182,7 +192,7 @@ fn lab(name: &str) -> Lab {
     let ssh_port = ssh.local_addr().unwrap().port();
     ssh.set_nonblocking(true).unwrap();
     let handler = Jump {
-        allowed: client_key.public_key().clone(),
+        allowed,
         opened: opened.clone(),
     };
     std::thread::spawn(move || {
@@ -230,6 +240,7 @@ impl Lab {
             openssh: Some(self.dir.join("openssh_known_hosts")),
             agents: false,
             pinned: None,
+            passphrase: None,
         }
     }
 
@@ -481,10 +492,172 @@ fn an_unreachable_jump_host_is_an_io_error() {
             openssh: None,
             agents: false,
             pinned: None,
+            passphrase: None,
         },
     );
     match c.open("127.0.0.1", 3389, soon()) {
         Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused),
         other => panic!("{:?}", other.err()),
     }
+}
+
+#[test]
+fn encrypted_key_without_passphrase_callback_suggests_agent() {
+    let lab = lab_with_key("enc-no-cb", Some("s3cr3t"));
+    let (check, _) = answering(true);
+    let c = connector_with(lab.jump.clone(), check, lab.options());
+    match c.open("127.0.0.1", lab.echo_port, soon()) {
+        Err(Error::Auth(m)) => {
+            assert!(m.contains("has a passphrase"), "{m}");
+            assert!(m.contains("ssh-add"), "{m}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn encrypted_key_unlocks_with_valid_passphrase_and_carries_stream() {
+    let lab = lab_with_key("enc-ok", Some("s3cr3t"));
+    let (check, _) = answering(true);
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let log = prompts.clone();
+    let ask: PassphraseCheck = Arc::new(move |p: &PassphrasePrompt| {
+        log.lock().unwrap().push(p.clone());
+        Some("s3cr3t".into())
+    });
+    let _public_connector = connector_with_passphrase(lab.jump.clone(), check.clone(), ask.clone());
+    let opts = Options {
+        passphrase: Some(ask),
+        ..lab.options()
+    };
+    let c = connector_with(lab.jump.clone(), check, opts);
+    echo_through(&c, lab.echo_port).unwrap();
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        [PassphrasePrompt {
+            host: "127.0.0.1".into(),
+            port: lab.jump.port,
+            key_file: lab.jump.key_file.clone().unwrap(),
+            retry: false,
+        }]
+    );
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn wrong_passphrase_triggers_retry_and_second_attempt_succeeds() {
+    let lab = lab_with_key("enc-retry", Some("good-pass"));
+    let (check, _) = answering(true);
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let log = prompts.clone();
+    let calls = AtomicUsize::new(0);
+    let ask: PassphraseCheck = Arc::new(move |p: &PassphrasePrompt| {
+        log.lock().unwrap().push(p.clone());
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some("bad-pass".into())
+        } else {
+            Some("good-pass".into())
+        }
+    });
+    let opts = Options {
+        passphrase: Some(ask),
+        ..lab.options()
+    };
+    let c = connector_with(lab.jump.clone(), check, opts);
+    echo_through(&c, lab.echo_port).unwrap();
+    let recorded = prompts.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(!recorded[0].retry);
+    assert!(recorded[1].retry);
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn canceled_and_exhausted_passphrases_fail_with_auth_error() {
+    let lab = lab_with_key("enc-fail", Some("real-pass"));
+    let (check, _) = answering(true);
+
+    let cancel_prompts = Arc::new(Mutex::new(Vec::new()));
+    let log = cancel_prompts.clone();
+    let cancel_ask: PassphraseCheck = Arc::new(move |p: &PassphrasePrompt| {
+        log.lock().unwrap().push(p.clone());
+        None
+    });
+    let c = connector_with(
+        lab.jump.clone(),
+        check.clone(),
+        Options {
+            passphrase: Some(cancel_ask),
+            ..lab.options()
+        },
+    );
+    match c.open("127.0.0.1", lab.echo_port, soon()) {
+        Err(Error::Auth(m)) => assert!(m.contains("canceled"), "{m}"),
+        other => panic!("{:?}", other.err()),
+    }
+    let recorded_cancel = cancel_prompts.lock().unwrap();
+    assert_eq!(recorded_cancel.len(), 1);
+    assert!(!recorded_cancel[0].retry);
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 0);
+
+    let wrong_prompts = Arc::new(Mutex::new(Vec::new()));
+    let log = wrong_prompts.clone();
+    let wrong_ask: PassphraseCheck = Arc::new(move |p: &PassphrasePrompt| {
+        log.lock().unwrap().push(p.clone());
+        Some("nope-secret".into())
+    });
+    let c = connector_with(
+        lab.jump.clone(),
+        check,
+        Options {
+            passphrase: Some(wrong_ask),
+            ..lab.options()
+        },
+    );
+    match c.open("127.0.0.1", lab.echo_port, soon()) {
+        Err(Error::Auth(m)) => {
+            assert!(m.contains("3 attempts"), "{m}");
+            assert!(!m.contains("nope-secret"), "{m}");
+            assert!(!m.contains("real-pass"), "{m}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    let retries: Vec<bool> = wrong_prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.retry)
+        .collect();
+    assert_eq!(retries, [false, true, true]);
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn slow_passphrase_prompt_pauses_deadline() {
+    let lab = lab_with_key("enc-slow", Some("slow-pass"));
+    let (check, _) = answering(false);
+    let ask: PassphraseCheck = Arc::new(move |_p: &PassphrasePrompt| {
+        std::thread::sleep(Duration::from_millis(1400));
+        Some("slow-pass".into())
+    });
+    let opts = Options {
+        pinned: Some(lab.fingerprint()),
+        passphrase: Some(ask),
+        ..lab.options()
+    };
+    let c = connector_with(lab.jump.clone(), check, opts);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(900);
+    let mut s = c.open("127.0.0.1", lab.echo_port, deadline).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+    s.write.write_all(b"RDP bytes").unwrap();
+    let mut got = [0u8; 9];
+    s.read.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"RDP bytes");
+    s.write.shutdown();
+    let mut rest = Vec::new();
+    s.read.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(lab.opened.load(Ordering::SeqCst), 1);
 }
