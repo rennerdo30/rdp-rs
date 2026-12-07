@@ -26,6 +26,8 @@
 //! - [`rdpei`]: touch and pen input on the `Microsoft::Windows::RDS::Input` dynamic channel (MS-RDPEI)
 //! - [`server`]: the server side for Remora Host: TLS, the connection sequence,
 //!   bitmap updates and input (MS-RDPBCGR)
+//! - [`server_ext`]: server-side protocol building blocks (Planar fast-path bitmaps,
+//!   pointer shapes, Display Control, clipboard redirection)
 //! - [`video`]: video redirection, Video Optimized Remoting (MS-RDPEVOR) with geometry tracking (MS-RDPEGT)
 //! - [`rdpdr`]: device redirection (MS-RDPEFS) with shared drives, printers (MS-RDPEPC), smart cards (MS-RDPESC) and serial/parallel ports (MS-RDPESP)
 //! - [`assistance`] + [`encomsp`] + [`preconnection`]: joining a shared desktop
@@ -75,6 +77,7 @@ pub mod rdpsnd;
 pub mod redirect;
 pub mod security;
 pub mod server;
+pub mod server_ext;
 pub mod surfcmd;
 pub mod transport;
 pub mod video;

@@ -10,9 +10,11 @@
 pub mod auth;
 pub mod backend;
 pub mod cert;
+pub mod config;
 pub mod host;
 pub mod paths;
 pub mod tiles;
 
 pub use backend::{Authenticator, Backend, Button, Capturer, Frame, InputSink, Toggles};
+pub use config::{CompressionMode, ConfigError, HostFileConfig};
 pub use host::{Desktop, Host, HostConfig, SessionEnd, SessionError, serve_connection};
