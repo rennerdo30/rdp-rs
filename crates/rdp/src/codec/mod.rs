@@ -2,6 +2,7 @@
 
 pub mod interleaved;
 pub mod planar;
+pub mod planar_enc;
 
 use crate::cursor::Reader;
 use crate::error::{Error, Result};
