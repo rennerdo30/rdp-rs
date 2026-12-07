@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.0
+
 - **Client-side Smart Sizing and 1:1 scrollbars.** Scale-to-fit (`SmartSize`) and 1:1 scrollable viewport (`Actual`) modes with mapped pointer coordinates, alongside the Display panel hint wrap fix (RDP-103, RDP-35).
 - **Standard `.rdp` files.** Open `.rdp` files directly from the command line (`remora file.rdp`), drag-and-drop onto the app or import via **Import…**, and export saved connections as `.rdp` files without secrets (RDP-104).
 - **WASAPI audio, microphone, live session volume, and AAC audio in MP4 recordings.** Low-latency WASAPI playback and microphone capture, live session **Volume** selector (`Mute`..`100 %`), and optional AAC audio track plus recording folder and frame rate settings in Settings (RDP-105).

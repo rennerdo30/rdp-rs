@@ -2945,7 +2945,7 @@ fn changed_of(v: &HelperView) -> bool {
 
 fn sample_hello() -> HelloView {
     HelloView {
-        version: "0.1.0".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         os_build: 26100,
         offered: cap::ALL,
         policy: 0,
