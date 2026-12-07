@@ -265,7 +265,14 @@ fn open_ws(
             }
             deadline = Instant::now() + budget;
         }
-        if let Some(status) = upgrade(&link, &mut inbound, gw, client_name, deadline)? {
+        if let Some(status) = upgrade(
+            &link,
+            &mut inbound,
+            gw,
+            client_name,
+            certificate.as_deref(),
+            deadline,
+        )? {
             return Ok((certificate, Some(status)));
         }
         create_tunnel(
@@ -573,10 +580,14 @@ fn upgrade(
     inbound: &mut Inbound,
     gw: &GatewayConfig,
     client_name: &str,
+    certificate: Option<&[u8]>,
     deadline: Instant,
 ) -> Result<Option<u16>> {
     let (user, domain) = split_user(gw);
     let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
+    if let Some(cert) = certificate {
+        ntlm = ntlm.with_tls_certificate(cert);
+    }
     let key = ws::base64_encode(&crate::crypto::random::<16>());
     let connection_id = http::random_guid();
     let request = |token: &[u8]| {

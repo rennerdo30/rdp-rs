@@ -169,6 +169,13 @@ impl NtlmPackage {
             round: 0,
         }
     }
+
+    /// Binds NTLM authentication to the server's TLS certificate
+    /// (`tls-server-end-point`, RFC 5929 §4.1).
+    pub fn with_tls_certificate(mut self, cert_der: &[u8]) -> Self {
+        self.ntlm = self.ntlm.with_tls_certificate(cert_der);
+        self
+    }
 }
 
 impl AuthPackage for NtlmPackage {
@@ -208,9 +215,29 @@ pub fn authenticate(
     factory: Option<&AuthFactory>,
     deadline: Instant,
 ) -> Result<()> {
+    authenticate_with_cert(f, server_public_key, None, params, factory, deadline)
+}
+
+/// Like [`authenticate`], binding the built-in NTLM package to the server's
+/// TLS certificate (`tls-server-end-point`, RFC 5929 §4.1) when `server_cert_der`
+/// is supplied.
+pub fn authenticate_with_cert(
+    f: &mut Framer,
+    server_public_key: &[u8],
+    server_cert_der: Option<&[u8]>,
+    params: &AuthParams<'_>,
+    factory: Option<&AuthFactory>,
+    deadline: Instant,
+) -> Result<()> {
     let mut pkg: Box<dyn AuthPackage> = match factory {
         Some(make) => make(params)?,
-        None => Box::new(NtlmPackage::new(params)),
+        None => {
+            let mut ntlm = NtlmPackage::new(params);
+            if let Some(cert) = server_cert_der {
+                ntlm = ntlm.with_tls_certificate(cert);
+            }
+            Box::new(ntlm)
+        }
     };
     authenticate_with(f, server_public_key, pkg.as_mut(), params, deadline)
 }

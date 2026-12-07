@@ -372,3 +372,73 @@ fn debug_output_hides_the_password() {
     assert!(s.contains("gw.test") && s.contains("443"));
     assert!(!s.contains("hunter2"), "{s}");
 }
+
+#[test]
+fn tls_upgrade_sends_rfc5929_channel_bindings() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["gw.test".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let cert_der = cert.der().to_vec();
+    let cert_hash = crate::crypto::sha256(&cert_der);
+    let mut cb_struct = vec![0u8; 16];
+    let app = [b"tls-server-end-point:".as_slice(), &cert_hash].concat();
+    cb_struct.extend_from_slice(&(app.len() as u32).to_le_bytes());
+    cb_struct.extend_from_slice(&app);
+    let want_cb = crate::crypto::md5(&cb_struct);
+
+    let tls_cfg =
+        crate::server::transport::tls_config(cert_der.clone(), key.serialize_der()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let conn = rustls::ServerConnection::new(tls_cfg).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        let mut buf = Vec::new();
+        let read_head = |tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                         buf: &mut Vec<u8>| {
+            let mut tmp = [0u8; 4096];
+            loop {
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return String::from_utf8(buf.drain(..end + 4).collect()).unwrap();
+                }
+                let n = tls.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        };
+
+        let head1 = read_head(&mut tls, &mut buf);
+        ntlm_message(&head1, 1);
+        let challenge = ws::base64_encode(&ntlm_challenge());
+        tls.write_all(
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {challenge}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let head3 = read_head(&mut tls, &mut buf);
+        let auth = header(&head3, "Authorization");
+        let msg = ws::base64_decode(auth.strip_prefix("NTLM ").unwrap()).unwrap();
+        assert_eq!(&msg[..8], b"NTLMSSP\0");
+        assert_eq!(msg[8], 3);
+        let cb = Ntlm::extract_channel_bindings(&msg).expect("channel bindings in gateway Type 3");
+        tls.write_all(b"HTTP/1.1 401 Denied\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        cb
+    });
+
+    let sock = TcpStream::connect(addr).unwrap();
+    let gw = GatewayConfig::new("gw.test", "DOM\\alice", "secret");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let res = open(sock, &gw, true, "target", 3389, "CLIENT", deadline, None);
+    assert!(matches!(res, Err(Error::Auth(_))));
+    assert_eq!(server.join().unwrap(), want_cb);
+}

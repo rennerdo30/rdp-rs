@@ -327,3 +327,55 @@ fn ntlm_package_rejects_out_of_order_rounds() {
     // A second CHALLENGE, even a valid one, is not answered.
     assert!(p.step(Some(&ntlm_challenge())).is_err());
 }
+
+#[test]
+fn credssp_with_cert_sends_rfc5929_channel_bindings() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["server.example".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let cert_der = cert.der().to_vec();
+    let want_cb = crate::ntlm::tls_server_end_point_channel_bindings(&cert_der);
+    let cert_hash = crate::crypto::sha256(&cert_der);
+    let mut expected_cb_buf = vec![0u8; 16];
+    let app_data = [b"tls-server-end-point:".as_slice(), &cert_hash].concat();
+    expected_cb_buf.extend_from_slice(&(app_data.len() as u32).to_le_bytes());
+    expected_cb_buf.extend_from_slice(&app_data);
+    let expected_cb = crate::crypto::md5(&expected_cb_buf);
+    assert_eq!(want_cb, expected_cb);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut srv, _) = listener.accept().unwrap();
+    let handle: JoinHandle<[u8; 16]> = std::thread::spawn(move || {
+        let _neg = read_req(&mut srv).unwrap();
+        reply(
+            &mut srv,
+            TsRequest {
+                version: 6,
+                nego_token: Some(ntlm_challenge()),
+                ..Default::default()
+            },
+        );
+        let auth = read_req(&mut srv).unwrap();
+        let token = auth.nego_token.unwrap();
+        let cb = Ntlm::extract_channel_bindings(&token).expect("channel bindings present");
+        reply(
+            &mut srv,
+            TsRequest {
+                version: 6,
+                pub_key_auth: Some(vec![0; 48]),
+                ..Default::default()
+            },
+        );
+        cb
+    });
+    let mut f = Framer::new(sock);
+    f.set_read_timeout(Duration::from_millis(20)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _ = authenticate_with_cert(&mut f, PUBLIC_KEY, Some(&cert_der), &params(), None, deadline);
+    drop(f);
+    let got_cb = handle.join().unwrap();
+    assert_eq!(got_cb, expected_cb);
+}

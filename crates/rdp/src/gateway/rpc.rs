@@ -143,6 +143,7 @@ fn http_auth(
     inbound: &mut Inbound,
     gw: &GatewayConfig,
     client_name: &str,
+    certificate: Option<&[u8]>,
     method: &str,
     content_length: u32,
     body: &[u8],
@@ -153,6 +154,9 @@ fn http_auth(
     let mut scheme = "NTLM";
     loop {
         let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
+        if let Some(cert) = certificate {
+            ntlm = ntlm.with_tls_certificate(cert);
+        }
         let request = |len: u32, token: &[u8]| {
             let auth = format!("{scheme} {}", ws::base64_encode(token));
             http::rpc_channel_request(method, &gw.host, gw.port, len, session, &auth)
@@ -525,6 +529,8 @@ impl Rx {
     /// AUTHENTICATE.
     fn bind(&mut self, gw: &GatewayConfig, client_name: &str, deadline: Instant) -> Result<()> {
         let (user, domain) = split_user(gw);
+        // Inner DCE/RPC runs over the virtual connection behind rpcproxy.dll,
+        // not directly over TLS.
         let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
         let level = dce::AUTHN_LEVEL_PKT_PRIVACY;
         let bind = dce::bind(1, dce::TSPROXY, level, &ntlm.negotiate());
@@ -683,6 +689,7 @@ fn setup(
             &mut out_in,
             gw,
             name,
+            certificate.as_deref(),
             "RPC_OUT_DATA",
             OUT_CONTENT_LENGTH,
             &a1,
@@ -704,6 +711,7 @@ fn setup(
             &mut in_in,
             gw,
             name,
+            certificate.as_deref(),
             "RPC_IN_DATA",
             IN_CHANNEL_LIFETIME,
             &b1,

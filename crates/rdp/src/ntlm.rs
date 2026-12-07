@@ -142,7 +142,29 @@ pub struct Ntlm {
     password: String,
     workstation: String,
     negotiate_msg: Vec<u8>,
+    channel_bindings: Option<[u8; 16]>,
     session: Option<Session>,
+}
+
+/// Computes the MS-NLMP §3.1.5.1.2 / RFC 5929 §4.1 `tls-server-end-point`
+/// channel bindings hash (16-byte MD5 over `gss_channel_bindings_struct`).
+pub fn tls_server_end_point_channel_bindings(cert_der: &[u8]) -> [u8; 16] {
+    let alg = match crate::der::cert_signature_hash(cert_der)
+        .unwrap_or(crate::der::CertHashAlg::Sha256)
+    {
+        crate::der::CertHashAlg::Sha256 => &ring::digest::SHA256,
+        crate::der::CertHashAlg::Sha384 => &ring::digest::SHA384,
+        crate::der::CertHashAlg::Sha512 => &ring::digest::SHA512,
+    };
+    let cert_hash = ring::digest::digest(alg, cert_der);
+    let prefix = b"tls-server-end-point:";
+    let app_len = prefix.len() + cert_hash.as_ref().len();
+    let mut cb = Vec::with_capacity(20 + app_len);
+    cb.put_zeros(16);
+    cb.put_u32(app_len as u32);
+    cb.put_bytes(prefix);
+    cb.put_bytes(cert_hash.as_ref());
+    md5(&cb)
 }
 
 impl Ntlm {
@@ -153,8 +175,21 @@ impl Ntlm {
             password: password.into(),
             workstation: workstation.into(),
             negotiate_msg: Vec::new(),
+            channel_bindings: None,
             session: None,
         }
+    }
+
+    /// Binds this NTLM authentication to the peer's TLS certificate
+    /// (`tls-server-end-point`, RFC 5929 §4.1).
+    pub fn with_tls_certificate(mut self, cert_der: &[u8]) -> Self {
+        self.channel_bindings = Some(tls_server_end_point_channel_bindings(cert_der));
+        self
+    }
+
+    /// Sets an explicit 16-byte `MsvAvChannelBindings` digest (MS-NLMP §2.2.2.1).
+    pub fn set_channel_bindings(&mut self, bindings: [u8; 16]) {
+        self.channel_bindings = Some(bindings);
     }
 
     /// NEGOTIATE_MESSAGE (MS-NLMP 2.2.1.1).
@@ -205,8 +240,10 @@ impl Ntlm {
             }
             _ => pairs.push((AV_FLAGS, AV_FLAG_MIC_PRESENT.to_le_bytes().to_vec())),
         }
-        if !pairs.iter().any(|(id, _)| *id == AV_CHANNEL_BINDINGS) {
-            pairs.push((AV_CHANNEL_BINDINGS, vec![0u8; 16]));
+        let cb = self.channel_bindings.unwrap_or([0u8; 16]).to_vec();
+        match pairs.iter_mut().find(|(id, _)| *id == AV_CHANNEL_BINDINGS) {
+            Some((_, v)) => *v = cb,
+            None => pairs.push((AV_CHANNEL_BINDINGS, cb)),
         }
         let target_info = write_av_pairs(&pairs);
 
@@ -451,6 +488,20 @@ impl Ntlm {
         let base = hmac_md5(&ntowf_v2(password, user, domain), nt_proof);
         rc4_once(&base, field(52)).try_into().unwrap()
     }
+
+    /// Extracts the 16-byte `MsvAvChannelBindings` AV_PAIR value from an
+    /// `AUTHENTICATE_MESSAGE` (MS-NLMP 2.2.1.3 / 2.2.2.1).
+    pub(crate) fn extract_channel_bindings(authenticate: &[u8]) -> Option<[u8; 16]> {
+        let len = u16::from_le_bytes([authenticate[20], authenticate[21]]) as usize;
+        let off = u32::from_le_bytes(authenticate[24..28].try_into().unwrap()) as usize;
+        let nt_resp = authenticate.get(off..off + len)?;
+        let target_info = nt_resp.get(44..)?;
+        let pairs = parse_av_pairs(target_info).ok()?;
+        pairs
+            .into_iter()
+            .find(|(id, _)| *id == AV_CHANNEL_BINDINGS)
+            .and_then(|(_, v)| v.try_into().ok())
+    }
 }
 
 #[cfg(test)]
@@ -600,5 +651,78 @@ mod tests {
             server_seq: 0,
         });
         assert_eq!(b.decrypt(&sealed).unwrap(), b"hello credssp");
+    }
+
+    #[test]
+    fn channel_bindings_match_rfc5929_vectors() {
+        let vectors = [
+            (
+                "30183003020101300d06092a864886f70d01010b050003020001",
+                "a8addee27463493502d484446edb05ac",
+            ),
+            (
+                "30183003020101300d06092a864886f70d01010c050003020001",
+                "59f69a15c7c6d1b32e224bbc85ed4233",
+            ),
+            (
+                "30183003020101300d06092a864886f70d01010d050003020001",
+                "c33446bc3d83fe3c8471eed69f650e39",
+            ),
+            (
+                "30183003020101300d06092a864886f70d010104050003020001",
+                "a22a9ada7dfbde7fd9bce4eb540f5b92",
+            ),
+            (
+                "30183003020101300d06092a864886f70d010105050003020001",
+                "f67e4847353be1339587811849ebe540",
+            ),
+        ];
+        for (cert_hex, want_md5) in vectors {
+            let cert = unhex(cert_hex);
+            let got = tls_server_end_point_channel_bindings(&cert);
+            assert_eq!(hex(&got), want_md5, "cert {cert_hex}");
+        }
+    }
+
+    #[test]
+    fn authenticate_writes_zero_or_tls_channel_bindings() {
+        let challenge_with_pairs = |pairs: &[(u16, Vec<u8>)]| {
+            let ti = write_av_pairs(pairs);
+            let mut m = b"NTLMSSP\0".to_vec();
+            m.put_u32(2);
+            m.put_zeros(8);
+            m.put_u32(NEGOTIATE_EXTENDED_SESSIONSECURITY | NEGOTIATE_SEAL | NEGOTIATE_KEY_EXCH);
+            m.put_bytes(&[0x11; 8]);
+            m.put_zeros(8);
+            m.put_u16(ti.len() as u16);
+            m.put_u16(ti.len() as u16);
+            m.put_u32(48);
+            m.put_bytes(&ti);
+            m
+        };
+        let challenge = challenge_with_pairs(&[(AV_TIMESTAMP, vec![1; 8])]);
+
+        // Default remains 16 zero bytes when no TLS certificate is set.
+        let mut default_ntlm = Ntlm::new("alice", "DOM", "secret", "WS");
+        default_ntlm.negotiate();
+        let auth_default = default_ntlm.authenticate(&challenge).unwrap();
+        assert_eq!(
+            Ntlm::extract_channel_bindings(&auth_default),
+            Some([0u8; 16])
+        );
+
+        // With TLS cert, real RFC 5929 digest is emitted and overwrites server-injected AV_CHANNEL_BINDINGS.
+        let cert = unhex("30183003020101300d06092a864886f70d01010b050003020001");
+        let want: [u8; 16] = unhex("a8addee27463493502d484446edb05ac")
+            .try_into()
+            .unwrap();
+        let injected = challenge_with_pairs(&[
+            (AV_TIMESTAMP, vec![1; 8]),
+            (AV_CHANNEL_BINDINGS, vec![0xAA; 16]),
+        ]);
+        let mut bound_ntlm = Ntlm::new("alice", "DOM", "secret", "WS").with_tls_certificate(&cert);
+        bound_ntlm.negotiate();
+        let auth_bound = bound_ntlm.authenticate(&injected).unwrap();
+        assert_eq!(Ntlm::extract_channel_bindings(&auth_bound), Some(want));
     }
 }

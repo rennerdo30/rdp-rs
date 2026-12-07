@@ -1038,7 +1038,14 @@ impl Client {
                 password: &cfg.password,
                 workstation: &cfg.client_name,
             };
-            credssp::authenticate(&mut f, &public_key, &params, cfg.auth.as_ref(), deadline)?;
+            credssp::authenticate_with_cert(
+                &mut f,
+                &public_key,
+                Some(&cert),
+                &params,
+                cfg.auth.as_ref(),
+                deadline,
+            )?;
             if protocol == x224::PROTOCOL_HYBRID_EX {
                 let result = f.read_exact(4, deadline)?;
                 let code = u32::from_le_bytes(result[..4].try_into().unwrap());
