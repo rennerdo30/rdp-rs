@@ -17,6 +17,8 @@ fn client_info_credentials_are_read() {
         performance_flags: 0,
         compression: None,
         rail: false,
+        alternate_shell: None,
+        working_dir: None,
     });
     let c = parse_client_info(&pdu).unwrap();
     assert_eq!(

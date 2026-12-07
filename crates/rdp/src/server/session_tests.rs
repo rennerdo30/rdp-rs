@@ -86,6 +86,8 @@ fn up_to_logon(s: &mut ServerSession) -> Credentials {
         performance_flags: 0,
         compression: None,
         rail: false,
+        alternate_shell: None,
+        working_dir: None,
     });
     let mut events = s.handle(&io(&info)).unwrap();
     assert_eq!(events.len(), 1);
