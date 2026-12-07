@@ -164,8 +164,15 @@ impl Imported {
     /// Leaves passwords out (no vault to keep them in) and counts them.
     pub fn drop_passwords(&mut self) {
         let mut n = 0;
-        let groups = self.groups.iter_mut().map(|g| &mut g.password);
-        for p in groups.chain(self.connections.iter_mut().map(|c| &mut c.password)) {
+        let groups = self
+            .groups
+            .iter_mut()
+            .flat_map(|g| [&mut g.password, &mut g.gateway_password]);
+        let conns = self
+            .connections
+            .iter_mut()
+            .flat_map(|c| [&mut c.password, &mut c.gateway_password]);
+        for p in groups.chain(conns) {
             if let Some(mut s) = p.take() {
                 s.zeroize();
                 n += 1;
@@ -188,8 +195,15 @@ impl std::fmt::Debug for Imported {
 
 impl Drop for Imported {
     fn drop(&mut self) {
-        let groups = self.groups.iter_mut().map(|g| &mut g.password);
-        for p in groups.chain(self.connections.iter_mut().map(|c| &mut c.password)) {
+        let groups = self
+            .groups
+            .iter_mut()
+            .flat_map(|g| [&mut g.password, &mut g.gateway_password]);
+        let conns = self
+            .connections
+            .iter_mut()
+            .flat_map(|c| [&mut c.password, &mut c.gateway_password]);
+        for p in groups.chain(conns) {
             if let Some(s) = p.as_mut() {
                 s.zeroize();
             }

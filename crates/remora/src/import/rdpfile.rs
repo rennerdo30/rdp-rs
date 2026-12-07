@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 
-use crate::store::{AppEntry, Connection, Opens, Protocol, SessionOptions, default_app_name};
+use crate::store::{
+    AppEntry, Connection, DisplayMode, Opens, Protocol, SessionOptions, default_app_name,
+};
 
 /// Upper bound on `.rdp` file byte length (real files are a few kilobytes).
 const MAX_RDP_BYTES: usize = 1 << 20;
@@ -145,7 +147,6 @@ fn parse_int(val: &str) -> Option<i64> {
 }
 
 /// Parses raw `.rdp` file bytes into an [`RdpFile`].
-#[allow(dead_code, reason = "used by Wave 2 CLI/UI single-file open (RDP-104)")]
 pub fn parse(bytes: &[u8]) -> Result<RdpFile, String> {
     parse_with_name(bytes, None)
 }
@@ -234,6 +235,9 @@ pub(super) fn parse_str(text: &str, name_hint: Option<&str>) -> Result<RdpFile, 
     let smart_sizing = flag("smart sizing");
 
     let mut options = SessionOptions::default();
+    if smart_sizing {
+        options.display_mode = DisplayMode::SmartSize;
+    }
     if let Some(bpp) = int_val("session bpp").and_then(|v| u16::try_from(v).ok()) {
         options.quality.color_depth = rdp::experience::valid_color_depth(bpp);
     }
@@ -306,6 +310,13 @@ pub(super) fn parse_str(text: &str, name_hint: Option<&str>) -> Result<RdpFile, 
         height,
         options,
         gateway,
+        admin_console: admin,
+        alternate_shell: alternate_shell.clone().unwrap_or_default(),
+        working_dir: if opens == Opens::Apps {
+            String::new()
+        } else {
+            working_dir.clone().unwrap_or_default()
+        },
         opens,
         apps,
         protocol: Protocol::Rdp,
@@ -368,6 +379,10 @@ pub fn export_rdp(conn: &Connection) -> String {
         lines.push("screen mode id:i:2".to_string());
     }
 
+    if conn.options.display_mode == DisplayMode::SmartSize {
+        lines.push("smart sizing:i:1".to_string());
+    }
+
     let bpp = rdp::experience::valid_color_depth(conn.options.quality.color_depth);
     lines.push(format!("session bpp:i:{bpp}"));
 
@@ -413,6 +428,7 @@ pub fn export_rdp(conn: &Connection) -> String {
     ));
     lines.push("redirectdrives:i:0".to_string());
 
+    let mut wrote_working_dir = false;
     if conn.opens == Opens::Apps
         && let Some(app) = conn.apps.first()
     {
@@ -435,12 +451,29 @@ pub fn export_rdp(conn: &Connection) -> String {
             let working_dir = working_dir.trim();
             if !working_dir.is_empty() {
                 lines.push(format!("shell working directory:s:{working_dir}"));
+                wrote_working_dir = true;
             }
         } else {
             lines.push("remoteapplicationmode:i:0".to_string());
         }
     } else {
         lines.push("remoteapplicationmode:i:0".to_string());
+    }
+
+    if conn.admin_console {
+        lines.push("administrative session:i:1".to_string());
+    }
+    let alternate_shell = sanitize(&conn.alternate_shell);
+    let alternate_shell = alternate_shell.trim();
+    if !alternate_shell.is_empty() {
+        lines.push(format!("alternate shell:s:{alternate_shell}"));
+    }
+    if !wrote_working_dir {
+        let working_dir = sanitize(&conn.working_dir);
+        let working_dir = working_dir.trim();
+        if !working_dir.is_empty() {
+            lines.push(format!("shell working directory:s:{working_dir}"));
+        }
     }
 
     lines.push(format!(
