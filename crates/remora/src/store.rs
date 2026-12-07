@@ -13,6 +13,8 @@ use zeroize::Zeroize;
 
 use crate::vault::{self, VaultKey};
 
+pub use crate::scale::DisplayMode;
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
     pub name: String,
@@ -396,11 +398,12 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Connection>), String> {
 /// What a connection shares and how it scales, from the first moment of the
 /// session (sharing is switched on before logon, so shared folders and
 /// printers are already there when the desktop appears).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SessionOptions {
     /// Desktop scale in percent; None follows this PC's Windows scaling.
     pub scale: Option<u32>,
+    /// How the remote desktop fits inside the session tab (Resize, Scale to fit, Actual).
+    pub display_mode: DisplayMode,
     pub clipboard: bool,
     pub sound: bool,
     pub printers: bool,
@@ -442,6 +445,64 @@ pub struct SessionOptions {
     /// inheritance. Missing in older files: session info only.
     #[serde(skip_serializing_if = "HelperOptions::is_default")]
     pub helper: HelperOptions,
+}
+
+impl<'de> Deserialize<'de> for SessionOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct SessionOptionsDe {
+            scale: Option<u32>,
+            display_mode: Option<DisplayMode>,
+            fit_to_window: Option<bool>,
+            clipboard: bool,
+            sound: bool,
+            printers: bool,
+            smart_cards: bool,
+            drives: Vec<String>,
+            ports: Vec<String>,
+            speaker: Option<String>,
+            microphone: bool,
+            mic: Option<String>,
+            camera: bool,
+            cam: Option<String>,
+            quality: Quality,
+            win_keys: WinKeys,
+            keyboard: KeyboardMode,
+            server_layout: Option<u32>,
+            monitors: Vec<String>,
+            helper: HelperOptions,
+        }
+
+        let raw = SessionOptionsDe::deserialize(deserializer)?;
+        let display_mode = match (raw.display_mode, raw.fit_to_window) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) => DisplayMode::Resize,
+            (None, Some(false)) => DisplayMode::Actual,
+            (None, None) => DisplayMode::default(),
+        };
+        Ok(SessionOptions {
+            scale: raw.scale,
+            display_mode,
+            clipboard: raw.clipboard,
+            sound: raw.sound,
+            printers: raw.printers,
+            smart_cards: raw.smart_cards,
+            drives: raw.drives,
+            ports: raw.ports,
+            speaker: raw.speaker,
+            microphone: raw.microphone,
+            mic: raw.mic,
+            camera: raw.camera,
+            cam: raw.cam,
+            quality: raw.quality,
+            win_keys: raw.win_keys,
+            keyboard: raw.keyboard,
+            server_layout: raw.server_layout,
+            monitors: raw.monitors,
+            helper: raw.helper,
+        })
+    }
 }
 
 /// The server helper's switches for a connection (RDP-42/43/44). Session
@@ -1144,6 +1205,7 @@ impl Store {
             out.width = g.width;
             out.height = g.height;
             out.options.scale = g.options.scale;
+            out.options.display_mode = g.options.display_mode;
             out.options.quality = g.options.quality;
             out.options.win_keys = g.options.win_keys;
             out.options.keyboard = g.options.keyboard;
@@ -1154,6 +1216,7 @@ impl Store {
             let own = out.options.clone();
             out.options = g.options.clone();
             out.options.scale = own.scale;
+            out.options.display_mode = own.display_mode;
             out.options.quality = own.quality;
             out.options.win_keys = own.win_keys;
             out.options.keyboard = own.keyboard;
@@ -2057,6 +2120,78 @@ mod tests {
         assert!(
             group_none_dbg.contains("password: None"),
             "{group_none_dbg}"
+        );
+    }
+
+    #[test]
+    fn display_mode_round_trips_migrates_fit_to_window_and_inherits_with_display() {
+        // Legacy files without display_mode migrate fit_to_window -> Resize / Actual
+        let legacy_fit: SessionOptions = serde_json::from_str(r#"{"fit_to_window":true}"#).unwrap();
+        assert_eq!(legacy_fit.display_mode, DisplayMode::Resize);
+
+        let legacy_no_fit: SessionOptions =
+            serde_json::from_str(r#"{"fit_to_window":false}"#).unwrap();
+        assert_eq!(legacy_no_fit.display_mode, DisplayMode::Actual);
+
+        // Missing both defaults to Resize
+        let missing: SessionOptions = serde_json::from_str(r#"{"clipboard":true}"#).unwrap();
+        assert_eq!(missing.display_mode, DisplayMode::Resize);
+
+        // Explicit display_mode wins over fit_to_window
+        let explicit: SessionOptions =
+            serde_json::from_str(r#"{"fit_to_window":false,"display_mode":"smart_size"}"#).unwrap();
+        assert_eq!(explicit.display_mode, DisplayMode::SmartSize);
+
+        // Round-trip all three modes
+        for mode in DisplayMode::ALL {
+            let opts = SessionOptions {
+                display_mode: mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&opts).unwrap();
+            let back: SessionOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.display_mode, mode);
+        }
+
+        // Inherits with Display, not with Sharing
+        let g = Group {
+            path: "Work".into(),
+            options: SessionOptions {
+                display_mode: DisplayMode::SmartSize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let own = SessionOptions {
+            display_mode: DisplayMode::Actual,
+            ..Default::default()
+        };
+        let s = store_with(vec![g], vec![]);
+        let display_conn = Connection {
+            group: "Work".into(),
+            inherit: Inherit {
+                display: true,
+                ..Default::default()
+            },
+            options: own.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.resolve(&display_conn).options.display_mode,
+            DisplayMode::SmartSize
+        );
+        let sharing_conn = Connection {
+            group: "Work".into(),
+            inherit: Inherit {
+                sharing: true,
+                ..Default::default()
+            },
+            options: own,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.resolve(&sharing_conn).options.display_mode,
+            DisplayMode::Actual
         );
     }
 }

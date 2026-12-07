@@ -44,6 +44,7 @@ mod picker;
 mod printing;
 mod recorder;
 mod remoteapp;
+mod scale;
 mod serial;
 mod session;
 mod settings;

@@ -11,6 +11,7 @@ use ffwd_render::{Canvas, FontId, Rect, TextEngine};
 
 use crate::icons::Icon;
 use crate::kit::{self, Button, Font, Hint as KitHint, Kit, Lead, Segment, State, Variant};
+use crate::scale::DisplayMode;
 use crate::store::{
     AppEntry, COMPRESSION, Connection, Group, Inherit, KeyboardMode, Opens, PRESETS, Protocol,
     Quality, SessionOptions, Store, WinKeys, default_app_name, normalize_path, parent_of,
@@ -315,7 +316,9 @@ pub enum Hit {
     SmartCards(u64),
     /// A port row of the panel: index into `port_rows`.
     Port(u64, usize),
-    Fit(u64),
+    /// Display mode in the panel and editor: index into DisplayMode::ALL.
+    DisplayMode(u64, usize),
+    FormDisplayMode(usize),
     /// Scale choice: 0 = Auto, else an index into SCALES + 1.
     Scale(u64, usize),
     /// Connection form: scale choice, sharing chip, folder remove/add.
@@ -494,7 +497,7 @@ pub struct Tab {
     pub printers: bool,
     pub sound: bool,
     pub smart_cards: bool,
-    pub fit: bool,
+    pub display_mode: DisplayMode,
     /// Remote desktop scale in percent; None follows this PC's scaling.
     pub scale: Option<u32>,
     pub drives: Vec<SharedDrive>,
@@ -593,7 +596,7 @@ pub enum Action {
     SetSmartCards(u64, bool),
     /// Share a serial or parallel port ("COM3") or stop sharing it.
     SetPort(u64, String, bool),
-    SetFit(u64, bool),
+    SetDisplayMode(u64, DisplayMode),
     SetScale(u64, Option<u32>),
     AddDrive(u64, String),
     RemoveDrive(u64, usize),
@@ -1633,10 +1636,14 @@ impl Ui {
                 t.scale = if i == 0 { None } else { Some(SCALES[i - 1]) };
                 return Some(Action::SetScale(id, t.scale));
             }
-            Hit::Fit(id) => {
+            Hit::DisplayMode(id, i) => {
+                let mode = DisplayMode::ALL[i.min(DisplayMode::ALL.len() - 1)];
                 let t = self.tab_mut(id)?;
-                t.fit = !t.fit;
-                return Some(Action::SetFit(id, t.fit));
+                t.display_mode = mode;
+                return Some(Action::SetDisplayMode(id, mode));
+            }
+            Hit::FormDisplayMode(i) => {
+                self.opts.display_mode = DisplayMode::ALL[i.min(DisplayMode::ALL.len() - 1)];
             }
             Hit::AddDrive(id) => return self.add_drive(id),
             Hit::RemoveDrive(id, i) => return Some(Action::RemoveDrive(id, i)),
@@ -3290,60 +3297,85 @@ mod tests {
         for panel_w in [sidebar::PANEL_MIN, DRAWER_W, 360.0] {
             for scale in [1.0, 1.5] {
                 let card_w = (panel_w * scale).round() as i32 - (24.0 * scale).round() as i32;
-                let avail_w = card_w
-                    - (16.0 * scale).round() as i32
-                    - (30.0 * scale).round() as i32
-                    - (72.0 * scale).round() as i32;
-                let measured = te.measure(
-                    fonts.ui,
-                    (size::SMALL - 0.5) * scale,
-                    dialogs::FIT_WINDOW_HINT,
-                );
-                let mut m = sample_panel(1, false);
-                m.panel_w = panel_w;
-                m.scale = scale;
-                let (w, h) = ((1320.0 * scale) as usize, (860.0 * scale) as usize);
-                let mut px = vec![0u32; w * h];
-                let mut cv = Canvas::new(&mut px, w, h);
-                m.paint(&mut cv, &mut te, &fonts);
-                let fit_rect = m
-                    .hits
-                    .iter()
-                    .find(|(_, hit)| *hit == Hit::Fit(1))
-                    .map(|(r, _)| *r)
-                    .expect("Fit to window row should be painted");
-                assert!(m.drawer_area.contains(fit_rect.x + 1, fit_rect.y + 1));
+                for mode in DisplayMode::ALL {
+                    let hint = mode.hint();
+                    let measured = te.measure(fonts.ui, (size::SMALL - 0.5) * scale, hint);
+                    assert!(
+                        measured <= card_w as f32,
+                        "hint {hint:?} width {measured} exceeds {card_w} at panel_w={panel_w}, scale={scale}"
+                    );
 
-                let mut k = Kit::new(&mut cv, &mut te, &fonts, scale);
-                let lines = k.wrap(
-                    Font::Regular,
-                    size::SMALL - 0.5,
-                    dialogs::FIT_WINDOW_HINT,
-                    avail_w,
-                );
-                assert!(!lines.is_empty());
-                for line in &lines {
-                    assert!(
-                        k.measure(Font::Regular, size::SMALL - 0.5, line) <= avail_w,
-                        "wrapped line {line:?} exceeds {avail_w} at panel_w={panel_w}, scale={scale}"
-                    );
-                }
-                if lines.len() == 1 {
-                    assert!(
-                        measured <= avail_w as f32,
-                        "hint width {measured} exceeds {avail_w} at panel_w={panel_w}, scale={scale}"
-                    );
-                } else {
-                    let expected_h = (56.0 * scale).round() as i32
-                        + (lines.len() as i32 - 1) * (15.0 * scale).round() as i32;
-                    assert!(
-                        fit_rect.h >= expected_h,
-                        "wrapped row height {} smaller than {expected_h} at panel_w={panel_w}, scale={scale}",
-                        fit_rect.h
-                    );
+                    let mut m = sample_panel(1, false);
+                    m.panel_w = panel_w;
+                    m.scale = scale;
+                    m.tab_mut(1).unwrap().display_mode = mode;
+                    let (w, h) = ((1320.0 * scale) as usize, (860.0 * scale) as usize);
+                    let mut px = vec![0u32; w * h];
+                    let mut cv = Canvas::new(&mut px, w, h);
+                    m.paint(&mut cv, &mut te, &fonts);
+
+                    for (i, dm) in DisplayMode::ALL.iter().enumerate() {
+                        let seg_rect = m
+                            .hits
+                            .iter()
+                            .find(|(_, hit)| *hit == Hit::DisplayMode(1, i))
+                            .map(|(r, _)| *r)
+                            .unwrap_or_else(|| {
+                                panic!("DisplayMode({i}) segment should be painted")
+                            });
+                        assert!(m.drawer_area.contains(seg_rect.x + 1, seg_rect.y + 1));
+                        let seg_w = te.measure(fonts.semi, size::SMALL * scale, dm.label());
+                        assert!(
+                            seg_w <= seg_rect.w as f32,
+                            "segment {:?} width {seg_w} exceeds {} at panel_w={panel_w}, scale={scale}",
+                            dm.label(),
+                            seg_rect.w
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn display_mode_controls_switch_panel_and_editor() {
+        let mut te = TextEngine::new();
+        let Some(fonts) = load_fonts(&mut te) else {
+            return;
+        };
+        let mut m = sample(false);
+        click(&mut m, &mut te, &fonts, Hit::Row(2));
+        click(&mut m, &mut te, &fonts, Hit::FormPage(1));
+        click(&mut m, &mut te, &fonts, Hit::FormDisplayMode(1));
+        assert_eq!(m.opts.display_mode, DisplayMode::SmartSize);
+        click(&mut m, &mut te, &fonts, Hit::Save);
+        assert_eq!(
+            m.store.connections[2].options.display_mode,
+            DisplayMode::SmartSize
+        );
+        let Action::Connect { opts, .. } =
+            session_action(&m.store.resolve(&m.store.connections[2]), "pw", None)
+        else {
+            panic!("expected Connect");
+        };
+        assert_eq!(opts.display_mode, DisplayMode::SmartSize);
+
+        let mut p = sample_panel(1, false);
+        assert!(matches!(
+            click(&mut p, &mut te, &fonts, Hit::DisplayMode(1, 1)),
+            Some(Action::SetDisplayMode(1, DisplayMode::SmartSize))
+        ));
+        assert_eq!(p.tab_mut(1).unwrap().display_mode, DisplayMode::SmartSize);
+        assert!(matches!(
+            click(&mut p, &mut te, &fonts, Hit::DisplayMode(1, 2)),
+            Some(Action::SetDisplayMode(1, DisplayMode::Actual))
+        ));
+        assert_eq!(p.tab_mut(1).unwrap().display_mode, DisplayMode::Actual);
+        assert!(matches!(
+            click(&mut p, &mut te, &fonts, Hit::DisplayMode(1, 0)),
+            Some(Action::SetDisplayMode(1, DisplayMode::Resize))
+        ));
+        assert_eq!(p.tab_mut(1).unwrap().display_mode, DisplayMode::Resize);
     }
 
     #[test]

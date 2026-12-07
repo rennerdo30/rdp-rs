@@ -2,15 +2,13 @@
 
 use super::*;
 
-pub(super) const FIT_WINDOW_HINT: &str = "Resizes with the window";
-
 /// The tab values the panel paints (copied out to paint without borrowing).
 struct TabView {
     clipboard: bool,
     sound: bool,
     printers: bool,
     smart_cards: bool,
-    fit: bool,
+    display_mode: DisplayMode,
     scale: Option<u32>,
     drives: Vec<SharedDrive>,
     ports: Vec<String>,
@@ -825,7 +823,7 @@ impl Ui {
             sound: tab.sound,
             printers: tab.printers,
             smart_cards: tab.smart_cards,
-            fit: tab.fit,
+            display_mode: tab.display_mode,
             scale: tab.scale,
             drives: tab.drives.clone(),
             ports: tab.ports.clone(),
@@ -1134,18 +1132,8 @@ impl Ui {
         let s = self.scale;
         let p = |v: f32| (v * s).round() as i32;
         let full = self.fullscreen;
-        let fit_lines = Kit::new(cv, te, f, s)
-            .wrap(
-                Font::Regular,
-                size::SMALL - 0.5,
-                FIT_WINDOW_HINT,
-                w - p(118.0),
-            )
-            .len()
-            .max(1) as i32;
         let h0 = p(56.0);
-        let h1 = p(56.0) + (fit_lines - 1) * p(15.0);
-        let cells = self.card(cv, x, y, w, &[h0, h1]);
+        let cells = self.card(cv, x, y, w, &[h0]);
         self.card_switch_i(
             cv,
             te,
@@ -1157,18 +1145,25 @@ impl Ui {
             full,
             Hit::FullScreen,
         );
-        self.card_switch_i(
-            cv,
-            te,
-            f,
-            cells[1],
-            Some(Icon::Monitor),
-            "Fit to window",
-            FIT_WINDOW_HINT,
-            t.fit,
-            Hit::Fit(id),
-        );
-        y += h0 + h1 + p(24.0);
+        y += h0 + p(24.0);
+
+        self.caption(cv, te, f, x, y, w, "Display mode");
+        y += p(26.0);
+        let modes: Vec<(String, bool, Hit)> = DisplayMode::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.label().to_string(),
+                    t.display_mode == *m,
+                    Hit::DisplayMode(id, i),
+                )
+            })
+            .collect();
+        self.segmented(cv, te, f, Rect::new(x, y, w, p(34.0)), &modes);
+        y += p(34.0);
+        self.hint(cv, te, f, x, y + p(20.0), w, t.display_mode.hint());
+        y += p(42.0);
 
         self.caption(cv, te, f, x, y, w, "Scale");
         y += p(26.0);

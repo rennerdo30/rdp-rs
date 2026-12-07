@@ -17,6 +17,7 @@ use super::{Fonts, Hit, Key, TabState, Ui};
 use crate::fuzzy::fuzzy;
 use crate::icons::Icon;
 use crate::kit::{self, Font, Hint, Kit};
+use crate::scale::DisplayMode;
 use crate::store::{KeyboardMode, Opens};
 use crate::text_field::TextField;
 use crate::theme::{self, ThemeChoice, Tone, pal, radius};
@@ -98,7 +99,7 @@ pub enum Command {
     /// The session's Keyboard setting (RDP-32).
     Keyboard(u64, KeyboardMode),
     FullScreen,
-    Fit(u64),
+    DisplayMode(u64, DisplayMode),
     Unspan(u64),
     Clipboard(u64),
     Sound(u64),
@@ -162,7 +163,13 @@ impl Command {
                     .unwrap_or_default(),
             ),
             Command::FullScreen => Hit::FullScreen,
-            Command::Fit(id) => Hit::Fit(id),
+            Command::DisplayMode(id, m) => Hit::DisplayMode(
+                id,
+                DisplayMode::ALL
+                    .iter()
+                    .position(|&x| x == m)
+                    .unwrap_or_default(),
+            ),
             Command::Unspan(id) => Hit::Unspan(id),
             Command::Clipboard(id) => Hit::Clipboard(id),
             Command::Sound(id) => Hit::Sound(id),
@@ -720,16 +727,35 @@ impl Ui {
                     );
                 }
                 if !apps && !t.spanned {
-                    push(
-                        Command::Fit(id),
-                        s,
-                        "Fit to window".into(),
-                        "Resize the remote desktop with the window".into(),
-                        "resize size scale",
-                        Lead::Icon(Icon::Sliders, Tone::Neutral),
-                        on_off(t.fit),
-                        if t.fit { "Turn off" } else { "Turn on" },
-                    );
+                    for m in DisplayMode::ALL
+                        .into_iter()
+                        .filter(|m| *m != t.display_mode)
+                    {
+                        let (title, kw) = match m {
+                            DisplayMode::Resize => (
+                                "Display: resize to window",
+                                "display mode fit window resize smart sizing scale",
+                            ),
+                            DisplayMode::SmartSize => (
+                                "Display: scale to fit",
+                                "display mode smart sizing scale fit zoom shrink stretch",
+                            ),
+                            DisplayMode::Actual => (
+                                "Display: actual size (1:1)",
+                                "display mode actual size 1:1 scrollbars pan native unscaled",
+                            ),
+                        };
+                        push(
+                            Command::DisplayMode(id, m),
+                            s,
+                            title.into(),
+                            m.hint().into(),
+                            kw,
+                            Lead::Icon(Icon::Monitor, Tone::Neutral),
+                            Chip::None,
+                            "Use",
+                        );
+                    }
                     let (title, sub, tone, chip) = if t.recording {
                         (
                             "Stop recording",
@@ -1852,13 +1878,41 @@ mod tests {
     }
 
     #[test]
+    fn display_mode_choices_other_than_the_current_one() {
+        let mut live = super::super::sample(true);
+        let c = cmds(&live);
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::SmartSize)));
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Actual)));
+        assert!(!c.contains(&Command::DisplayMode(1, DisplayMode::Resize)));
+        assert_eq!(
+            Command::DisplayMode(1, DisplayMode::SmartSize).hit(),
+            Hit::DisplayMode(1, 1)
+        );
+        let found = items(&mut live, "smart sizing");
+        assert!(
+            found
+                .iter()
+                .any(|i| i.entry.cmd == Command::DisplayMode(1, DisplayMode::SmartSize)),
+            "smart sizing query should match Scale to fit"
+        );
+        live.tab_mut(1).unwrap().display_mode = DisplayMode::SmartSize;
+        let c = cmds(&live);
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Resize)));
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Actual)));
+        assert!(!c.contains(&Command::DisplayMode(1, DisplayMode::SmartSize)));
+    }
+
+    #[test]
     fn remote_app_sessions_have_no_picture_commands() {
         let m = super::super::sample_apps_tab();
         let c = cmds(&m);
         assert!(c.contains(&Command::Clipboard(3)));
         assert!(!c.contains(&Command::FullScreen));
         assert!(!c.contains(&Command::Record(3)));
-        assert!(!c.contains(&Command::Fit(3)));
+        assert!(
+            !c.iter()
+                .any(|cmd| matches!(cmd, Command::DisplayMode(3, _)))
+        );
     }
 
     #[test]
