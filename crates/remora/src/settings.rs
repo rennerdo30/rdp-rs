@@ -31,6 +31,14 @@ pub struct AppSettings {
     pub helper_hint_off: Vec<String>,
     /// Servers whose outdated helper Remora does not ask to update (RDP-66).
     pub helper_update_off: Vec<String>,
+    /// Verify RDP server certificates against the Windows root trust store before TOFU.
+    pub verify_os_ca: bool,
+    /// Custom folder for MP4 session recordings; None uses the default Videos\Remora folder.
+    pub recording_dir: Option<String>,
+    /// Frame rate (FPS) for MP4 session recordings.
+    pub recording_fps: u32,
+    /// Include remote session audio (AAC) in MP4 recordings.
+    pub recording_audio: bool,
 }
 
 /// Update channel choices offered in Settings: (setting, label).
@@ -39,6 +47,19 @@ pub const CHANNELS: [(&str, &str); 3] = [
     ("stable", "Stable"),
     ("beta", "Beta"),
 ];
+
+/// Frame rate choices offered in Settings for session recordings (FPS).
+pub const RECORDING_FPS: [u32; 4] = [10, 15, 24, 30];
+
+/// Default folder for session recordings (`%USERPROFILE%\Videos\Remora`, or
+/// `$HOME/Videos/Remora`, falling back to the temp directory).
+pub fn default_recording_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|p| std::path::PathBuf::from(p).join("Videos"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Remora")
+}
 
 /// The diagnostic log: `%LOCALAPPDATA%\rdp-rs\logs\remora.log`, rewritten
 /// at each start.
@@ -103,6 +124,10 @@ impl Default for AppSettings {
             stats_overlay: false,
             helper_hint_off: Vec::new(),
             helper_update_off: Vec::new(),
+            verify_os_ca: false,
+            recording_dir: None,
+            recording_fps: crate::recorder::DEFAULT_FPS,
+            recording_audio: true,
         }
     }
 }
@@ -149,6 +174,11 @@ mod tests {
         assert_eq!((s.sidebar_width, s.panel_width), (264, 320));
         // Settings from before the panel could pin: the strip.
         assert!(!s.panel_pinned);
+        // Settings from before Windows CA trust and recording preferences.
+        assert!(!s.verify_os_ca);
+        assert_eq!(s.recording_dir, None);
+        assert_eq!(s.recording_fps, crate::recorder::DEFAULT_FPS);
+        assert!(s.recording_audio);
     }
 
     #[test]
@@ -158,6 +188,22 @@ mod tests {
             sidebar_width: 400,
             panel_width: 360,
             panel_pinned: true,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_vec(&s).unwrap();
+        let back: AppSettings = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn security_and_recording_settings_round_trip() {
+        assert_eq!(RECORDING_FPS, [10, 15, 24, 30]);
+        assert!(RECORDING_FPS.contains(&crate::recorder::DEFAULT_FPS));
+        let s = AppSettings {
+            verify_os_ca: true,
+            recording_dir: Some(r"E:\Recordings".into()),
+            recording_fps: 30,
+            recording_audio: false,
             ..AppSettings::default()
         };
         let json = serde_json::to_vec(&s).unwrap();

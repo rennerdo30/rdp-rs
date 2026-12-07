@@ -1,4 +1,4 @@
-//! The Settings page: appearance, security, vault password change, backup, updates, and logs.
+//! The Settings page: appearance, security, trusted hosts, recording, backup, updates, and logs.
 
 use super::*;
 
@@ -259,7 +259,7 @@ impl Ui {
                 })
                 .collect();
             self.segmented(cv, te, f, Rect::new(x, y, w, p(36.0)), &items);
-            y += p(36.0) + p(28.0);
+            y += p(36.0) + p(16.0);
         } else {
             let cells = self.card(cv, x, y, w, &[row]);
             self.card_action(
@@ -273,24 +273,216 @@ impl Ui {
                 "Set up…",
                 Hit::SetupVault,
             );
-            y += row + p(28.0);
+            y += row + p(12.0);
         }
-        if !self.client_fp.is_empty() {
+        {
+            let verify_ca = self.verify_os_ca;
             let fp = self.client_fp.clone();
-            let cells = self.card(cv, x, y, w, &[row]);
-            self.row_text(
+            let heights = if fp.is_empty() {
+                vec![row]
+            } else {
+                vec![row, row]
+            };
+            let cells = self.card(cv, x, y, w, &heights);
+            self.card_switch_i(
                 cv,
                 te,
                 f,
                 cells[0],
-                Some(Icon::ShieldCheck),
-                "This PC for server helpers",
-                &format!("Fingerprint {fp}"),
-                false,
-                p(12.0),
+                Some(Icon::Shield),
+                "Verify certificates with Windows trust store",
+                "Trust servers signed by a Windows root CA; fall back to known hosts",
+                verify_ca,
+                Hit::VerifyOsCa,
             );
-            y += row + p(28.0);
+            if !fp.is_empty() {
+                self.row_text(
+                    cv,
+                    te,
+                    f,
+                    cells[1],
+                    Some(Icon::ShieldCheck),
+                    "This PC for server helpers",
+                    &format!("Fingerprint {fp}"),
+                    false,
+                    p(12.0),
+                );
+            }
+            y += heights.len() as i32 * row + p(20.0);
         }
+
+        // Trusted hosts
+        self.caption(cv, te, f, x, y, w, "Trusted hosts");
+        y += p(26.0);
+        match self.known_hosts.clone() {
+            Ok(entries) if entries.is_empty() => {
+                let eh = p(48.0);
+                let cells = self.card(cv, x, y, w, &[eh]);
+                Kit::new(cv, te, f, s).text_in(
+                    Font::Regular,
+                    size::BODY,
+                    Rect::new(
+                        cells[0].x + p(16.0),
+                        cells[0].y,
+                        cells[0].w - p(32.0),
+                        cells[0].h,
+                    ),
+                    "No remembered hosts.",
+                    c.text_muted,
+                );
+                y += eh + p(20.0);
+            }
+            Ok(entries) => {
+                let rh = p(58.0);
+                let cells = self.card(cv, x, y, w, &vec![rh; entries.len()]);
+                let tag_w = {
+                    let mut k = Kit::new(cv, te, f, s);
+                    k.pill_width("RDP", Lead::None)
+                        .max(k.pill_width("SSH", Lead::None))
+                };
+                for (i, (r, entry)) in cells.iter().zip(&entries).enumerate() {
+                    let forget = Button::new("Forget", Variant::DangerGhost);
+                    let bw = self.btn_w(te, f, &forget);
+                    let btn_r = Rect::new(
+                        r.right() - p(14.0) - bw,
+                        r.y + (r.h - p(32.0)) / 2,
+                        bw,
+                        p(32.0),
+                    );
+                    let (tag, tone) = match entry.kind {
+                        crate::known_hosts::HostKind::Rdp => ("RDP", Tone::Info),
+                        crate::known_hosts::HostKind::Ssh => ("SSH", Tone::Accent),
+                    };
+                    let host_line = host_port_label(entry);
+                    let fp_line = compact_fingerprint(entry.kind, &entry.fingerprint);
+                    {
+                        let mut k = Kit::new(cv, te, f, s);
+                        k.pill(
+                            r.x + p(16.0),
+                            r.y + (r.h - p(20.0)) / 2,
+                            tag,
+                            tone,
+                            Lead::None,
+                        );
+                        let tx = r.x + p(16.0) + tag_w + p(12.0);
+                        let tw = (btn_r.x - tx - p(12.0)).max(0);
+                        let mid = r.y + r.h / 2;
+                        k.text(
+                            Font::Semi,
+                            size::BODY,
+                            tx,
+                            mid - p(2.0),
+                            &host_line,
+                            c.text,
+                            tw,
+                        );
+                        k.text(
+                            Font::Regular,
+                            size::SMALL - 0.5,
+                            tx,
+                            mid + p(14.0),
+                            &fp_line,
+                            c.text_muted,
+                            tw,
+                        );
+                    }
+                    self.btn(cv, te, f, btn_r, &forget, Hit::ForgetKnownHost(i));
+                }
+                y += entries.len() as i32 * rh + p(20.0);
+            }
+            Err(err) => {
+                let bh = p(62.0);
+                Kit::new(cv, te, f, s).banner(
+                    Rect::new(x, y, w, bh),
+                    Tone::Danger,
+                    Icon::Warning,
+                    "Cannot read known_hosts.json",
+                    &err,
+                );
+                y += bh + p(20.0);
+            }
+        }
+
+        // Recording
+        self.caption(cv, te, f, x, y, w, "Recording");
+        y += p(26.0);
+        let cells = self.card(cv, x, y, w, &[row, row]);
+        {
+            let custom = self
+                .recording_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
+            let folder_sub = custom.as_deref().unwrap_or(r"Default (Videos\Remora)");
+            let choose = Button::secondary("Choose…");
+            let cw = self.btn_w(te, f, &choose);
+            let choose_r = Rect::new(
+                cells[0].right() - p(14.0) - cw,
+                cells[0].y + (cells[0].h - p(32.0)) / 2,
+                cw,
+                p(32.0),
+            );
+            if custom.is_some() {
+                let reset = Button::ghost("Reset");
+                let rw = self.btn_w(te, f, &reset);
+                let reset_r = Rect::new(choose_r.x - p(6.0) - rw, choose_r.y, rw, p(32.0));
+                self.row_text(
+                    cv,
+                    te,
+                    f,
+                    cells[0],
+                    Some(Icon::Folder),
+                    "Recording folder",
+                    folder_sub,
+                    false,
+                    cw + rw + p(34.0),
+                );
+                self.btn(cv, te, f, reset_r, &reset, Hit::ResetRecordingDir);
+                self.btn(cv, te, f, choose_r, &choose, Hit::PickRecordingDir);
+            } else {
+                self.row_text(
+                    cv,
+                    te,
+                    f,
+                    cells[0],
+                    Some(Icon::Folder),
+                    "Recording folder",
+                    folder_sub,
+                    false,
+                    cw + p(28.0),
+                );
+                self.btn(cv, te, f, choose_r, &choose, Hit::PickRecordingDir);
+            }
+            let audio_on = self.recording_audio;
+            self.card_switch_i(
+                cv,
+                te,
+                f,
+                cells[1],
+                Some(Icon::Speaker),
+                "Record session audio (AAC)",
+                "Include remote audio in MP4 recordings",
+                audio_on,
+                Hit::RecordingAudio,
+            );
+        }
+        y += 2 * row + p(14.0);
+        self.caption(cv, te, f, x, y, w, "Frame rate");
+        y += p(24.0);
+        let fps_items: Vec<(String, bool, Hit)> = crate::settings::RECORDING_FPS
+            .iter()
+            .enumerate()
+            .map(|(i, fps)| {
+                (
+                    format!("{fps} fps"),
+                    self.recording_fps == *fps,
+                    Hit::RecordingFps(i),
+                )
+            })
+            .collect();
+        self.segmented(cv, te, f, Rect::new(x, y, w, p(36.0)), &fps_items);
+        y += p(36.0) + p(24.0);
 
         // Backup
         self.caption(cv, te, f, x, y, w, "Backup");
@@ -546,4 +738,41 @@ impl Ui {
             hit,
         );
     }
+}
+
+fn host_port_label(entry: &crate::known_hosts::KnownEntry) -> String {
+    if entry.port == 0 {
+        entry.host.clone()
+    } else if entry.host.contains(':') && !entry.host.starts_with('[') {
+        format!("[{}]:{}", entry.host, entry.port)
+    } else {
+        format!("{}:{}", entry.host, entry.port)
+    }
+}
+
+fn compact_fingerprint(kind: crate::known_hosts::HostKind, fp: &str) -> String {
+    if kind == crate::known_hosts::HostKind::Rdp
+        && fp.len() == 64
+        && fp.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let pairs: Vec<String> = fp
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| {
+                format!(
+                    "{}{}",
+                    (*a as char).to_ascii_uppercase(),
+                    (*b as char).to_ascii_uppercase()
+                )
+            })
+            .collect();
+        return format!(
+            "SHA-256 {}…{}",
+            pairs[..6].join(":"),
+            pairs[pairs.len() - 4..].join(":")
+        );
+    }
+    fp.to_string()
 }

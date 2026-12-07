@@ -20,6 +20,7 @@ struct TabView {
     keyboard: KeyboardMode,
     keyboard_layout: Option<u32>,
     speaker: Option<String>,
+    volume: u8,
     microphone: bool,
     mic: Option<String>,
     camera: bool,
@@ -814,6 +815,7 @@ impl Ui {
         let p = |v: f32| (v * s).round() as i32;
         cv.fill(d, pal().bg);
         let old = cv.set_clip(d);
+        let volume = self.tab_volume(id);
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             cv.set_clip(old);
             return;
@@ -835,6 +837,7 @@ impl Ui {
             keyboard: tab.keyboard,
             keyboard_layout: tab.keyboard_layout,
             speaker: tab.speaker.clone(),
+            volume,
             microphone: tab.microphone,
             mic: tab.mic.clone(),
             camera: tab.camera,
@@ -973,6 +976,40 @@ impl Ui {
         }
         y += 6 * p(56.0) + p(24.0);
         y = self.ports_card(cv, te, f, (x, y, w), &t.ports, 56.0, |i| Hit::Port(id, i));
+        if t.sound {
+            self.caption(cv, te, f, x, y, w, "Volume");
+            y += p(24.0);
+            let items: Vec<(String, bool, Hit)> = VOLUME_LEVELS
+                .iter()
+                .enumerate()
+                .map(|(i, &pct)| {
+                    let label = if pct == 0 {
+                        "Mute".to_string()
+                    } else {
+                        format!("{pct} %")
+                    };
+                    (label, t.volume == pct, Hit::TabVolume(id, i))
+                })
+                .collect();
+            self.segmented(cv, te, f, Rect::new(x, y, w, p(34.0)), &items);
+            y += p(34.0) + p(20.0);
+
+            let speakers = self.speakers.clone();
+            y = self.device_card_tab(
+                cv,
+                te,
+                f,
+                x,
+                y,
+                w,
+                "Play sound on",
+                "Default output",
+                &speakers,
+                t.speaker.as_deref(),
+                id,
+                Hit::TabSpeaker,
+            );
+        }
         if t.microphone {
             let mics = self.mics.clone();
             y = self.device_card_tab(
@@ -1005,23 +1042,6 @@ impl Ui {
                 t.cam.as_deref(),
                 id,
                 Hit::TabCam,
-            );
-        }
-        if t.sound {
-            let speakers = self.speakers.clone();
-            y = self.device_card_tab(
-                cv,
-                te,
-                f,
-                x,
-                y,
-                w,
-                "Play sound on",
-                "Default output",
-                &speakers,
-                t.speaker.as_deref(),
-                id,
-                Hit::TabSpeaker,
             );
         }
 

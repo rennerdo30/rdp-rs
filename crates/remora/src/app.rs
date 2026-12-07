@@ -79,6 +79,11 @@ pub enum UserEvent {
     /// A shared desktop to open (its name and configuration), from a
     /// shadow request to the server named (Some) or an invitation file.
     SharedDesktop(Option<String>, Result<(String, Box<Config>), String>),
+    /// The recording folder picker closed with a chosen folder.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    PickedRecordingDir(std::path::PathBuf),
+    /// Background notice to display in the status bar.
+    Notice(String, Tone),
 }
 
 /// Automatic reconnect attempts after a network drop, and the wait before each.
@@ -253,6 +258,8 @@ pub struct App {
     /// The RemoteApp session whose app window has the keyboard.
     app_focus: Option<u64>,
     settings: crate::settings::AppSettings,
+    /// Live mirror of `settings.verify_os_ca` for session worker threads.
+    verify_os_ca: Arc<std::sync::atomic::AtomicBool>,
     /// The last keyboard or mouse input (idle auto-lock).
     last_input: std::time::Instant,
     /// Server helper progress: the last repaint, and one that waits.
@@ -280,6 +287,8 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
         eprintln!("remora: no usable UI font found");
         return 1;
     };
+    let settings = crate::settings::AppSettings::load();
+    let verify_os_ca = Arc::new(std::sync::atomic::AtomicBool::new(settings.verify_os_ca));
     let mut app = App {
         proxy: event_loop.create_proxy(),
         te,
@@ -296,7 +305,8 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
         pending_spans: Vec::new(),
         span_focus: None,
         app_focus: None,
-        settings: crate::settings::AppSettings::load(),
+        settings,
+        verify_os_ca,
         last_input: std::time::Instant::now(),
         helper_drawn: std::time::Instant::now(),
         helper_redraw: None,
@@ -310,8 +320,9 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
 }
 
 impl App {
-    /// Starts recording a session into `Videos\Remora`, or stops and finishes
-    /// the file (off the UI thread: the encoder drains first).
+    /// Starts recording a session into the configured recording folder (or
+    /// `Videos\Remora`), or stops and finishes the file (off the UI thread:
+    /// the encoder drains first).
     fn toggle_recording(&mut self, id: u64) {
         let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
             return;
@@ -341,11 +352,17 @@ impl App {
             .and_then(|m| m.ui.tabs.iter().find(|t| t.id == id))
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "session".into());
-        let path = recording_path(&name);
+        let path = recording_path(&name, self.settings.recording_dir.as_deref());
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match crate::recorder::Recorder::start(&path, w, h, crate::recorder::DEFAULT_FPS) {
+        match crate::recorder::Recorder::start_with_audio(
+            &path,
+            w,
+            h,
+            self.settings.recording_fps,
+            self.settings.recording_audio,
+        ) {
             Ok(rec) => {
                 worker.set_recorder(Some(rec));
                 if let Some(t) = self.win.as_mut().and_then(|m| m.ui.tab_mut(id)) {
@@ -496,7 +513,11 @@ impl App {
     ) {
         // Auto scale follows this PC's Windows scaling.
         cfg.scale = opts.scale.unwrap_or_else(|| self.auto_scale());
-        cfg.verify_certificate = Some(certificate_check(self.proxy.clone(), self.next_id));
+        cfg.verify_certificate = Some(certificate_check(
+            self.proxy.clone(),
+            self.next_id,
+            Arc::clone(&self.verify_os_ca),
+        ));
         // This PC's keyboard layout, type and IME (RDP-32).
         let (klid, keyboard) = crate::keyboard::local();
         cfg.keyboard = keyboard;
@@ -613,12 +634,14 @@ impl App {
 
     fn apply_options(&mut self, id: u64, opts: &SessionOptions) {
         let scale = opts.scale.unwrap_or_else(|| self.auto_scale());
+        let volume = self.win.as_ref().map_or(100, |w| w.ui.tab_volume(id));
         let Some(s) = self.sessions.get(&id) else {
             return;
         };
         let c = &s.controls;
         c.set_scale(scale);
         c.set_speaker(crate::audio::device_index(opts.speaker.as_deref()));
+        c.set_volume(f32::from(volume) / 100.0);
         c.set_microphone_device(crate::mic::device_index(opts.mic.as_deref()));
         let mut warn = Vec::new();
         let mut on = |r: Result<(), String>, what: &str| match r {
@@ -1015,6 +1038,17 @@ impl App {
                         .set_speaker(crate::audio::device_index(name.as_deref()));
                 }
             }
+            Action::SetVolume(id, level) => {
+                if let Some(s) = self.sessions.get(&id) {
+                    s.controls.set_volume(level);
+                }
+                let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+                if pct == 0 {
+                    self.message("Session sound muted.", Tone::Muted);
+                } else {
+                    self.message(format!("Session volume {pct} %."), Tone::Muted);
+                }
+            }
             Action::CertAnswer(id, trust) => {
                 if let Some(tx) = self.sessions.get_mut(&id).and_then(|s| s.cert_reply.take()) {
                     let _ = tx.send(trust);
@@ -1085,6 +1119,7 @@ impl App {
                         w.scroll_drag = None;
                     }
                     w.scroll_hover = None;
+                    w.ui.remove_tab_volume(id);
                     w.ui.close_tab(id);
                 }
                 self.dirty();
@@ -1313,6 +1348,89 @@ impl App {
                 }
                 self.dirty();
             }
+            Action::RefreshKnownHosts => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
+                self.dirty();
+            }
+            Action::SetVerifyOsCa(on) => {
+                self.settings.verify_os_ca = on;
+                self.verify_os_ca.store(on, Ordering::Relaxed);
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.verify_os_ca = on;
+                }
+                self.dirty();
+            }
+            Action::ForgetKnownHost(key) => {
+                let res = crate::known_hosts::forget(&key);
+                let list = crate::known_hosts::list();
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = list;
+                    match res {
+                        Ok(()) => m.ui.settings_done(true, format!("Forgot {key}.")),
+                        Err(e) => {
+                            m.ui.settings_done(false, format!("Could not forget {key}: {e}"))
+                        }
+                    }
+                }
+                self.dirty();
+            }
+            Action::PickRecordingDir => {
+                #[cfg(windows)]
+                {
+                    let proxy = std::sync::Mutex::new(self.proxy.clone());
+                    let initial = self
+                        .settings
+                        .recording_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_dir())
+                        .or_else(|| {
+                            let d = crate::settings::default_recording_dir();
+                            d.is_dir().then_some(d)
+                        });
+                    std::thread::spawn(move || {
+                        let mut dialog =
+                            rfd::FileDialog::new().set_title("Choose recording folder");
+                        if let Some(dir) = initial {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(path) = dialog.pick_folder()
+                            && let Ok(p) = proxy.lock()
+                        {
+                            let _ = p.send_event(UserEvent::PickedRecordingDir(path));
+                        }
+                    });
+                }
+            }
+            Action::ResetRecordingDir => {
+                self.settings.recording_dir = None;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_dir = None;
+                }
+                self.dirty();
+            }
+            Action::SetRecordingFps(fps) => {
+                self.settings.recording_fps = fps;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_fps = fps;
+                }
+                self.dirty();
+            }
+            Action::SetRecordingAudio(on) => {
+                self.settings.recording_audio = on;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_audio = on;
+                }
+                self.dirty();
+            }
             Action::SetRemember(on) => {
                 if let Some(m) = &mut self.win {
                     let path = m.ui.store_mut().remembered_key_path();
@@ -1377,6 +1495,9 @@ impl App {
                 );
             }
             Action::PickImport => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
                 let proxy = std::sync::Mutex::new(self.proxy.clone());
                 crate::picker::pick_with(
                     crate::picker::Pick::OpenBackup,
@@ -1393,6 +1514,9 @@ impl App {
                 );
             }
             Action::ImportPath(path) => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let probe = crate::import::read_file(&path)
@@ -2602,6 +2726,11 @@ impl ApplicationHandler<UserEvent> for App {
                             ui.diagnostic_log = rdp::log::verbose();
                             ui.remembered = remembered_exists(&mut ui);
                             ui.update_channel = self.settings.update_channel.clone();
+                            ui.verify_os_ca = self.settings.verify_os_ca;
+                            ui.recording_dir = self.settings.recording_dir.clone();
+                            ui.recording_fps = self.settings.recording_fps;
+                            ui.recording_audio = self.settings.recording_audio;
+                            ui.known_hosts = crate::known_hosts::list();
                             ui.theme = self.settings.theme;
                             ui.set_layout(
                                 self.settings.sidebar_collapsed,
@@ -2780,6 +2909,19 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.dirty();
             }
             UserEvent::Picked(_, None) => return,
+            UserEvent::PickedRecordingDir(dir) => {
+                let path = dir.to_string_lossy().into_owned();
+                self.settings.recording_dir = Some(path.clone());
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_dir = Some(path);
+                }
+                return self.dirty();
+            }
+            UserEvent::Notice(text, tone) => {
+                self.message(text, tone);
+                return;
+            }
             UserEvent::Recorded(r) => {
                 match r {
                     Ok(info) => {
@@ -3600,33 +3742,120 @@ fn text_key(s: &str) -> Option<Key> {
     })
 }
 
-/// Trust on first use: a known, unchanged certificate connects; a new or
-/// changed one asks the user in the session tab (the worker waits).
-fn certificate_check(proxy: EventLoopProxy<UserEvent>, id: u64) -> rdp::CertificateCheck {
+// Kept referenced so `known_hosts::lookup` (outside this worker's owned files)
+// stays free of dead-code warnings until Wave 3 cleanup.
+const _: fn(&str, u16) -> Option<String> = crate::known_hosts::lookup;
+
+/// Evaluates an RDP server certificate against optional Windows Root CA trust
+/// and fail-closed `known_hosts.json` TOFU verification.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_certificate_check(
+    cert: &rdp::ServerCertificate,
+    fp: &str,
+    verify_os_ca: bool,
+    verify_os: impl FnOnce(&[u8], &str) -> Result<(), String>,
+    check_known: impl FnOnce(&str, u16, &str) -> crate::known_hosts::Lookup,
+    prompt_user: impl FnOnce(ui::CertPrompt) -> bool,
+    remember: impl FnOnce(&str, u16, &str) -> Result<(), String>,
+    mut notify: impl FnMut(String, Tone),
+) -> bool {
+    if verify_os_ca {
+        match verify_os(&cert.der, &cert.host) {
+            Ok(()) => {
+                rdp::trace!(
+                    "ui: {}:{} certificate trusted by Windows root store",
+                    cert.host,
+                    cert.port
+                );
+                return true;
+            }
+            Err(reason) => {
+                rdp::trace!(
+                    "ui: {}:{} Windows root store verification failed ({reason}); falling back to known_hosts",
+                    cert.host,
+                    cert.port
+                );
+            }
+        }
+    }
+    let changed = match check_known(&cert.host, cert.port, fp) {
+        crate::known_hosts::Lookup::Trusted => {
+            rdp::trace!("ui: {}:{} certificate known", cert.host, cert.port);
+            return true;
+        }
+        crate::known_hosts::Lookup::New => false,
+        crate::known_hosts::Lookup::Changed(previous) => {
+            rdp::trace!(
+                "ui: {}:{} certificate changed (previously {previous})",
+                cert.host,
+                cert.port
+            );
+            true
+        }
+        crate::known_hosts::Lookup::StoreError(err) => {
+            rdp::trace!(
+                "ui: {}:{} known_hosts store error ({err}); refusing connection",
+                cert.host,
+                cert.port
+            );
+            notify(
+                format!("Connection refused: cannot read or parse known_hosts.json ({err})."),
+                Tone::Danger,
+            );
+            return false;
+        }
+    };
+    let prompt = ui::CertPrompt {
+        fingerprint: cert.fingerprint(),
+        changed,
+        host: cert.host.clone(),
+        ssh: false,
+    };
+    let trusted = prompt_user(prompt);
+    if trusted && let Err(e) = remember(&cert.host, cert.port, fp) {
+        rdp::trace!("ui: cannot remember the certificate: {e}");
+        notify(
+            format!(
+                "Certificate trusted for this session, but could not update known_hosts.json: {e}"
+            ),
+            Tone::Warning,
+        );
+    }
+    trusted
+}
+
+/// Trust on first use (with optional Windows root CA pre-check): a trusted
+/// CA or known certificate connects silently; `known_hosts.json` errors fail
+/// closed; a new or changed certificate asks in the session tab.
+fn certificate_check(
+    proxy: EventLoopProxy<UserEvent>,
+    id: u64,
+    verify_os_ca: Arc<std::sync::atomic::AtomicBool>,
+) -> rdp::CertificateCheck {
     let proxy = std::sync::Mutex::new(proxy);
     rdp::CertificateCheck(Arc::new(move |c: &rdp::ServerCertificate| {
         let fp = crate::known_hosts::hex(&c.sha256);
-        let known = crate::known_hosts::lookup(&c.host, c.port);
-        if known.as_deref() == Some(fp.as_str()) {
-            rdp::trace!("ui: {}:{} certificate known", c.host, c.port);
-            return true;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let prompt = ui::CertPrompt {
-            fingerprint: c.fingerprint(),
-            changed: known.is_some(),
-            host: c.host.clone(),
-            ssh: false,
-        };
-        let sent = proxy
-            .lock()
-            .map(|p| p.send_event(UserEvent::Certificate(id, prompt, tx)).is_ok())
-            .unwrap_or(false);
-        let trusted = sent && rx.recv().unwrap_or(false);
-        if trusted && let Err(e) = crate::known_hosts::remember(&c.host, c.port, &fp) {
-            rdp::trace!("ui: cannot remember the certificate: {e}");
-        }
-        trusted
+        evaluate_certificate_check(
+            c,
+            &fp,
+            verify_os_ca.load(Ordering::Relaxed),
+            crate::known_hosts::verify_os_certificate,
+            crate::known_hosts::check,
+            |prompt| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sent = proxy
+                    .lock()
+                    .map(|p| p.send_event(UserEvent::Certificate(id, prompt, tx)).is_ok())
+                    .unwrap_or(false);
+                sent && rx.recv().unwrap_or(false)
+            },
+            crate::known_hosts::remember,
+            |text, tone| {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(UserEvent::Notice(text, tone));
+                }
+            },
+        )
     }))
 }
 
@@ -3683,12 +3912,13 @@ fn clean_clipboard_files(root: &std::path::Path) {
     }
 }
 
-/// `Videos\Remora\<name> <date> <time>.mp4` in the user's profile.
-fn recording_path(name: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .map(|p| std::path::PathBuf::from(p).join("Videos"))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Remora");
+/// `<custom_dir or Videos\Remora>\<name> <date> <time>.mp4`.
+fn recording_path(name: &str, custom_dir: Option<&str>) -> std::path::PathBuf {
+    let base = custom_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::settings::default_recording_dir);
     let clean: String = name
         .chars()
         .map(|c| {
@@ -3699,7 +3929,9 @@ fn recording_path(name: &str) -> std::path::PathBuf {
             }
         })
         .collect();
-    base.join(format!("{} {}.mp4", clean.trim(), local_stamp()))
+    let stem = clean.trim();
+    let stem = if stem.is_empty() { "session" } else { stem };
+    base.join(format!("{stem} {}.mp4", local_stamp()))
 }
 
 /// The local date and time as "2026-11-14 09-30-05".
@@ -4130,5 +4362,133 @@ mod tests {
         assert_eq!(written, Some(area));
         assert_eq!(scroll, ScrollState { x: 132, y: 72 });
         assert_eq!(frame[69 * 120 + 89], colors.track);
+    }
+
+    #[test]
+    fn certificate_check_handles_ca_trust_fallback_and_store_errors() {
+        let cert = rdp::ServerCertificate {
+            host: "pc.example".into(),
+            port: 3389,
+            der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
+            sha256: [0xAB; 32],
+        };
+        let fp = crate::known_hosts::hex(&cert.sha256);
+
+        // 1. verify_os_ca enabled and OS CA trusts: silent trust without TOFU or prompt.
+        let mut checked_known = false;
+        let mut prompted = false;
+        let mut remembered = false;
+        let mut notices = Vec::new();
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            true,
+            |_, _| Ok(()),
+            |_, _, _| {
+                checked_known = true;
+                crate::known_hosts::Lookup::New
+            },
+            |_| {
+                prompted = true;
+                false
+            },
+            |_, _, _| {
+                remembered = true;
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(!checked_known && !prompted && !remembered && notices.is_empty());
+
+        // 2. verify_os_ca enabled and OS CA fails: falls back to known_hosts TOFU.
+        let mut prompt_seen = None;
+        let mut saved = None;
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            true,
+            |_, _| Err("not trusted by root store".into()),
+            |_, _, _| crate::known_hosts::Lookup::Changed("00".repeat(32)),
+            |p| {
+                prompt_seen = Some(p);
+                true
+            },
+            |h, port, f| {
+                saved = Some((h.to_string(), port, f.to_string()));
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(prompt_seen.as_ref().is_some_and(|p| p.changed && !p.ssh));
+        assert_eq!(saved, Some(("pc.example".into(), 3389, fp.clone())));
+        assert!(notices.is_empty());
+
+        // 3. StoreError fails closed immediately without prompting or remembering.
+        let mut prompted = false;
+        let mut remembered = false;
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            false,
+            |_, _| unreachable!("OS CA disabled"),
+            |_, _, _| crate::known_hosts::Lookup::StoreError("corrupted json".into()),
+            |_| {
+                prompted = true;
+                true
+            },
+            |_, _, _| {
+                remembered = true;
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(!ok);
+        assert!(!prompted && !remembered);
+        assert!(
+            notices
+                .iter()
+                .any(|(m, t)| *t == Tone::Danger && m.contains("known_hosts.json"))
+        );
+
+        // 4. remember() failure on user trust surfaces a warning but keeps session trusted.
+        notices.clear();
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            false,
+            |_, _| Ok(()),
+            |_, _, _| crate::known_hosts::Lookup::New,
+            |p| !p.changed,
+            |_, _, _| Err("disk full".into()),
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(
+            notices
+                .iter()
+                .any(|(m, t)| *t == Tone::Warning && m.contains("disk full"))
+        );
+    }
+
+    #[test]
+    fn recording_path_respects_custom_dir_and_sanitizes_name() {
+        let custom = recording_path("Prod: App/01", Some(r"E:\Captures\Remora"));
+        assert_eq!(
+            custom.parent(),
+            Some(std::path::Path::new(r"E:\Captures\Remora"))
+        );
+        let name = custom.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(name.starts_with("Prod_ App_01 "));
+        assert!(name.ends_with(".mp4"));
+
+        let default = recording_path("   ", None);
+        assert_eq!(
+            default.parent(),
+            Some(crate::settings::default_recording_dir().as_path())
+        );
+        let def_name = default.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(def_name.starts_with("session "));
     }
 }

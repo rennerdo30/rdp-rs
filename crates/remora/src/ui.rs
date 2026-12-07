@@ -106,6 +106,9 @@ pub fn load_fonts(te: &mut TextEngine) -> Option<Fonts> {
 /// Fixed desktop scales offered in the drawer, besides Auto.
 pub const SCALES: [u32; 4] = [100, 125, 150, 200];
 
+/// Per-session playback volume levels offered in the Sharing panel (percent).
+pub const VOLUME_LEVELS: [u8; 5] = [0, 25, 50, 75, 100];
+
 pub const SIZES: [(u16, u16); 4] = [(1280, 800), (1600, 900), (1920, 1080), (2560, 1440)];
 
 /// Placeholder of a password field whose password is saved: drawn as dots.
@@ -218,6 +221,12 @@ pub enum Hit {
     OpenSettings,
     AutoLock(usize),
     RememberKey,
+    VerifyOsCa,
+    ForgetKnownHost(usize),
+    PickRecordingDir,
+    ResetRecordingDir,
+    RecordingFps(usize),
+    RecordingAudio,
     ChangeMasterOpen,
     ChangeMasterOk,
     ChangeMasterCancel,
@@ -284,6 +293,7 @@ pub enum Hit {
     BrowseDrive(u64),
     /// Sound output: index into `speakers` + 1 (0 = default); panel and form.
     TabSpeaker(u64, usize),
+    TabVolume(u64, usize),
     FormSpeaker(usize),
     /// Windows key combinations: panel (live) and connection form.
     TabWinKeys(u64, usize),
@@ -636,6 +646,15 @@ pub enum Action {
     OpenLogFolder,
     SetUpdateChannel(String),
     CheckUpdatesNow,
+    RefreshKnownHosts,
+    SetVerifyOsCa(bool),
+    ForgetKnownHost(String),
+    PickRecordingDir,
+    ResetRecordingDir,
+    SetRecordingFps(u32),
+    SetRecordingAudio(bool),
+    /// Per-session playback volume (`0.0..=1.0`).
+    SetVolume(u64, f32),
     /// Colour theme (Settings, or the sidebar's theme button).
     SetTheme(ThemeChoice),
     SetRemember(bool),
@@ -824,6 +843,12 @@ pub struct Ui {
     pub remembered: bool,
     pub diagnostic_log: bool,
     pub update_channel: String,
+    pub verify_os_ca: bool,
+    pub known_hosts: Result<Vec<crate::known_hosts::KnownEntry>, String>,
+    pub recording_dir: Option<String>,
+    pub recording_fps: u32,
+    pub recording_audio: bool,
+    tab_volumes: std::collections::HashMap<u64, u8>,
     /// Colour theme choice (the app applies the palette).
     pub theme: ThemeChoice,
     /// Settings: the change-master form is open; a picked file waits for
@@ -969,6 +994,12 @@ impl Ui {
             remembered: false,
             diagnostic_log: false,
             update_channel: "auto".into(),
+            verify_os_ca: false,
+            known_hosts: Ok(Vec::new()),
+            recording_dir: None,
+            recording_fps: crate::recorder::DEFAULT_FPS,
+            recording_audio: true,
+            tab_volumes: std::collections::HashMap::new(),
             theme: ThemeChoice::Dark,
             change_master: false,
             import_file: None,
@@ -1042,6 +1073,18 @@ impl Ui {
 
     pub fn set_message(&mut self, text: impl Into<String>, tone: Tone) {
         self.message = Some((text.into(), tone));
+    }
+
+    pub fn tab_volume(&self, id: u64) -> u8 {
+        *self.tab_volumes.get(&id).unwrap_or(&100)
+    }
+
+    pub fn set_tab_volume(&mut self, id: u64, percent: u8) {
+        self.tab_volumes.insert(id, percent.min(100));
+    }
+
+    pub fn remove_tab_volume(&mut self, id: u64) {
+        self.tab_volumes.remove(&id);
     }
 
     /// The physical size the session picture gets in a window of `w` x `h`
@@ -1254,10 +1297,29 @@ impl Ui {
                 self.active = None;
                 self.home_scroll = 0;
                 self.focus = None;
+                return Some(Action::RefreshKnownHosts);
             }
             Hit::AutoLock(i) => return Some(Action::SetAutoLock(crate::settings::AUTO_LOCK[i])),
             Hit::CheckUpdates => return Some(Action::SetCheckUpdates(!self.check_updates)),
             Hit::DiagnosticLog => return Some(Action::SetDiagnosticLog(!self.diagnostic_log)),
+            Hit::VerifyOsCa => return Some(Action::SetVerifyOsCa(!self.verify_os_ca)),
+            Hit::ForgetKnownHost(i) => {
+                return self
+                    .known_hosts
+                    .as_ref()
+                    .ok()?
+                    .get(i)
+                    .map(|e| Action::ForgetKnownHost(e.key.clone()));
+            }
+            Hit::PickRecordingDir => return Some(Action::PickRecordingDir),
+            Hit::ResetRecordingDir => return Some(Action::ResetRecordingDir),
+            Hit::RecordingFps(i) => {
+                return crate::settings::RECORDING_FPS
+                    .get(i)
+                    .copied()
+                    .map(Action::SetRecordingFps);
+            }
+            Hit::RecordingAudio => return Some(Action::SetRecordingAudio(!self.recording_audio)),
             Hit::UpdateChannel(i) => {
                 return Some(Action::SetUpdateChannel(
                     crate::settings::CHANNELS[i].0.to_string(),
@@ -1436,6 +1498,11 @@ impl Ui {
                 let t = self.tab_mut(id)?;
                 t.speaker = name.clone();
                 return Some(Action::SetSpeaker(id, name));
+            }
+            Hit::TabVolume(id, i) => {
+                let pct = *VOLUME_LEVELS.get(i)?;
+                self.set_tab_volume(id, pct);
+                return Some(Action::SetVolume(id, f32::from(pct) / 100.0));
             }
             Hit::FormSpeaker(i) => {
                 self.opts.speaker = i.checked_sub(1).and_then(|i| self.speakers.get(i).cloned());
@@ -3405,5 +3472,180 @@ mod tests {
         ] {
             assert!(!src.contains(excel), "{name} still contains {excel}");
         }
+    }
+
+    #[test]
+    fn settings_security_trusted_hosts_and_recording_controls_work() {
+        let mut m = sample(false);
+        assert!(matches!(
+            m.activate(Hit::OpenSettings),
+            Some(Action::RefreshKnownHosts)
+        ));
+        assert!(m.settings_open);
+
+        assert!(matches!(
+            m.activate(Hit::VerifyOsCa),
+            Some(Action::SetVerifyOsCa(true))
+        ));
+        m.verify_os_ca = true;
+        assert!(matches!(
+            m.activate(Hit::VerifyOsCa),
+            Some(Action::SetVerifyOsCa(false))
+        ));
+
+        assert!(m.activate(Hit::ForgetKnownHost(0)).is_none());
+        m.known_hosts = Ok(vec![
+            crate::known_hosts::KnownEntry {
+                key: "10.0.0.15:3389".into(),
+                kind: crate::known_hosts::HostKind::Rdp,
+                host: "10.0.0.15".into(),
+                port: 3389,
+                fingerprint: "ab".repeat(32),
+            },
+            crate::known_hosts::KnownEntry {
+                key: "ssh:bastion.corp.example:22".into(),
+                kind: crate::known_hosts::HostKind::Ssh,
+                host: "bastion.corp.example".into(),
+                port: 22,
+                fingerprint: "SHA256:k3Vq0Zp8yR2mXwT6cB1nH4sL9eJ7aU5dG0fK2iO3vQw".into(),
+            },
+        ]);
+        match m.activate(Hit::ForgetKnownHost(1)) {
+            Some(Action::ForgetKnownHost(k)) => assert_eq!(k, "ssh:bastion.corp.example:22"),
+            _ => panic!("expected ForgetKnownHost"),
+        }
+        assert!(m.activate(Hit::ForgetKnownHost(2)).is_none());
+
+        assert!(matches!(
+            m.activate(Hit::PickRecordingDir),
+            Some(Action::PickRecordingDir)
+        ));
+        assert!(matches!(
+            m.activate(Hit::ResetRecordingDir),
+            Some(Action::ResetRecordingDir)
+        ));
+        for (i, &fps) in crate::settings::RECORDING_FPS.iter().enumerate() {
+            match m.activate(Hit::RecordingFps(i)) {
+                Some(Action::SetRecordingFps(got)) => assert_eq!(got, fps),
+                _ => panic!("expected SetRecordingFps({fps})"),
+            }
+        }
+        assert!(m.activate(Hit::RecordingFps(9)).is_none());
+        assert!(matches!(
+            m.activate(Hit::RecordingAudio),
+            Some(Action::SetRecordingAudio(false))
+        ));
+        m.recording_audio = false;
+        assert!(matches!(
+            m.activate(Hit::RecordingAudio),
+            Some(Action::SetRecordingAudio(true))
+        ));
+
+        let mut te = TextEngine::new();
+        let Some(fonts) = load_fonts(&mut te) else {
+            return;
+        };
+        for scale in [1.0, 1.5] {
+            let (w, h) = ((1320.0 * scale) as usize, (1400.0 * scale) as usize);
+            let mut px = vec![0u32; w * h];
+
+            // Empty trusted hosts + default recording folder.
+            let mut s = sample_settings(false);
+            s.scale = scale;
+            s.paint(&mut Canvas::new(&mut px, w, h), &mut te, &fonts);
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::VerifyOsCa));
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::PickRecordingDir));
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::RecordingAudio));
+            assert!(
+                !s.hits
+                    .iter()
+                    .any(|(_, h)| matches!(h, Hit::ForgetKnownHost(_) | Hit::ResetRecordingDir))
+            );
+            for i in 0..crate::settings::RECORDING_FPS.len() {
+                assert!(s.hits.iter().any(|(_, h)| *h == Hit::RecordingFps(i)));
+            }
+
+            // Populated trusted hosts + custom recording folder.
+            s.known_hosts = m.known_hosts.clone();
+            s.recording_dir = Some(r"E:\Captures\Remora".into());
+            s.home_scroll = 240;
+            s.paint(&mut Canvas::new(&mut px, w, h), &mut te, &fonts);
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::ForgetKnownHost(0)));
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::ForgetKnownHost(1)));
+            assert!(s.hits.iter().any(|(_, h)| *h == Hit::ResetRecordingDir));
+
+            // StoreError in known_hosts renders banner cleanly without Forget hits.
+            s.known_hosts = Err("cannot parse known_hosts.json: expected value".into());
+            s.paint(&mut Canvas::new(&mut px, w, h), &mut te, &fonts);
+            assert!(
+                !s.hits
+                    .iter()
+                    .any(|(_, h)| matches!(h, Hit::ForgetKnownHost(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_panel_volume_control_switches_and_fits() {
+        let mut te = TextEngine::new();
+        let Some(fonts) = load_fonts(&mut te) else {
+            return;
+        };
+        let mut m = sample_panel(0, false);
+        assert_eq!(m.tab_volume(1), 100);
+        match click(&mut m, &mut te, &fonts, Hit::TabVolume(1, 0)) {
+            Some(Action::SetVolume(1, level)) => assert!((level - 0.0).abs() < 1e-6),
+            _ => panic!("expected SetVolume(1, 0.0)"),
+        }
+        assert_eq!(m.tab_volume(1), 0);
+        match click(&mut m, &mut te, &fonts, Hit::TabVolume(1, 2)) {
+            Some(Action::SetVolume(1, level)) => assert!((level - 0.5).abs() < 1e-6),
+            _ => panic!("expected SetVolume(1, 0.5)"),
+        }
+        assert_eq!(m.tab_volume(1), 50);
+
+        for panel_w in [sidebar::PANEL_MIN, DRAWER_W, 360.0] {
+            for scale in [1.0, 1.5] {
+                let mut p = sample_panel(0, false);
+                p.panel_w = panel_w;
+                p.scale = scale;
+                let (w, h) = ((1320.0 * scale) as usize, (980.0 * scale) as usize);
+                let mut px = vec![0u32; w * h];
+                p.paint(&mut Canvas::new(&mut px, w, h), &mut te, &fonts);
+                for (i, &pct) in VOLUME_LEVELS.iter().enumerate() {
+                    let seg = p
+                        .hits
+                        .iter()
+                        .find(|(_, hit)| *hit == Hit::TabVolume(1, i))
+                        .map(|(r, _)| *r)
+                        .unwrap_or_else(|| panic!("TabVolume(1, {i}) not painted"));
+                    assert!(p.drawer_area.contains(seg.x + 1, seg.y + 1));
+                    let label = if pct == 0 {
+                        "Mute".to_string()
+                    } else {
+                        format!("{pct} %")
+                    };
+                    let tw = te.measure(fonts.semi, size::SMALL * scale, &label);
+                    assert!(
+                        tw <= seg.w as f32,
+                        "volume label {label:?} width {tw} exceeds {} at panel_w={panel_w}, scale={scale}",
+                        seg.w
+                    );
+                }
+            }
+        }
+
+        let mut off = sample_panel(0, false);
+        off.tab_mut(1).unwrap().sound = false;
+        let mut px = vec![0u32; 1320 * 900];
+        off.paint(&mut Canvas::new(&mut px, 1320, 900), &mut te, &fonts);
+        assert!(
+            !off.hits
+                .iter()
+                .any(|(_, h)| matches!(h, Hit::TabVolume(..)))
+        );
+
+        m.remove_tab_volume(1);
+        assert_eq!(m.tab_volume(1), 100);
     }
 }
