@@ -3900,10 +3900,6 @@ fn text_key(s: &str) -> Option<Key> {
     })
 }
 
-// Kept referenced so `known_hosts::lookup` (outside this worker's owned files)
-// stays free of dead-code warnings until Wave 3 cleanup.
-const _: fn(&str, u16) -> Option<String> = crate::known_hosts::lookup;
-
 /// Evaluates an RDP server certificate against optional Windows Root CA trust
 /// and fail-closed `known_hosts.json` TOFU verification.
 #[allow(clippy::too_many_arguments)]

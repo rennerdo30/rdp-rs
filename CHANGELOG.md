@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Client-side Smart Sizing and 1:1 scrollbars.** Scale-to-fit (`SmartSize`) and 1:1 scrollable viewport (`Actual`) modes with mapped pointer coordinates, alongside the Display panel hint wrap fix (RDP-103, RDP-35).
+- **Standard `.rdp` files.** Open `.rdp` files directly from the command line (`remora file.rdp`), drag-and-drop onto the app or import via **Import…**, and export saved connections as `.rdp` files without secrets (RDP-104).
+- **WASAPI audio, microphone, live session volume, and AAC audio in MP4 recordings.** Low-latency WASAPI playback and microphone capture, live session **Volume** selector (`Mute`..`100 %`), and optional AAC audio track plus recording folder and frame rate settings in Settings (RDP-105).
+- **Enterprise connections & session tools.** Separate RD Gateway user and password, `/admin` console session, alternate shell and working directory (GUI and CLI), encrypted SSH jump-host key passphrase prompt, Duplicate connection, `Ctrl+Alt+End`, Screenshot copy/save, and Detach/Re-attach session window (RDP-106).
+- **Hardened security, transport & certificate management.** RFC 5929 EPA channel bindings, constant-time MAC verification, zeroized secrets with redacted `Debug`, multi-address DNS fallback, bounded reader channel, fail-closed race-safe `known_hosts.json`, Settings **Trusted hosts** manager, optional Windows root trust store verification, and removal of UI-thread `.unwrap()` panics in `app.rs` (RDP-99, RDP-100, RDP-101).
+- **RD Gateway RPC over HTTP channel recycling.** MS-RPCH IN/OUT channel recycling past the 1 GiB limit while pinning the gateway TLS certificate (RDP-108).
+- **Cross-platform client build, UI modularization, and host codec foundations.** Non-Windows `remora-client` compilation with CI coverage, modularized UI code, and server-side Planar RLE bitmap, pointer, Display Control, clipboard, and `host.toml` building blocks (RDP-93, RDP-98, RDP-102, RDP-107).
+
 ## 0.1.0-beta.15
 
 - **Caps Lock no longer gets stuck on.** Tabbing back into a session no longer turns the remote Caps Lock on, and Caps Lock (on a Japanese keyboard the 英数 key) switches it on and off each time. When a session connects or gets the keyboard back, the remote Caps, Num and Scroll Lock are set to this PC's. With **Automatic** or **Translate** typing, this PC's Caps Lock already decides the case, so the remote one stays off (RDP-91).
