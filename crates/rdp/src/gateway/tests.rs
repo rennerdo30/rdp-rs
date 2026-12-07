@@ -374,6 +374,13 @@ fn debug_output_hides_the_password() {
 }
 
 #[test]
+fn gateway_config_zeroize_clears_password() {
+    let mut gw = GatewayConfig::new("gw.test", "alice", "hunter2-secret");
+    gw.zeroize_secrets();
+    assert!(gw.password.is_empty());
+}
+
+#[test]
 fn tls_upgrade_sends_rfc5929_channel_bindings() {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["gw.test".into()])

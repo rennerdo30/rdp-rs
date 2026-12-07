@@ -251,6 +251,68 @@ impl Config {
             multitransport: false,
         }
     }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        if let Some(a) = &mut self.assistance
+            && let Some(p) = &mut a.password
+        {
+            p.zeroize();
+        }
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Passwords and callbacks never leak through debug output.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &"<redacted>")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("client_name", &self.client_name)
+            .field("keyboard", &self.keyboard)
+            .field("scale", &self.scale)
+            .field("timeout", &self.timeout)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("color_depth", &self.color_depth)
+            .field("connection_type", &self.connection_type)
+            .field("experience", &self.experience)
+            .field(
+                "verify_certificate",
+                &self.verify_certificate.as_ref().map(|_| "<fn>"),
+            )
+            .field("gateway", &self.gateway)
+            .field("connector", &self.connector.as_ref().map(|c| &c.label))
+            .field("compression", &self.compression)
+            .field("graphics", &self.graphics)
+            .field("h264", &self.h264.as_ref().map(|_| "<factory>"))
+            .field("video", &self.video)
+            .field("monitors", &self.monitors)
+            .field("auth", &self.auth.as_ref().map(|_| "<factory>"))
+            .field("redirection", &self.redirection)
+            .field("redirects", &self.redirects)
+            .field("remote_app", &self.remote_app)
+            .field("surface_commands", &self.surface_commands)
+            .field("license_store", &self.license_store)
+            .field("drawing_orders", &self.drawing_orders)
+            .field("bitmap_cache_dir", &self.bitmap_cache_dir)
+            .field("progress", &self.progress.as_ref().map(|_| "<fn>"))
+            .field("legacy_security", &self.legacy_security)
+            .field("assistance", &self.assistance.as_ref().map(|_| "<redacted>"))
+            .field("multitransport", &self.multitransport)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use zeroize::Zeroizing;
+
 use crate::crypto::{random, sha256};
 use crate::cursor::utf16le;
 use crate::der::{self, DerReader, ctx, integer, octet, seq};
@@ -110,13 +112,19 @@ fn read_request(f: &mut Framer, deadline: Instant) -> Result<TsRequest> {
     Ok(req)
 }
 
-fn ts_credentials(domain: &str, user: &str, password: &str) -> Vec<u8> {
-    let mut pw = ctx(0, &octet(&utf16le(domain)));
-    pw.extend(ctx(1, &octet(&utf16le(user))));
-    pw.extend(ctx(2, &octet(&utf16le(password))));
-    let mut c = ctx(0, &integer(1)); // credType 1 = password
-    c.extend(ctx(1, &octet(&seq(&pw))));
-    seq(&c)
+fn ts_credentials(domain: &str, user: &str, password: &str) -> Zeroizing<Vec<u8>> {
+    let dom_le = utf16le(domain);
+    let user_le = utf16le(user);
+    let pw_le = Zeroizing::new(utf16le(password));
+    let pw_tlv = Zeroizing::new(octet(&pw_le));
+    let mut pw = Zeroizing::new(ctx(0, &octet(&dom_le)));
+    pw.extend(ctx(1, &octet(&user_le)));
+    pw.extend(ctx(2, &pw_tlv));
+    let pw_seq = Zeroizing::new(seq(&pw));
+    let pw_cred = Zeroizing::new(octet(&pw_seq));
+    let mut c = Zeroizing::new(ctx(0, &integer(1))); // credType 1 = password
+    c.extend(ctx(1, &pw_cred));
+    Zeroizing::new(seq(&c))
 }
 
 /// The result of one [`AuthPackage::step`].
@@ -142,7 +150,7 @@ pub trait AuthPackage: Send {
 }
 
 /// What a package factory gets to build the package for one connection.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AuthParams<'a> {
     /// The server host name (the Kerberos service is `TERMSRV/<host>`).
     pub host: &'a str,
@@ -150,6 +158,18 @@ pub struct AuthParams<'a> {
     pub domain: &'a str,
     pub password: &'a str,
     pub workstation: &'a str,
+}
+
+impl std::fmt::Debug for AuthParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthParams")
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("domain", &self.domain)
+            .field("password", &"<redacted>")
+            .field("workstation", &self.workstation)
+            .finish()
+    }
 }
 
 /// Builds the security package for a connection; see [`crate::Config::auth`].
@@ -327,9 +347,10 @@ pub fn authenticate_with(
         return proto("CredSSP server public key binding mismatch (possible man in the middle)");
     }
 
+    let creds_plain = ts_credentials(params.domain, params.user, params.password);
     let creds = TsRequest {
         version: CLIENT_VERSION,
-        auth_info: Some(pkg.wrap(&ts_credentials(params.domain, params.user, params.password))?),
+        auth_info: Some(pkg.wrap(&creds_plain)?),
         ..Default::default()
     };
     f.write(&creds.encode())?;

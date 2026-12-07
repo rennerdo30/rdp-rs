@@ -87,6 +87,17 @@ impl GatewayConfig {
             transport: GatewayTransport::Auto,
         }
     }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
+impl Drop for GatewayConfig {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 /// The password never appears in debug output.

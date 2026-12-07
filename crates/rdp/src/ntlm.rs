@@ -1,6 +1,8 @@
 //! NTLMv2 client (MS-NLMP), connection-oriented with extended session security,
 //! key exchange, MIC and sealing as CredSSP requires.
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::crypto::{Rc4, hmac_md5, md4, md5, random, rc4_once};
 use crate::cursor::{Put, Reader, utf16le};
 use crate::error::{Error, Result, proto};
@@ -41,8 +43,10 @@ const AV_CHANNEL_BINDINGS: u16 = 10;
 const AV_FLAG_MIC_PRESENT: u32 = 0x2;
 
 pub fn ntowf_v2(password: &str, user: &str, domain: &str) -> [u8; 16] {
-    let nt_hash = md4(&utf16le(password));
-    hmac_md5(&nt_hash, &utf16le(&(user.to_uppercase() + domain)))
+    let pw_le = Zeroizing::new(utf16le(password));
+    let nt_hash = Zeroizing::new(md4(&pw_le));
+    let identity = Zeroizing::new(utf16le(&(user.to_uppercase() + domain)));
+    hmac_md5(&*nt_hash, &identity)
 }
 
 pub struct V2Responses {
@@ -156,6 +160,23 @@ struct Session {
     server_seq: u32,
 }
 
+impl Session {
+    fn zeroize_secrets(&mut self) {
+        self.client_sign.zeroize();
+        self.server_sign.zeroize();
+        self.client_seal = Rc4::new(&[0]);
+        self.server_seal = Rc4::new(&[0]);
+        std::hint::black_box(&mut self.client_seal);
+        std::hint::black_box(&mut self.server_seal);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 pub struct Ntlm {
     user: String,
     domain: String,
@@ -210,6 +231,11 @@ impl Ntlm {
     /// Sets an explicit 16-byte `MsvAvChannelBindings` digest (MS-NLMP §2.2.2.1).
     pub fn set_channel_bindings(&mut self, bindings: [u8; 16]) {
         self.channel_bindings = Some(bindings);
+    }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        self.password.zeroize();
+        self.session = None;
     }
 
     /// NEGOTIATE_MESSAGE (MS-NLMP 2.2.1.1).
@@ -270,9 +296,9 @@ impl Ntlm {
         }
         let target_info = write_av_pairs(&pairs);
 
-        let key = ntowf_v2(&self.password, &self.user, &self.domain);
+        let key = Zeroizing::new(ntowf_v2(&self.password, &self.user, &self.domain));
         let client_challenge: [u8; 8] = random();
-        let v2 = compute_v2(
+        let mut v2 = compute_v2(
             &key,
             &server_challenge,
             &client_challenge,
@@ -281,13 +307,15 @@ impl Ntlm {
             timestamp.is_some(),
         );
 
-        let key_exchange_key = v2.session_base_key;
+        let key_exchange_key = Zeroizing::new(v2.session_base_key);
+        v2.session_base_key.zeroize();
         let key_exch = flags & NEGOTIATE_KEY_EXCH != 0;
         let (exported, encrypted_key) = if key_exch {
-            let exported: [u8; 16] = random();
-            (exported, rc4_once(&key_exchange_key, &exported))
+            let exported = Zeroizing::new(random::<16>());
+            let enc = rc4_once(&*key_exchange_key, &*exported);
+            (exported, enc)
         } else {
-            (key_exchange_key, Vec::new())
+            (Zeroizing::new(*key_exchange_key), Vec::new())
         };
 
         let domain = utf16le(&self.domain);
@@ -319,22 +347,23 @@ impl Ntlm {
             msg.put_bytes(f);
         }
         let mic = hmac_md5(
-            &exported,
+            &*exported,
             &[&self.negotiate_msg[..], challenge, &msg].concat(),
         );
         msg[72..88].copy_from_slice(&mic);
 
-        let derive = |magic: &[u8]| md5(&[&exported[..], magic].concat());
+        let derive = |magic: &[u8]| {
+            let buf = Zeroizing::new([&exported[..], magic].concat());
+            Zeroizing::new(md5(&buf))
+        };
+        let client_seal_key = derive(b"session key to client-to-server sealing key magic constant\0");
+        let server_seal_key = derive(b"session key to server-to-client sealing key magic constant\0");
         self.session = Some(Session {
             key_exch,
-            client_sign: derive(b"session key to client-to-server signing key magic constant\0"),
-            server_sign: derive(b"session key to server-to-client signing key magic constant\0"),
-            client_seal: Rc4::new(&derive(
-                b"session key to client-to-server sealing key magic constant\0",
-            )),
-            server_seal: Rc4::new(&derive(
-                b"session key to server-to-client sealing key magic constant\0",
-            )),
+            client_sign: *derive(b"session key to client-to-server signing key magic constant\0"),
+            server_sign: *derive(b"session key to server-to-client signing key magic constant\0"),
+            client_seal: Rc4::new(&*client_seal_key),
+            server_seal: Rc4::new(&*server_seal_key),
             client_seq: 0,
             server_seq: 0,
         });
@@ -461,6 +490,12 @@ impl Ntlm {
         }
         s.server_seq = s.server_seq.wrapping_add(1);
         Ok(plain)
+    }
+}
+
+impl Drop for Ntlm {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -820,5 +855,18 @@ mod tests {
             s.unwrap_pdu(&mut pdu, Some(8..24), 0..32, &sig),
             Err(Error::Auth(_))
         ));
+    }
+
+    #[test]
+    fn ntlm_zeroize_clears_password_and_session_keys() {
+        let mut n = Ntlm::new("u", "DOM", "super-secret-ntlm", "WS");
+        n.session = Some(session_with(&[0xAB; 16], &[0xCD; 16]));
+        let s = n.session.as_mut().unwrap();
+        s.zeroize_secrets();
+        assert_eq!(s.client_sign, [0u8; 16]);
+        assert_eq!(s.server_sign, [0u8; 16]);
+        n.zeroize_secrets();
+        assert!(n.password.is_empty());
+        assert!(n.session.is_none());
     }
 }

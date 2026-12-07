@@ -417,3 +417,12 @@ fn empty_server_public_key_is_rejected_without_panic() {
     handle.join().unwrap();
     assert!(matches!(res, Err(Error::Protocol(_))));
 }
+
+#[test]
+fn auth_params_debug_redacts_password() {
+    let p = params();
+    let dbg = format!("{p:?}");
+    assert!(dbg.contains("alice") && dbg.contains("server.example"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("secret"), "{dbg}");
+}
