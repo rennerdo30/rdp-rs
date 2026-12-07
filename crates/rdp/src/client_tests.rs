@@ -201,6 +201,49 @@ fn config_defaults_to_a_fresh_logon() {
     assert_eq!(cfg.compression, Compression::Off);
 }
 
+#[test]
+fn config_debug_redacts_passwords() {
+    let mut cfg = Config::new("rdp.example", "alice", "super-secret-rdp");
+    cfg.gateway = Some(crate::GatewayConfig::new(
+        "gw.example",
+        "alice",
+        "super-secret-gw",
+    ));
+    cfg.assistance = Some(crate::AssistanceLogon {
+        auth_id: "id".into(),
+        password: Some("super-secret-ra".into()),
+        preconnection_id: None,
+        key_hash: None,
+        key_hash2: None,
+    });
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("rdp.example") && dbg.contains("alice"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-rdp"), "{dbg}");
+    assert!(!dbg.contains("super-secret-gw"), "{dbg}");
+    assert!(!dbg.contains("super-secret-ra"), "{dbg}");
+}
+
+#[test]
+fn config_zeroize_clears_passwords() {
+    let mut cfg = Config::new("rdp.example", "alice", "super-secret-rdp");
+    cfg.assistance = Some(crate::AssistanceLogon {
+        auth_id: "id".into(),
+        password: Some("super-secret-ra".into()),
+        preconnection_id: None,
+        key_hash: None,
+        key_hash2: None,
+    });
+    cfg.zeroize_secrets();
+    assert!(cfg.password.is_empty());
+    assert!(
+        cfg.assistance
+            .as_ref()
+            .and_then(|a| a.password.as_ref())
+            .is_none_or(String::is_empty)
+    );
+}
+
 /// A slow-path Set Error Info PDU whose payload is bulk-compressed
 /// (TS_SHAREDATAHEADER compressedType = PACKET_COMPRESSED | 64K).
 #[test]
@@ -1252,4 +1295,13 @@ fn a_connector_and_a_gateway_are_refused_together() {
         .unwrap();
     assert!(e.to_string().contains("cannot be combined"), "{e}");
     assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn open_honors_expired_deadline() {
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = Config::new("127.0.0.1", "u", "p");
+    cfg.port = live.local_addr().unwrap().port();
+    let res = open(&cfg, Instant::now() - Duration::from_millis(1));
+    assert!(matches!(res, Err(Error::Timeout)));
 }

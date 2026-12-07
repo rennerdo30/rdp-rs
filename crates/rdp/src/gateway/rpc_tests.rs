@@ -541,3 +541,101 @@ fn forced_http_reports_the_missing_transport() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn rpc_tls_http_auth_sends_rfc5929_channel_bindings() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let cert_der = cert.der().to_vec();
+    let cert_hash = crate::crypto::sha256(&cert_der);
+    let mut cb_struct = vec![0u8; 16];
+    let app = [b"tls-server-end-point:".as_slice(), &cert_hash].concat();
+    cb_struct.extend_from_slice(&(app.len() as u32).to_le_bytes());
+    cb_struct.extend_from_slice(&app);
+    let want_cb = crate::crypto::md5(&cb_struct);
+
+    let tls_cfg =
+        crate::server::transport::tls_config(cert_der.clone(), key.serialize_der()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (out_sock, _) = listener.accept().unwrap();
+        let (in_sock, _) = listener.accept().unwrap();
+        out_sock
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        in_sock
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // Complete OUT then IN TLS handshakes in the same order rpc::setup runs them.
+        let mut tls_out = rustls::ServerConnection::new(tls_cfg.clone()).unwrap();
+        let mut out_raw = out_sock;
+        while tls_out.is_handshaking() {
+            tls_out.complete_io(&mut out_raw).unwrap();
+        }
+        let mut tls_in = rustls::ServerConnection::new(tls_cfg).unwrap();
+        let mut in_raw = in_sock;
+        while tls_in.is_handshaking() {
+            tls_in.complete_io(&mut in_raw).unwrap();
+        }
+
+        let mut out = rustls::StreamOwned::new(tls_out, out_raw);
+        let mut inn = rustls::StreamOwned::new(tls_in, in_raw);
+        let read_auth3 = |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                          buf: &mut Vec<u8>,
+                          method: &str| {
+            let read_head =
+                |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                 buf: &mut Vec<u8>| {
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            return String::from_utf8(buf.drain(..end + 4).collect()).unwrap();
+                        }
+                        let n = stream.read(&mut tmp).unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                };
+            let h1 = read_head(stream, buf);
+            assert!(h1.starts_with(method), "{h1}");
+            ntlm_message(&h1, 1);
+            let ch = ws::base64_encode(&ntlm_challenge());
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {ch}\r\n\
+                             Content-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let h3 = read_head(stream, buf);
+            let token = header(&h3, "Authorization").strip_prefix("NTLM ").unwrap();
+            let msg = ws::base64_decode(token).unwrap();
+            assert_eq!(msg[8], 3);
+            Ntlm::extract_channel_bindings(&msg).expect("channel bindings in RPC HTTP Type 3")
+        };
+
+        let mut out_buf = Vec::new();
+        let mut in_buf = Vec::new();
+        let cb_out = read_auth3(&mut out, &mut out_buf, "RPC_OUT_DATA");
+        let cb_in = read_auth3(&mut inn, &mut in_buf, "RPC_IN_DATA");
+        out.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        (cb_out, cb_in)
+    });
+
+    let out = TcpStream::connect(addr).unwrap();
+    let inn = TcpStream::connect(addr).unwrap();
+    let gw = config(GatewayTransport::Rpc);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let res = rpc::open(out, inn, &gw, true, &target(), deadline, None, None);
+    assert!(res.is_err());
+    let (cb_out, cb_in) = server.join().unwrap();
+    assert_eq!(cb_out, want_cb);
+    assert_eq!(cb_in, want_cb);
+}

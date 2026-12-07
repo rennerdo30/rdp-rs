@@ -12,9 +12,9 @@
 //! tunnel ([`crate::gateway`]) that carries them in HTTP_DATA_PACKETs.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -57,11 +57,16 @@ impl ByteStream for TcpStream {
     }
 }
 
+/// Maximum queued unread socket chunks (`64 * 64 KiB` ≈ 4 MiB backpressure cap).
+const READER_QUEUE_CAP: usize = 64;
+
 /// Bytes from the socket, read on a thread of their own.
 struct Reader {
     rx: Receiver<Incoming>,
     /// Received bytes not yet consumed (by TLS, which takes them in pieces).
     pending: Vec<u8>,
+    /// Read cursor into `pending`.
+    pending_off: usize,
     closed: bool,
     /// Bytes received from the socket so far.
     received: u64,
@@ -69,7 +74,7 @@ struct Reader {
 
 impl Reader {
     fn spawn(sock: Box<dyn Read + Send>) -> Reader {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(READER_QUEUE_CAP);
         std::thread::Builder::new()
             .name("rdp-socket-read".into())
             .spawn(move || {
@@ -92,14 +97,40 @@ impl Reader {
         Reader {
             rx,
             pending: Vec::new(),
+            pending_off: 0,
             closed: false,
             received: 0,
         }
     }
 
+    fn unconsumed(&self) -> &[u8] {
+        &self.pending[self.pending_off..]
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_off < self.pending.len()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pending_off += n;
+        if self.pending_off >= self.pending.len() {
+            self.pending.clear();
+            self.pending_off = 0;
+        }
+    }
+
+    fn take_pending_into(&mut self, dst: &mut Vec<u8>) -> usize {
+        let rest = &self.pending[self.pending_off..];
+        let n = rest.len();
+        dst.extend_from_slice(rest);
+        self.pending.clear();
+        self.pending_off = 0;
+        n
+    }
+
     /// Waits up to `wait` for bytes in `pending`. Ok(false): nothing came.
     fn fill(&mut self, wait: Duration) -> Result<bool> {
-        if !self.pending.is_empty() {
+        if self.has_pending() {
             return Ok(true);
         }
         if self.closed {
@@ -113,6 +144,7 @@ impl Reader {
         match msg {
             Incoming::Data(d) => {
                 self.pending = d;
+                self.pending_off = 0;
                 // Take whatever else already arrived in the same go.
                 while let Ok(Incoming::Data(more)) = self.rx.try_recv() {
                     self.pending.extend_from_slice(&more);
@@ -137,9 +169,9 @@ impl Reader {
 
     /// Feeds pending bytes to TLS (it may take only part of them).
     fn feed(&mut self, conn: &mut ClientConnection) -> Result<()> {
-        let mut rd = &self.pending[..];
+        let mut rd = self.unconsumed();
         let n = conn.read_tls(&mut rd)?;
-        self.pending.drain(..n);
+        self.consume(n);
         conn.process_new_packets()?;
         Ok(())
     }
@@ -237,9 +269,7 @@ impl Framer {
             if !self.reader.fill(self.wait)? {
                 return Ok(0);
             }
-            let n = self.reader.pending.len();
-            self.buf.append(&mut self.reader.pending);
-            return Ok(n);
+            return Ok(self.reader.take_pending_into(&mut self.buf));
         };
         let mut tmp = [0u8; 16 * 1024];
         loop {
@@ -314,7 +344,7 @@ impl Framer {
 
     /// Upgrades the TCP stream to TLS and returns the server's end-entity certificate (DER).
     pub fn upgrade_tls(&mut self, host: &str, deadline: Instant) -> Result<Vec<u8>> {
-        if !self.buf.is_empty() || !self.reader.pending.is_empty() {
+        if !self.buf.is_empty() || self.reader.has_pending() {
             return proto("unexpected data before TLS handshake");
         }
         if self.tls.is_some() {
@@ -350,6 +380,40 @@ impl Framer {
             .ok_or_else(|| Error::Protocol("server sent no certificate".into()))?;
         self.tls = Some(Box::new(conn));
         Ok(cert)
+    }
+}
+
+/// Connects to the first reachable address in `addrs` within `deadline`.
+pub(crate) fn connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream> {
+    if addrs.is_empty() {
+        return proto("no addresses to connect to");
+    }
+    let mut last: Option<io::Error> = None;
+    for (i, addr) in addrs.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let remaining = (addrs.len() - i) as u32;
+        let slice = left / remaining;
+        let budget = if slice.is_zero() { left } else { slice };
+        match TcpStream::connect_timeout(addr, budget) {
+            Ok(sock) => {
+                sock.set_nodelay(true)?;
+                return Ok(sock);
+            }
+            Err(e) => {
+                crate::trace!("cannot reach {addr}: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    match last {
+        Some(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+            Err(Error::Timeout)
+        }
+        Some(e) => Err(e.into()),
+        None => proto("no addresses to connect to"),
     }
 }
 
@@ -436,5 +500,135 @@ impl ServerCertVerifier for AcceptAnyCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingReader {
+        reads: Arc<AtomicUsize>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            buf[0] = 0xAA;
+            Ok(1)
+        }
+    }
+
+    impl Drop for CountingReader {
+        fn drop(&mut self) {
+            self.exited.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn reader_channel_applies_backpressure() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicBool::new(false));
+        let mut reader = Reader::spawn(Box::new(CountingReader {
+            reads: reads.clone(),
+            exited: exited.clone(),
+        }));
+
+        std::thread::sleep(Duration::from_millis(40));
+        let before = reads.load(Ordering::Acquire);
+        assert!(
+            before <= READER_QUEUE_CAP + 1,
+            "unbounded reader raced to {before} reads (cap {READER_QUEUE_CAP})"
+        );
+
+        // Draining via fill lets the reader resume producing chunks.
+        assert!(reader.fill(Duration::from_millis(200)).unwrap());
+        let mut sink = Vec::new();
+        reader.take_pending_into(&mut sink);
+        assert!(!sink.is_empty());
+        std::thread::sleep(Duration::from_millis(20));
+        let after = reads.load(Ordering::Acquire);
+        assert!(
+            after > before,
+            "reader did not resume ({after} <= {before})"
+        );
+
+        // Dropping Reader unblocks the reader thread cleanly.
+        drop(reader);
+        for _ in 0..100 {
+            if exited.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("reader thread did not exit after Reader drop");
+    }
+
+    #[test]
+    fn reader_cursor_consumes_without_shifting_and_resets() {
+        let (_tx, rx) = sync_channel(1);
+        let mut reader = Reader {
+            rx,
+            pending: b"abcdef".to_vec(),
+            pending_off: 0,
+            closed: false,
+            received: 6,
+        };
+        assert!(reader.has_pending());
+        assert_eq!(reader.unconsumed(), b"abcdef");
+
+        reader.consume(2);
+        assert_eq!(reader.pending_off, 2);
+        assert_eq!(reader.pending.len(), 6);
+        assert_eq!(reader.unconsumed(), b"cdef");
+        assert!(reader.has_pending());
+
+        let mut dst = b"01".to_vec();
+        assert_eq!(reader.take_pending_into(&mut dst), 4);
+        assert_eq!(dst, b"01cdef");
+        assert!(!reader.has_pending());
+        assert!(reader.pending.is_empty());
+        assert_eq!(reader.pending_off, 0);
+
+        reader.pending = b"xy".to_vec();
+        reader.consume(2);
+        assert!(!reader.has_pending());
+        assert!(reader.pending.is_empty());
+        assert_eq!(reader.pending_off, 0);
+    }
+
+    #[test]
+    fn connect_addrs_falls_back_from_closed_to_live_socket() {
+        let closed_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept = std::thread::spawn(move || live_listener.accept().is_ok());
+
+        let sock = connect_addrs(
+            &[closed_addr, live_addr],
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("should fall back to live second address");
+        assert_eq!(sock.peer_addr().unwrap(), live_addr);
+        assert!(accept.join().unwrap());
+    }
+
+    #[test]
+    fn connect_addrs_honors_expired_deadline() {
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let res = connect_addrs(&[live_addr], Instant::now() - Duration::from_millis(1));
+        assert!(matches!(res, Err(Error::Timeout)));
+    }
+
+    #[test]
+    fn connect_addrs_rejects_empty_list() {
+        let res = connect_addrs(&[], Instant::now() + Duration::from_secs(5));
+        assert!(matches!(res, Err(Error::Protocol(_))));
     }
 }

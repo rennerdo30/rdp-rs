@@ -1,6 +1,6 @@
 //! Connection sequence (MS-RDPBCGR 1.3.1.1) and the session loop.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 use crate::autodetect::{AutoDetect, NetworkCharacteristics};
@@ -250,6 +250,71 @@ impl Config {
             assistance: None,
             multitransport: false,
         }
+    }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        if let Some(a) = &mut self.assistance
+            && let Some(p) = &mut a.password
+        {
+            p.zeroize();
+        }
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Passwords and callbacks never leak through debug output.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &"<redacted>")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("client_name", &self.client_name)
+            .field("keyboard", &self.keyboard)
+            .field("scale", &self.scale)
+            .field("timeout", &self.timeout)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("color_depth", &self.color_depth)
+            .field("connection_type", &self.connection_type)
+            .field("experience", &self.experience)
+            .field(
+                "verify_certificate",
+                &self.verify_certificate.as_ref().map(|_| "<fn>"),
+            )
+            .field("gateway", &self.gateway)
+            .field("connector", &self.connector.as_ref().map(|c| &c.label))
+            .field("compression", &self.compression)
+            .field("graphics", &self.graphics)
+            .field("h264", &self.h264.as_ref().map(|_| "<factory>"))
+            .field("video", &self.video)
+            .field("monitors", &self.monitors)
+            .field("auth", &self.auth.as_ref().map(|_| "<factory>"))
+            .field("redirection", &self.redirection)
+            .field("redirects", &self.redirects)
+            .field("remote_app", &self.remote_app)
+            .field("surface_commands", &self.surface_commands)
+            .field("license_store", &self.license_store)
+            .field("drawing_orders", &self.drawing_orders)
+            .field("bitmap_cache_dir", &self.bitmap_cache_dir)
+            .field("progress", &self.progress.as_ref().map(|_| "<fn>"))
+            .field("legacy_security", &self.legacy_security)
+            .field(
+                "assistance",
+                &self.assistance.as_ref().map(|_| "<redacted>"),
+            )
+            .field("multitransport", &self.multitransport)
+            .finish()
     }
 }
 
@@ -561,23 +626,28 @@ fn open(cfg: &Config, deadline: Instant) -> Result<(Framer, Option<[u8; 32]>, St
     }
     let mut last = None;
     for host in hosts {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         report(progress, ConnectStep::Resolving);
-        let attempt = (host.as_str(), cfg.port)
-            .to_socket_addrs()
-            .map_err(Error::from)
-            .and_then(|mut a| {
-                a.next()
-                    .ok_or_else(|| Error::Protocol(format!("cannot resolve {host}")))
-            })
-            .and_then(|addr| {
-                report(progress, ConnectStep::Tcp);
-                Ok(TcpStream::connect_timeout(&addr, cfg.timeout)?)
-            });
-        match attempt {
-            Ok(sock) => {
-                sock.set_nodelay(true)?;
-                return Ok((Framer::new(sock), None, host));
+        let addrs: Vec<std::net::SocketAddr> = match (host.as_str(), cfg.port).to_socket_addrs() {
+            Ok(a) => a.collect(),
+            Err(e) => {
+                trace!("cannot reach {host}:{}: {e}", cfg.port);
+                last = Some(e.into());
+                continue;
             }
+        };
+        if addrs.is_empty() {
+            let e = Error::Protocol(format!("cannot resolve {host}"));
+            trace!("cannot reach {host}:{}: {e}", cfg.port);
+            last = Some(e);
+            continue;
+        }
+        report(progress, ConnectStep::Tcp);
+        match crate::transport::connect_addrs(&addrs, deadline) {
+            Ok(sock) => return Ok((Framer::new(sock), None, host)),
+            Err(Error::Timeout) => return Err(Error::Timeout),
             Err(e) => {
                 trace!("cannot reach {host}:{}: {e}", cfg.port);
                 last = Some(e);
@@ -1038,7 +1108,14 @@ impl Client {
                 password: &cfg.password,
                 workstation: &cfg.client_name,
             };
-            credssp::authenticate(&mut f, &public_key, &params, cfg.auth.as_ref(), deadline)?;
+            credssp::authenticate_with_cert(
+                &mut f,
+                &public_key,
+                Some(&cert),
+                &params,
+                cfg.auth.as_ref(),
+                deadline,
+            )?;
             if protocol == x224::PROTOCOL_HYBRID_EX {
                 let result = f.read_exact(4, deadline)?;
                 let code = u32::from_le_bytes(result[..4].try_into().unwrap());

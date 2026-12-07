@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use zeroize::Zeroizing;
+
 use crate::crypto::{random, sha256};
 use crate::cursor::utf16le;
 use crate::der::{self, DerReader, ctx, integer, octet, seq};
@@ -110,13 +112,19 @@ fn read_request(f: &mut Framer, deadline: Instant) -> Result<TsRequest> {
     Ok(req)
 }
 
-fn ts_credentials(domain: &str, user: &str, password: &str) -> Vec<u8> {
-    let mut pw = ctx(0, &octet(&utf16le(domain)));
-    pw.extend(ctx(1, &octet(&utf16le(user))));
-    pw.extend(ctx(2, &octet(&utf16le(password))));
-    let mut c = ctx(0, &integer(1)); // credType 1 = password
-    c.extend(ctx(1, &octet(&seq(&pw))));
-    seq(&c)
+fn ts_credentials(domain: &str, user: &str, password: &str) -> Zeroizing<Vec<u8>> {
+    let dom_le = utf16le(domain);
+    let user_le = utf16le(user);
+    let pw_le = Zeroizing::new(utf16le(password));
+    let pw_tlv = Zeroizing::new(octet(&pw_le));
+    let mut pw = Zeroizing::new(ctx(0, &octet(&dom_le)));
+    pw.extend(ctx(1, &octet(&user_le)));
+    pw.extend(ctx(2, &pw_tlv));
+    let pw_seq = Zeroizing::new(seq(&pw));
+    let pw_cred = Zeroizing::new(octet(&pw_seq));
+    let mut c = Zeroizing::new(ctx(0, &integer(1))); // credType 1 = password
+    c.extend(ctx(1, &pw_cred));
+    Zeroizing::new(seq(&c))
 }
 
 /// The result of one [`AuthPackage::step`].
@@ -142,7 +150,7 @@ pub trait AuthPackage: Send {
 }
 
 /// What a package factory gets to build the package for one connection.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AuthParams<'a> {
     /// The server host name (the Kerberos service is `TERMSRV/<host>`).
     pub host: &'a str,
@@ -150,6 +158,18 @@ pub struct AuthParams<'a> {
     pub domain: &'a str,
     pub password: &'a str,
     pub workstation: &'a str,
+}
+
+impl std::fmt::Debug for AuthParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthParams")
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("domain", &self.domain)
+            .field("password", &"<redacted>")
+            .field("workstation", &self.workstation)
+            .finish()
+    }
 }
 
 /// Builds the security package for a connection; see [`crate::Config::auth`].
@@ -168,6 +188,13 @@ impl NtlmPackage {
             ntlm: Ntlm::new(p.user, p.domain, p.password, p.workstation),
             round: 0,
         }
+    }
+
+    /// Binds NTLM authentication to the server's TLS certificate
+    /// (`tls-server-end-point`, RFC 5929 §4.1).
+    pub fn with_tls_certificate(mut self, cert_der: &[u8]) -> Self {
+        self.ntlm = self.ntlm.with_tls_certificate(cert_der);
+        self
     }
 }
 
@@ -208,9 +235,29 @@ pub fn authenticate(
     factory: Option<&AuthFactory>,
     deadline: Instant,
 ) -> Result<()> {
+    authenticate_with_cert(f, server_public_key, None, params, factory, deadline)
+}
+
+/// Like [`authenticate`], binding the built-in NTLM package to the server's
+/// TLS certificate (`tls-server-end-point`, RFC 5929 §4.1) when `server_cert_der`
+/// is supplied.
+pub fn authenticate_with_cert(
+    f: &mut Framer,
+    server_public_key: &[u8],
+    server_cert_der: Option<&[u8]>,
+    params: &AuthParams<'_>,
+    factory: Option<&AuthFactory>,
+    deadline: Instant,
+) -> Result<()> {
     let mut pkg: Box<dyn AuthPackage> = match factory {
         Some(make) => make(params)?,
-        None => Box::new(NtlmPackage::new(params)),
+        None => {
+            let mut ntlm = NtlmPackage::new(params);
+            if let Some(cert) = server_cert_der {
+                ntlm = ntlm.with_tls_certificate(cert);
+            }
+            Box::new(ntlm)
+        }
     };
     authenticate_with(f, server_public_key, pkg.as_mut(), params, deadline)
 }
@@ -223,6 +270,9 @@ pub fn authenticate_with(
     params: &AuthParams<'_>,
     deadline: Instant,
 ) -> Result<()> {
+    if server_public_key.is_empty() {
+        return proto("CredSSP: empty server public key");
+    }
     // Step 2: negoTokens until the package's context is established. Until
     // the server has answered, assume it speaks our version: a package that
     // is done in one step (no mutual authentication) sends pubKeyAuth at once.
@@ -284,16 +334,23 @@ pub fn authenticate_with(
         sha256(&[SERVER_CLIENT_MAGIC, &nonce, server_public_key].concat()).to_vec()
     } else {
         let mut k = server_public_key.to_vec();
-        k[0] = k[0].wrapping_add(1);
+        let Some(first) = k.first_mut() else {
+            return proto("CredSSP: empty server public key");
+        };
+        *first = first.wrapping_add(1);
         k
     };
-    if plain != expected {
+    // ring 0.17 deprecated `constant_time::verify_slices_are_equal` without a replacement in `ring`.
+    #[allow(deprecated)]
+    let equal = ring::constant_time::verify_slices_are_equal(&plain, &expected).is_ok();
+    if !equal {
         return proto("CredSSP server public key binding mismatch (possible man in the middle)");
     }
 
+    let creds_plain = ts_credentials(params.domain, params.user, params.password);
     let creds = TsRequest {
         version: CLIENT_VERSION,
-        auth_info: Some(pkg.wrap(&ts_credentials(params.domain, params.user, params.password))?),
+        auth_info: Some(pkg.wrap(&creds_plain)?),
         ..Default::default()
     };
     f.write(&creds.encode())?;
