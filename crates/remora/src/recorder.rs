@@ -1,24 +1,41 @@
-//! Session recording: the session's picture as an MP4 file (H.264 video),
-//! written with Media Foundation's sink writer, the H.264 encoder that ships
-//! with Windows and its MP4 container.
+//! Session recording: the session's picture (and optional AAC audio) as an
+//! MP4 file (H.264 video, optional AAC audio), written with Media Foundation's
+//! sink writer, the encoders that ship with Windows and its MP4 container.
 //!
 //! The session worker only hands pictures over ([`Recorder::frame`]: one copy
-//! into a two-buffer mailbox, newest wins, never a wait on the encoder). The
-//! recorder's own thread converts to NV12 and encodes at a fixed rate,
-//! repeating the last picture while nothing changes, so the video's timeline
-//! follows real time on the monotonic clock. A desktop resize mid-recording
-//! is letterboxed (and scaled down when larger) into the size the file
-//! started with. The encoder runs quality-based VBR with a keyframe every two
-//! seconds: a still desktop costs next to nothing, and players can seek.
+//! into a two-buffer mailbox, newest wins, never a wait on the encoder) and
+//! optional PCM waves over ([`Recorder::audio_tap`]: bounded non-blocking
+//! channel). The recorder's own thread converts pictures to NV12 and audio to
+//! 48 kHz stereo PCM, encoding both onto the same monotonic clock timeline.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rdp::rdpsnd::PcmFormat;
+
+use crate::audio::AudioTapFn;
+
 /// Frame rate when the caller has no preference.
 pub const DEFAULT_FPS: u32 = 15;
+
+/// Bounded capacity of the audio chunk queue from the session worker to the
+/// recorder thread (`~2-3 s` of 40 ms waves).
+const AUDIO_CHANNEL_CAP: usize = 64;
+
+/// Output AAC / input PCM stream parameters for the MP4 audio track.
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u32 = 2;
+const AUDIO_BITS: u32 = 16;
+const AUDIO_BLOCK_ALIGN: u32 = AUDIO_CHANNELS * (AUDIO_BITS / 8);
+const AUDIO_PCM_AVG_BYTES_PER_SEC: u32 = AUDIO_SAMPLE_RATE * AUDIO_BLOCK_ALIGN;
+/// 128 kbps AAC-LC output bitrate in bytes per second.
+const AUDIO_AAC_AVG_BYTES_PER_SEC: u32 = 16_000;
+/// AAC-LC Level 2 profile/level indication (stereo up to 48 kHz).
+const AUDIO_AAC_PROFILE_LEVEL: u32 = 0x29;
 
 /// What a finished recording holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +68,12 @@ struct Mailbox {
     dropped: u64,
 }
 
+struct AudioChunk {
+    format: PcmFormat,
+    at: Instant,
+    samples: Vec<u8>,
+}
+
 fn lock(m: &Mutex<Mailbox>) -> std::sync::MutexGuard<'_, Mailbox> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -59,6 +82,8 @@ fn lock(m: &Mutex<Mailbox>) -> std::sync::MutexGuard<'_, Mailbox> {
 /// that); [`Recorder::finish`] also reports what was written.
 pub struct Recorder {
     mailbox: Arc<Mutex<Mailbox>>,
+    audio_tx: Option<SyncSender<AudioChunk>>,
+    audio_dropped: Arc<AtomicU64>,
     /// Dropped to tell the encoder thread to finish.
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<Result<RecordingInfo, String>>>,
@@ -66,9 +91,22 @@ pub struct Recorder {
 
 impl Recorder {
     /// Creates `path` (replacing a file there) and starts encoding
-    /// `width`x`height` at `fps` frames per second. Fails when Media
-    /// Foundation, the H.264 encoder or the file cannot be set up.
+    /// `width`x`height` at `fps` frames per second (video-only). Fails when
+    /// Media Foundation, the H.264 encoder or the file cannot be set up.
     pub fn start(path: &Path, width: u32, height: u32, fps: u32) -> Result<Recorder, String> {
+        Self::start_with_audio(path, width, height, fps, false)
+    }
+
+    /// Like [`Recorder::start`], optionally adding an AAC audio track fed
+    /// through [`Recorder::audio_tap`]. Falls back gracefully to video-only if
+    /// AAC Media Foundation setup is unavailable.
+    pub fn start_with_audio(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio: bool,
+    ) -> Result<Recorder, String> {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err(format!("cannot record a {width}x{height} picture"));
         }
@@ -78,13 +116,20 @@ impl Recorder {
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let (stop, stopped) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
-        let (mb, path) = (mailbox.clone(), path.to_path_buf());
+        let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
+        let audio_dropped = Arc::new(AtomicU64::new(0));
+        let (mb, path, ad) = (
+            mailbox.clone(),
+            path.to_path_buf(),
+            Arc::clone(&audio_dropped),
+        );
         let thread = std::thread::Builder::new()
             .name("rdp-recorder".into())
             .spawn(move || {
-                let sink = match sink::Sink::create(&path, w, h, fps) {
+                let sink = match sink::Sink::create(&path, w, h, fps, audio) {
                     Ok(s) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let has_audio = s.has_audio();
+                        let _ = ready_tx.send(Ok(has_audio));
                         s
                     }
                     Err(e) => {
@@ -97,12 +142,14 @@ impl Recorder {
                         return Err(e);
                     }
                 };
-                encode(sink, &mb, &stopped, fps, w, h, path)
+                encode(sink, &mb, &audio_rx, &ad, &stopped, fps, w, h, path)
             })
             .map_err(|e| format!("cannot start the recorder thread: {e}"))?;
         match ready.recv() {
-            Ok(Ok(())) => Ok(Recorder {
+            Ok(Ok(has_audio)) => Ok(Recorder {
                 mailbox,
+                audio_tx: has_audio.then_some(audio_tx),
+                audio_dropped,
                 stop: Some(stop),
                 thread: Some(thread),
             }),
@@ -115,6 +162,29 @@ impl Recorder {
                 Err("the recorder thread ended during setup".into())
             }
         }
+    }
+
+    /// Returns a non-blocking audio tap forwarding `rdpsnd` PCM waves into
+    /// this recording's AAC stream, or `None` when video-only.
+    pub fn audio_tap(&self) -> Option<AudioTapFn> {
+        let tx = self.audio_tx.as_ref()?.clone();
+        let dropped = Arc::clone(&self.audio_dropped);
+        Some(Arc::new(move |format: &PcmFormat, samples: &[u8]| {
+            if samples.is_empty() {
+                return;
+            }
+            let chunk = AudioChunk {
+                format: *format,
+                at: Instant::now(),
+                samples: samples.to_vec(),
+            };
+            match tx.try_send(chunk) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }))
     }
 
     /// Hands the session's current picture to the encoder: one copy into a
@@ -149,12 +219,40 @@ impl Recorder {
     }
 
     fn stop_thread(&mut self) -> Option<Result<RecordingInfo, String>> {
+        self.audio_tx = None;
         drop(self.stop.take());
         let t = self.thread.take()?;
         Some(
             t.join()
                 .unwrap_or_else(|_| Err("the recorder thread panicked".into())),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_audio_tap() -> (Recorder, TestAudioRx) {
+        let (tx, rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAP);
+        let rec = Recorder {
+            mailbox: Arc::new(Mutex::new(Mailbox::default())),
+            audio_tx: Some(tx),
+            audio_dropped: Arc::new(AtomicU64::new(0)),
+            stop: None,
+            thread: None,
+        };
+        (rec, TestAudioRx(rx))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestAudioRx(Receiver<AudioChunk>);
+
+#[cfg(test)]
+impl TestAudioRx {
+    pub(crate) fn recv_count(&self) -> usize {
+        let mut n = 0;
+        while self.0.try_recv().is_ok() {
+            n += 1;
+        }
+        n
     }
 }
 
@@ -167,10 +265,14 @@ impl Drop for Recorder {
 }
 
 /// The encoder thread: one frame per slot of the fixed-rate timeline, from
-/// the newest picture, until the recorder is stopped.
+/// the newest picture, plus any incoming audio waves on the same monotonic
+/// start timeline, until the recorder is stopped.
+#[allow(clippy::too_many_arguments)]
 fn encode(
     mut sink: sink::Sink,
     mailbox: &Mutex<Mailbox>,
+    audio_rx: &Receiver<AudioChunk>,
+    audio_dropped: &AtomicU64,
     stop: &Receiver<()>,
     fps: u32,
     w: usize,
@@ -184,12 +286,34 @@ fn encode(
     let mut canvas = Vec::new();
     let mut frames = 0u64;
     let mut result = Ok(());
+    let has_audio = sink.has_audio();
+    let mut converter = PcmConverter::default();
+    let mut pcm_buf = Vec::new();
+    let mut timeline = AudioTimeline::default();
     let start = Instant::now();
     loop {
         let stopping = !matches!(
             stop.recv_timeout(pacer.wait(start.elapsed())),
             Err(RecvTimeoutError::Timeout)
         );
+        if has_audio {
+            while let Ok(chunk) = audio_rx.try_recv() {
+                pcm_buf.clear();
+                converter.push(&chunk.format, &chunk.samples, &mut pcm_buf);
+                if !pcm_buf.is_empty() {
+                    let elapsed = chunk.at.saturating_duration_since(start);
+                    if let Err(e) =
+                        timeline.write_chunk(elapsed, &pcm_buf, |b, t, d| sink.write_audio(b, t, d))
+                    {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
         if let Some((time, duration)) = pacer.due(start.elapsed()) {
             let fresh = take_newest(mailbox, &mut current);
             if let Some(p) = current.as_ref().filter(|_| fresh) {
@@ -205,16 +329,56 @@ fn encode(
                 break;
             }
             frames += 1;
+            if has_audio
+                && let Err(e) = timeline.pad_idle(pacer.end(), |b, t, d| sink.write_audio(b, t, d))
+            {
+                result = Err(e);
+                break;
+            }
         }
         if stopping {
             break;
+        }
+    }
+    if has_audio && result.is_ok() {
+        while let Ok(chunk) = audio_rx.try_recv() {
+            pcm_buf.clear();
+            converter.push(&chunk.format, &chunk.samples, &mut pcm_buf);
+            if !pcm_buf.is_empty() {
+                let elapsed = chunk.at.saturating_duration_since(start);
+                if let Err(e) =
+                    timeline.write_chunk(elapsed, &pcm_buf, |b, t, d| sink.write_audio(b, t, d))
+                {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            pcm_buf.clear();
+            converter.flush(&mut pcm_buf);
+            if !pcm_buf.is_empty() {
+                let end_dur = Duration::from_nanos(pacer.end().max(0) as u64 * 100);
+                result =
+                    timeline.write_chunk(end_dur, &pcm_buf, |b, t, d| sink.write_audio(b, t, d));
+            }
+        }
+        if result.is_ok() {
+            result = timeline.finish_to(pacer.end(), |b, t, d| sink.write_audio(b, t, d));
         }
     }
     let finalized = sink.finish();
     result?;
     finalized?;
     let dropped = lock(mailbox).dropped;
-    rdp::trace!("recording: {frames} frames, {dropped} pictures replaced before encoding");
+    let audio_dropped = audio_dropped.load(Ordering::Relaxed);
+    if has_audio {
+        rdp::trace!(
+            "recording: {frames} frames, {dropped} pictures replaced, {audio_dropped} audio chunks dropped"
+        );
+    } else {
+        rdp::trace!("recording: {frames} frames, {dropped} pictures replaced before encoding");
+    }
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     Ok(RecordingInfo {
         path,
@@ -234,6 +398,232 @@ fn take_newest(mailbox: &Mutex<Mailbox>, current: &mut Option<Picture>) -> bool 
             true
         }
         None => false,
+    }
+}
+
+/// Pure-Rust streaming PCM converter & linear resampler turning any supported
+/// [`PcmFormat`] (8-bit unsigned or 16-bit signed LE, 1+ channels, any sample
+/// rate) into 48 kHz stereo 16-bit signed LE PCM.
+#[derive(Default)]
+struct PcmConverter {
+    format: Option<PcmFormat>,
+    /// Rational input phase accumulator in units of `1 / AUDIO_SAMPLE_RATE`.
+    phase_num: i64,
+    /// Last decoded stereo frame from the previous chunk for cross-chunk
+    /// linear interpolation.
+    prev: Option<[i16; 2]>,
+    /// Reusable scratch buffer holding decoded stereo frames of one chunk.
+    stereo: Vec<[i16; 2]>,
+}
+
+impl PcmConverter {
+    fn reset(&mut self, format: Option<PcmFormat>) {
+        self.format = format;
+        self.phase_num = 0;
+        self.prev = None;
+    }
+
+    fn emit_frame(frame: [i16; 2], out: &mut Vec<u8>) {
+        out.extend_from_slice(&frame[0].to_le_bytes());
+        out.extend_from_slice(&frame[1].to_le_bytes());
+    }
+
+    fn lerp_frame(a: [i16; 2], b: [i16; 2], num: i64, den: i64) -> [i16; 2] {
+        let t = num as f64 / den as f64;
+        let ch = |x: i16, y: i16| -> i16 {
+            let v = f64::from(x) + (f64::from(y) - f64::from(x)) * t;
+            v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        };
+        [ch(a[0], b[0]), ch(a[1], b[1])]
+    }
+
+    /// Converts and appends `samples` (in `format`) as 48 kHz stereo `i16` LE
+    /// PCM to `out`. Invalid formats or incomplete trailing bytes are ignored.
+    fn push(&mut self, format: &PcmFormat, samples: &[u8], out: &mut Vec<u8>) {
+        if format.channels == 0 || format.sample_rate == 0 || !matches!(format.bits, 8 | 16) {
+            return;
+        }
+        let bps = usize::from(format.bits / 8);
+        let align = usize::from(format.channels) * bps;
+        let frame_count = samples.len() / align;
+        if frame_count == 0 {
+            return;
+        }
+        if self.format != Some(*format) {
+            self.reset(Some(*format));
+        }
+
+        if format.sample_rate == AUDIO_SAMPLE_RATE && format.channels == 2 && format.bits == 16 {
+            out.extend_from_slice(&samples[..frame_count * 4]);
+            return;
+        }
+
+        self.stereo.clear();
+        self.stereo.reserve(frame_count);
+        for frame_idx in 0..frame_count {
+            let base = frame_idx * align;
+            let sample_at = |ch: usize| -> i16 {
+                let off = base + ch * bps;
+                if format.bits == 8 {
+                    ((i32::from(samples[off]) - 128) << 8) as i16
+                } else {
+                    i16::from_le_bytes([samples[off], samples[off + 1]])
+                }
+            };
+            let pair = if format.channels == 1 {
+                let s = sample_at(0);
+                [s, s]
+            } else {
+                [sample_at(0), sample_at(1)]
+            };
+            self.stereo.push(pair);
+        }
+
+        if format.sample_rate == AUDIO_SAMPLE_RATE {
+            out.reserve(frame_count * 4);
+            for &frame in &self.stereo {
+                Self::emit_frame(frame, out);
+            }
+            self.prev = self.stereo.last().copied();
+            return;
+        }
+
+        const DEN: i64 = AUDIO_SAMPLE_RATE as i64;
+        let rate = i64::from(format.sample_rate);
+        let n = self.stereo.len();
+        let limit = (n as i64 - 1) * DEN;
+        while self.phase_num <= limit {
+            let frame = if self.phase_num < 0 {
+                let prev = self.prev.unwrap_or(self.stereo[0]);
+                Self::lerp_frame(prev, self.stereo[0], self.phase_num + DEN, DEN)
+            } else {
+                let idx = (self.phase_num / DEN) as usize;
+                let rem = self.phase_num % DEN;
+                if rem == 0 {
+                    self.stereo[idx]
+                } else {
+                    Self::lerp_frame(self.stereo[idx], self.stereo[idx + 1], rem, DEN)
+                }
+            };
+            Self::emit_frame(frame, out);
+            self.phase_num += rate;
+        }
+        self.phase_num -= n as i64 * DEN;
+        self.prev = Some(self.stereo[n - 1]);
+    }
+
+    /// Emits any trailing fractional sample held across the last chunk boundary
+    /// and resets the converter state.
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if let (Some(fmt), Some(prev)) = (self.format, self.prev) {
+            let rate = i64::from(fmt.sample_rate);
+            if fmt.sample_rate != AUDIO_SAMPLE_RATE && rate > 0 {
+                while self.phase_num < 0 {
+                    Self::emit_frame(prev, out);
+                    self.phase_num += rate;
+                }
+            }
+        }
+        self.reset(None);
+    }
+}
+
+/// Synchronizes 48 kHz stereo PCM waves onto the same monotonic `Start` clock
+/// timeline as video frames, inserting silence only when the stream gaps or
+/// sits idle so back-to-back waves stay continuous.
+#[derive(Default)]
+struct AudioTimeline {
+    frames_written: u64,
+    silence: Vec<u8>,
+}
+
+impl AudioTimeline {
+    /// Allowed jitter between incoming wave arrival timestamps and continuous
+    /// playback position before inserting silence (150 ms at 48 kHz).
+    const JITTER_FRAMES: u64 = 7_200;
+    /// Maximum lag behind the video clock while idle before padding silence
+    /// (200 ms at 48 kHz).
+    const IDLE_LAG_FRAMES: u64 = 9_600;
+    /// Slack kept behind real time during idle padding (100 ms at 48 kHz) so
+    /// slightly delayed waves still land without silence gaps.
+    const IDLE_SLACK_FRAMES: u64 = 4_800;
+    /// Chunk size for silence writes (100 ms at 48 kHz).
+    const SILENCE_CHUNK_FRAMES: usize = 4_800;
+    /// Minimum audio duration (1024 samples = 1 AAC frame) written on finish.
+    const MIN_AAC_FRAMES: u64 = 1_024;
+
+    fn time_hns(frames: u64) -> i64 {
+        (u128::from(frames) * 10_000_000 / u128::from(AUDIO_SAMPLE_RATE)) as i64
+    }
+
+    fn target_frame(elapsed: Duration) -> u64 {
+        (elapsed.as_nanos() * u128::from(AUDIO_SAMPLE_RATE) / 1_000_000_000) as u64
+    }
+
+    fn pad_silence_to<F>(&mut self, target_frame: u64, write_fn: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&[u8], i64, i64) -> Result<(), String>,
+    {
+        while self.frames_written < target_frame {
+            let remaining = (target_frame - self.frames_written) as usize;
+            let chunk_frames = remaining.min(Self::SILENCE_CHUNK_FRAMES);
+            let bytes = chunk_frames * AUDIO_BLOCK_ALIGN as usize;
+            if self.silence.len() < bytes {
+                self.silence.resize(bytes, 0);
+            }
+            let start = Self::time_hns(self.frames_written);
+            let end = Self::time_hns(self.frames_written + chunk_frames as u64);
+            write_fn(&self.silence[..bytes], start, end - start)?;
+            self.frames_written += chunk_frames as u64;
+        }
+        Ok(())
+    }
+
+    fn write_chunk<F>(
+        &mut self,
+        elapsed: Duration,
+        pcm_48k_stereo: &[u8],
+        mut write_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[u8], i64, i64) -> Result<(), String>,
+    {
+        let align = AUDIO_BLOCK_ALIGN as usize;
+        let frames = pcm_48k_stereo.len() / align;
+        if frames == 0 {
+            return Ok(());
+        }
+        let target = Self::target_frame(elapsed);
+        if target > self.frames_written + Self::JITTER_FRAMES {
+            self.pad_silence_to(target, &mut write_fn)?;
+        }
+        let start = Self::time_hns(self.frames_written);
+        let end = Self::time_hns(self.frames_written + frames as u64);
+        write_fn(&pcm_48k_stereo[..frames * align], start, end - start)?;
+        self.frames_written += frames as u64;
+        Ok(())
+    }
+
+    fn pad_idle<F>(&mut self, video_end_hns: i64, mut write_fn: F) -> Result<(), String>
+    where
+        F: FnMut(&[u8], i64, i64) -> Result<(), String>,
+    {
+        let video_end_frame =
+            (video_end_hns.max(0) as u128 * u128::from(AUDIO_SAMPLE_RATE) / 10_000_000) as u64;
+        if self.frames_written + Self::IDLE_LAG_FRAMES < video_end_frame {
+            let target = video_end_frame.saturating_sub(Self::IDLE_SLACK_FRAMES);
+            self.pad_silence_to(target, &mut write_fn)?;
+        }
+        Ok(())
+    }
+
+    fn finish_to<F>(&mut self, video_end_hns: i64, mut write_fn: F) -> Result<(), String>
+    where
+        F: FnMut(&[u8], i64, i64) -> Result<(), String>,
+    {
+        let video_end_frame =
+            (video_end_hns.max(0) as u128 * u128::from(AUDIO_SAMPLE_RATE) / 10_000_000) as u64;
+        self.pad_silence_to(video_end_frame.max(Self::MIN_AAC_FRAMES), &mut write_fn)
     }
 }
 
@@ -381,21 +771,45 @@ mod sink {
         move |e| format!("recording: Media Foundation {what}: {e}")
     }
 
-    /// The sink writer with its one H.264 stream; lives on the encoder thread.
+    enum OpenError {
+        Video(String),
+        Audio(String),
+    }
+
+    impl OpenError {
+        fn into_string(self) -> String {
+            match self {
+                Self::Video(s) | Self::Audio(s) => s,
+            }
+        }
+    }
+
+    /// The sink writer with its H.264 stream and optional AAC audio stream;
+    /// lives on the encoder thread.
     pub struct Sink {
         writer: Option<IMFSinkWriter>,
         stream: u32,
+        audio_stream: Option<u32>,
         mf_started: bool,
         com_init: bool,
     }
 
     impl Sink {
-        /// Prefers a hardware encoder; falls back to the software one when
-        /// the hardware path cannot be set up for this size.
-        pub fn create(path: &Path, w: usize, h: usize, fps: u32) -> Result<Sink, String> {
+        /// Prefers a hardware video encoder; falls back to the software one
+        /// when hardware cannot be set up for this size. When `want_audio` is
+        /// true, adds an AAC audio stream and falls back to video-only if AAC
+        /// Media Foundation setup is unavailable.
+        pub fn create(
+            path: &Path,
+            w: usize,
+            h: usize,
+            fps: u32,
+            want_audio: bool,
+        ) -> Result<Sink, String> {
             let mut s = Sink {
                 writer: None,
                 stream: 0,
+                audio_stream: None,
                 mf_started: false,
                 com_init: false,
             };
@@ -406,38 +820,56 @@ mod sink {
                 MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(err("startup"))?;
             }
             s.mf_started = true;
-            let (writer, stream) = match open(path, w, h, fps, true) {
+            let (writer, stream, audio_stream) = match open(path, w, h, fps, true, want_audio) {
                 Ok(o) => o,
-                Err(e) => {
+                Err(OpenError::Video(e)) => {
                     rdp::trace!("{e}; trying the software encoder");
-                    open(path, w, h, fps, false)?
+                    match open(path, w, h, fps, false, want_audio) {
+                        Ok(o) => o,
+                        Err(OpenError::Audio(ae)) if want_audio => {
+                            rdp::trace!(
+                                "recording: AAC audio unavailable ({ae}); using video-only"
+                            );
+                            open(path, w, h, fps, false, false).map_err(OpenError::into_string)?
+                        }
+                        Err(err) => return Err(err.into_string()),
+                    }
+                }
+                Err(OpenError::Audio(ae)) => {
+                    rdp::trace!("recording: AAC audio unavailable ({ae}); using video-only");
+                    match open(path, w, h, fps, true, false) {
+                        Ok(o) => o,
+                        Err(OpenError::Video(ve)) => {
+                            rdp::trace!("{ve}; trying the software encoder");
+                            open(path, w, h, fps, false, false).map_err(OpenError::into_string)?
+                        }
+                        Err(err) => return Err(err.into_string()),
+                    }
                 }
             };
             s.writer = Some(writer);
             s.stream = stream;
+            s.audio_stream = audio_stream;
             Ok(s)
+        }
+
+        pub fn has_audio(&self) -> bool {
+            self.audio_stream.is_some()
         }
 
         /// Encodes one NV12 picture shown from `time` for `duration` (100 ns).
         pub fn write(&mut self, nv12: &[u8], time: i64, duration: i64) -> Result<(), String> {
             let writer = self.writer.as_ref().ok_or("recording: no writer")?;
-            // SAFETY: the buffer is locked for exactly its allocated length.
-            unsafe {
-                let len = nv12.len() as u32;
-                let buffer = MFCreateMemoryBuffer(len).map_err(err("buffer"))?;
-                let mut p = std::ptr::null_mut();
-                buffer.Lock(&mut p, None, None).map_err(err("lock"))?;
-                std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nv12.len());
-                buffer.Unlock().map_err(err("unlock"))?;
-                buffer.SetCurrentLength(len).map_err(err("buffer"))?;
-                let sample = MFCreateSample().map_err(err("sample"))?;
-                sample.AddBuffer(&buffer).map_err(err("sample"))?;
-                sample.SetSampleTime(time).map_err(err("sample"))?;
-                sample.SetSampleDuration(duration).map_err(err("sample"))?;
-                writer
-                    .WriteSample(self.stream, &sample)
-                    .map_err(err("encode"))
-            }
+            write_sample(writer, self.stream, nv12, time, duration)
+        }
+
+        /// Encodes one 48 kHz stereo 16-bit PCM chunk at `time` for `duration` (100 ns).
+        pub fn write_audio(&mut self, pcm: &[u8], time: i64, duration: i64) -> Result<(), String> {
+            let Some(stream) = self.audio_stream else {
+                return Ok(());
+            };
+            let writer = self.writer.as_ref().ok_or("recording: no writer")?;
+            write_sample(writer, stream, pcm, time, duration)
         }
 
         /// Drains the encoder and writes the MP4 index (moov).
@@ -448,34 +880,61 @@ mod sink {
         }
     }
 
-    /// Sink writer for an MP4 file with one H.264 stream fed NV12. NV12 is
-    /// what the in-box encoder takes directly: with converters disabled
-    /// (MF_READWRITE_DISABLE_CONVERTERS) NV12 input works and RGB32 input
-    /// is refused (MF_E_INVALIDMEDIATYPE), so the colour conversion is ours
-    /// and the writer inserts no video processor.
+    fn write_sample(
+        writer: &IMFSinkWriter,
+        stream: u32,
+        data: &[u8],
+        time: i64,
+        duration: i64,
+    ) -> Result<(), String> {
+        // SAFETY: the buffer is locked for exactly its allocated length.
+        unsafe {
+            let len = data.len() as u32;
+            let buffer = MFCreateMemoryBuffer(len).map_err(err("buffer"))?;
+            let mut p = std::ptr::null_mut();
+            buffer.Lock(&mut p, None, None).map_err(err("lock"))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            buffer.Unlock().map_err(err("unlock"))?;
+            buffer.SetCurrentLength(len).map_err(err("buffer"))?;
+            let sample = MFCreateSample().map_err(err("sample"))?;
+            sample.AddBuffer(&buffer).map_err(err("sample"))?;
+            sample.SetSampleTime(time).map_err(err("sample"))?;
+            sample.SetSampleDuration(duration).map_err(err("sample"))?;
+            writer.WriteSample(stream, &sample).map_err(err("encode"))
+        }
+    }
+
+    /// Sink writer for an MP4 file with one H.264 stream fed NV12 and an
+    /// optional AAC audio stream fed 48 kHz stereo 16-bit PCM.
     fn open(
         path: &Path,
         w: usize,
         h: usize,
         fps: u32,
         hardware: bool,
-    ) -> Result<(IMFSinkWriter, u32), String> {
+        audio: bool,
+    ) -> Result<(IMFSinkWriter, u32, Option<u32>), OpenError> {
         let size = (w as u64) << 32 | h as u64;
         let rate = (fps as u64) << 32 | 1;
         // SAFETY: Media Foundation calls with valid arguments on interfaces
         // created here.
         unsafe {
             let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 2).map_err(err("attributes"))?;
-            let attrs = attrs.ok_or("recording: no attributes")?;
+            MFCreateAttributes(&mut attrs, 2)
+                .map_err(err("attributes"))
+                .map_err(OpenError::Video)?;
+            let attrs = attrs.ok_or_else(|| OpenError::Video("recording: no attributes".into()))?;
             attrs
                 .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
                 .and_then(|_| {
                     attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)
                 })
-                .map_err(err("attributes"))?;
+                .map_err(err("attributes"))
+                .map_err(OpenError::Video)?;
             let url = HSTRING::from(path.as_os_str());
-            let writer = MFCreateSinkWriterFromURL(&url, None, &attrs).map_err(err("file"))?;
+            let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)
+                .map_err(err("file"))
+                .map_err(OpenError::Video)?;
             let video = |subtype: &windows::core::GUID| -> windows::core::Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -499,20 +958,83 @@ mod sink {
                     t.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, super::keyframe_spacing(fps))?;
                     Ok(t)
                 })
-                .map_err(err("H.264 type"))?;
-            let stream = writer.AddStream(&output).map_err(err("H.264 encoder"))?;
+                .map_err(err("H.264 type"))
+                .map_err(OpenError::Video)?;
+            let stream = writer
+                .AddStream(&output)
+                .map_err(err("H.264 encoder"))
+                .map_err(OpenError::Video)?;
             let input = video(&MFVideoFormat_NV12)
                 .and_then(|t| {
                     t.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32)?;
                     Ok(t)
                 })
-                .map_err(err("NV12 type"))?;
+                .map_err(err("NV12 type"))
+                .map_err(OpenError::Video)?;
             writer
                 .SetInputMediaType(stream, &input, None)
-                .map_err(err("NV12 input"))?;
+                .map_err(err("NV12 input"))
+                .map_err(OpenError::Video)?;
             tune(&writer, stream, fps);
-            writer.BeginWriting().map_err(err("start"))?;
-            Ok((writer, stream))
+
+            let audio_stream = if audio {
+                let aac_out = MFCreateMediaType()
+                    .and_then(|t| {
+                        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, super::AUDIO_BITS)?;
+                        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, super::AUDIO_SAMPLE_RATE)?;
+                        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, super::AUDIO_CHANNELS)?;
+                        t.SetUINT32(
+                            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                            super::AUDIO_AAC_AVG_BYTES_PER_SEC,
+                        )?;
+                        t.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+                        t.SetUINT32(
+                            &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+                            super::AUDIO_AAC_PROFILE_LEVEL,
+                        )?;
+                        Ok(t)
+                    })
+                    .map_err(err("AAC type"))
+                    .map_err(OpenError::Audio)?;
+                let a_stream = writer
+                    .AddStream(&aac_out)
+                    .map_err(err("AAC encoder"))
+                    .map_err(OpenError::Audio)?;
+                let pcm_in = MFCreateMediaType()
+                    .and_then(|t| {
+                        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, super::AUDIO_BITS)?;
+                        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, super::AUDIO_SAMPLE_RATE)?;
+                        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, super::AUDIO_CHANNELS)?;
+                        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, super::AUDIO_BLOCK_ALIGN)?;
+                        t.SetUINT32(
+                            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                            super::AUDIO_PCM_AVG_BYTES_PER_SEC,
+                        )?;
+                        Ok(t)
+                    })
+                    .map_err(err("PCM audio type"))
+                    .map_err(OpenError::Audio)?;
+                writer
+                    .SetInputMediaType(a_stream, &pcm_in, None)
+                    .map_err(err("PCM audio input"))
+                    .map_err(OpenError::Audio)?;
+                Some(a_stream)
+            } else {
+                None
+            };
+
+            writer.BeginWriting().map_err(err("start")).map_err(|msg| {
+                if audio_stream.is_some() {
+                    OpenError::Audio(msg)
+                } else {
+                    OpenError::Video(msg)
+                }
+            })?;
+            Ok((writer, stream, audio_stream))
         }
     }
 
@@ -600,10 +1122,16 @@ mod sink {
     pub struct Sink;
 
     impl Sink {
-        pub fn create(_: &Path, _: usize, _: usize, _: u32) -> Result<Sink, String> {
+        pub fn create(_: &Path, _: usize, _: usize, _: u32, _: bool) -> Result<Sink, String> {
             Err("recording needs Windows (Media Foundation)".into())
         }
+        pub fn has_audio(&self) -> bool {
+            false
+        }
         pub fn write(&mut self, _: &[u8], _: i64, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn write_audio(&mut self, _: &[u8], _: i64, _: i64) -> Result<(), String> {
             Ok(())
         }
         pub fn finish(&mut self) -> Result<(), String> {
@@ -620,6 +1148,28 @@ mod tests {
     const RED: u32 = 0xFF_0000;
     const GREEN: u32 = 0x00_FF00;
     const BLUE: u32 = 0x00_00FF;
+
+    fn convert_pcm_to_48k_stereo(format: &PcmFormat, samples: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut conv = PcmConverter::default();
+        conv.push(format, samples, &mut out);
+        conv.flush(&mut out);
+        out
+    }
+
+    fn decode_stereo_i16(bytes: &[u8]) -> Vec<[i16; 2]> {
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        assert!(rem.is_empty());
+        chunks
+            .iter()
+            .map(|c| {
+                [
+                    i16::from_le_bytes([c[0], c[1]]),
+                    i16::from_le_bytes([c[2], c[3]]),
+                ]
+            })
+            .collect()
+    }
 
     /// Y, Cb, Cr of a picture filled with one colour (2x2, one chroma block).
     fn solid(c: u32) -> [u8; 3] {
@@ -732,6 +1282,8 @@ mod tests {
     fn mailbox_keeps_the_newest_picture_in_two_buffers() {
         let mut rec = Recorder {
             mailbox: Arc::new(Mutex::new(Mailbox::default())),
+            audio_tx: None,
+            audio_dropped: Arc::new(AtomicU64::new(0)),
             stop: None,
             thread: None,
         };
@@ -764,6 +1316,184 @@ mod tests {
         assert_eq!(bitrate(3840, 2160), 16_000_000);
         assert_eq!(bitrate(320, 240), 500_000);
         assert_eq!(bitrate(7680, 4320), 20_000_000);
+    }
+
+    #[test]
+    fn pcm_convert_48k_stereo_16bit_is_exact() {
+        let fmt = PcmFormat {
+            channels: 2,
+            sample_rate: 48_000,
+            bits: 16,
+        };
+        let input: Vec<u8> = [123i16, -456, 32_000, -32_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(convert_pcm_to_48k_stereo(&fmt, &input), input);
+    }
+
+    #[test]
+    fn pcm_convert_mono_16bit_duplicates_channels() {
+        let fmt = PcmFormat {
+            channels: 1,
+            sample_rate: 48_000,
+            bits: 16,
+        };
+        let input: Vec<u8> = [1000i16, -2000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let out = convert_pcm_to_48k_stereo(&fmt, &input);
+        assert_eq!(decode_stereo_i16(&out), [[1000, 1000], [-2000, -2000]]);
+    }
+
+    #[test]
+    fn pcm_convert_8bit_unsigned_mono_and_stereo() {
+        let mono_fmt = PcmFormat {
+            channels: 1,
+            sample_rate: 48_000,
+            bits: 8,
+        };
+        let out = convert_pcm_to_48k_stereo(&mono_fmt, &[128, 0, 255]);
+        assert_eq!(
+            decode_stereo_i16(&out),
+            [[0, 0], [-32768, -32768], [32512, 32512]]
+        );
+
+        let stereo_fmt = PcmFormat {
+            channels: 2,
+            sample_rate: 48_000,
+            bits: 8,
+        };
+        let out = convert_pcm_to_48k_stereo(&stereo_fmt, &[128, 255, 0, 128]);
+        assert_eq!(decode_stereo_i16(&out), [[0, 32512], [-32768, 0]]);
+    }
+
+    #[test]
+    fn pcm_convert_resamples_22050_and_44100_to_48000() {
+        // 1 second of 22.05 kHz mono constant DC produces 48,000 stereo frames.
+        let fmt_22 = PcmFormat {
+            channels: 1,
+            sample_rate: 22_050,
+            bits: 16,
+        };
+        let input_22: Vec<u8> = std::iter::repeat_n(4_321i16, 22_050)
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let out_22 = decode_stereo_i16(&convert_pcm_to_48k_stereo(&fmt_22, &input_22));
+        assert_eq!(out_22.len(), 48_000);
+        assert!(out_22.iter().all(|&p| p == [4_321, 4_321]));
+
+        // 1 second of 44.1 kHz stereo ramp: single shot and multi-chunk
+        // streaming match bit-for-bit and yield 48,000 frames.
+        let fmt_44 = PcmFormat {
+            channels: 2,
+            sample_rate: 44_100,
+            bits: 16,
+        };
+        let input_44: Vec<u8> = (0..44_100usize)
+            .flat_map(|i| {
+                let l = ((i % 200) as i16 - 100) * 100;
+                let r = -l;
+                [l, r]
+            })
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let one_shot = convert_pcm_to_48k_stereo(&fmt_44, &input_44);
+        assert_eq!(one_shot.len(), 48_000 * 4);
+
+        let mut streamed = Vec::new();
+        let mut conv = PcmConverter::default();
+        for chunk in input_44.chunks(441 * 4) {
+            conv.push(&fmt_44, chunk, &mut streamed);
+        }
+        conv.flush(&mut streamed);
+        assert_eq!(streamed, one_shot);
+
+        // Downsampling 96 kHz -> 48 kHz halves the frame count cleanly.
+        let fmt_96 = PcmFormat {
+            channels: 1,
+            sample_rate: 96_000,
+            bits: 16,
+        };
+        let input_96: Vec<u8> = (0..96_000i32)
+            .map(|i| ((i % 100) * 100) as i16)
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            convert_pcm_to_48k_stereo(&fmt_96, &input_96).len(),
+            48_000 * 4
+        );
+    }
+
+    #[test]
+    fn pcm_convert_ignores_invalid_formats_without_panicking() {
+        for fmt in [
+            PcmFormat {
+                channels: 0,
+                sample_rate: 48_000,
+                bits: 16,
+            },
+            PcmFormat {
+                channels: 2,
+                sample_rate: 0,
+                bits: 16,
+            },
+            PcmFormat {
+                channels: 2,
+                sample_rate: 48_000,
+                bits: 24,
+            },
+        ] {
+            assert!(convert_pcm_to_48k_stereo(&fmt, &[1, 2, 3, 4]).is_empty());
+        }
+        // Incomplete trailing frame yields empty without panicking.
+        let fmt = PcmFormat {
+            channels: 2,
+            sample_rate: 48_000,
+            bits: 16,
+        };
+        assert!(convert_pcm_to_48k_stereo(&fmt, &[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn audio_timeline_pads_silence_and_rides_out_jitter() {
+        let mut tl = AudioTimeline::default();
+        let mut writes: Vec<(usize, i64, i64, bool)> = Vec::new();
+        let wave = vec![7u8; 4_800 * 4]; // 100 ms @ 48 kHz stereo 16-bit
+
+        // First wave at t = 50 ms (within 150 ms jitter tolerance): no gap inserted.
+        tl.write_chunk(Duration::from_millis(50), &wave, |b, t, d| {
+            writes.push((b.len() / 4, t, d, b.iter().all(|&x| x == 0)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, vec![(4_800, 0, 1_000_000, false)]);
+
+        // Second wave arrives after a 500 ms gap -> silence padded first.
+        writes.clear();
+        tl.write_chunk(Duration::from_millis(600), &wave, |b, t, d| {
+            writes.push((b.len() / 4, t, d, b.iter().all(|&x| x == 0)));
+            Ok(())
+        })
+        .unwrap();
+        assert!(writes.len() >= 2);
+        assert!(writes[..writes.len() - 1].iter().all(|w| w.3));
+        let last = writes.last().unwrap();
+        assert!(!last.3);
+        assert_eq!(last.0, 4_800);
+        assert_eq!(last.1, 6_000_000); // 600 ms in 100 ns units
+        assert_eq!(tl.frames_written, 4_800 * 7);
+
+        // Finalize pads out to video duration (1.0 s = 10_000_000 hns).
+        writes.clear();
+        tl.finish_to(10_000_000, |b, t, d| {
+            writes.push((b.len() / 4, t, d, b.iter().all(|&x| x == 0)));
+            Ok(())
+        })
+        .unwrap();
+        assert!(writes.iter().all(|w| w.3));
+        assert_eq!(tl.frames_written, 48_000);
     }
 
     /// Top-level MP4 boxes as (type, body).
@@ -845,6 +1575,49 @@ mod tests {
             "mvhd {secs} s, recorder {info:?}"
         );
         assert!(top.iter().any(|b| &b.0 == b"mdat"), "media data");
+    }
+
+    /// Encodes 1 s of 320x240 video + 44.1 kHz stereo PCM audio into an MP4
+    /// with H.264 + AAC tracks. Ignored by default because it uses Media Foundation.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn media_foundation_writes_mp4_with_aac_audio() {
+        let path = std::env::temp_dir().join(format!("remora-rec-aac-{}.mp4", std::process::id()));
+        let mut rec = Recorder::start_with_audio(&path, 320, 240, 15, true).expect("recorder");
+        let tap = rec.audio_tap().expect("AAC audio stream available");
+        let fb = rdp::Framebuffer::new(320, 240);
+        let fmt = PcmFormat {
+            channels: 2,
+            sample_rate: 44_100,
+            bits: 16,
+        };
+        // 40 ms wave of 440 Hz tone at 44.1 kHz stereo (1764 frames).
+        let wave: Vec<u8> = (0..1_764usize)
+            .flat_map(|i| {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 44_100.0).sin() * 8_000.0)
+                    as i16;
+                [s, s]
+            })
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            rec.frame(&fb);
+            tap(&fmt, &wave);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let info = rec.finish().expect("finished recording");
+        let data = std::fs::read(&path).expect("file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(info.bytes, data.len() as u64);
+        let moov = boxes(&data)
+            .into_iter()
+            .find(|b| &b.0 == b"moov")
+            .expect("moov box")
+            .1;
+        let traks = boxes(moov).into_iter().filter(|b| &b.0 == b"trak").count();
+        assert_eq!(traks, 2, "expected video + AAC audio trak boxes");
     }
 
     /// The body of the box at `path` (one type per level), if there is one.

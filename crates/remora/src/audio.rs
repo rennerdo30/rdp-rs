@@ -43,7 +43,7 @@ pub fn clamp_volume(level: f32) -> f32 {
 }
 
 /// Stores a new clamped software volume (`0.0..=1.0`).
-#[allow(dead_code, reason = "wired through session controls in step 3")]
+#[allow(dead_code, reason = "wired to session volume UI in Wave 2.5")]
 pub fn set_volume(volume: &Volume, level: f32) {
     volume.store(clamp_volume(level).to_bits(), Ordering::Relaxed);
 }
@@ -59,7 +59,6 @@ pub fn new_audio_tap() -> AudioTap {
 }
 
 /// Attaches or clears an audio tap callback in `slot`.
-#[allow(dead_code, reason = "wired through session controls in step 3")]
 pub fn set_audio_tap(slot: &AudioTap, tap: Option<AudioTapFn>) {
     *slot.lock().unwrap_or_else(|p| p.into_inner()) = tap;
 }
