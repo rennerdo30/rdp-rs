@@ -720,6 +720,7 @@ impl Ui {
                     );
                 }
                 if !apps && !t.spanned {
+                    let fit = t.display_mode == crate::scale::DisplayMode::Resize;
                     push(
                         Command::Fit(id),
                         s,
@@ -727,8 +728,8 @@ impl Ui {
                         "Resize the remote desktop with the window".into(),
                         "resize size scale",
                         Lead::Icon(Icon::Sliders, Tone::Neutral),
-                        on_off(t.fit),
-                        if t.fit { "Turn off" } else { "Turn on" },
+                        on_off(fit),
+                        if fit { "Turn off" } else { "Turn on" },
                     );
                     let (title, sub, tone, chip) = if t.recording {
                         (

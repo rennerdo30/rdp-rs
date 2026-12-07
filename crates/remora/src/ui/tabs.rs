@@ -22,7 +22,11 @@ impl Ui {
             printers: false,
             sound: false,
             smart_cards: false,
-            fit,
+            display_mode: if fit {
+                DisplayMode::Resize
+            } else {
+                DisplayMode::Actual
+            },
             scale: None,
             drives: Vec::new(),
             ports: Vec::new(),

@@ -825,7 +825,7 @@ impl Ui {
             sound: tab.sound,
             printers: tab.printers,
             smart_cards: tab.smart_cards,
-            fit: tab.fit,
+            fit: tab.display_mode == DisplayMode::Resize,
             scale: tab.scale,
             drives: tab.drives.clone(),
             ports: tab.ports.clone(),

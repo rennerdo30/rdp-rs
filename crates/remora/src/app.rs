@@ -26,6 +26,9 @@ use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, CustomCursor, Window, WindowId};
 
 use crate::controls::Controls;
+use crate::scale::{
+    self, DisplayMode, ScrollAxis, ScrollDrag, ScrollState, ScrollbarColors, ScrollbarHit,
+};
 use crate::session::{self, Worker};
 use crate::store::{SessionOptions, Store, WinKeys};
 use crate::theme::{ThemeChoice, Tone};
@@ -150,6 +153,8 @@ struct Session {
     /// A shared desktop's control handle (MS-RDPEMC), once connected (RDP-77).
     shared: Option<rdp::MultipartyHandle>,
     mouse: (u16, u16),
+    /// Viewport scroll offset in 1:1 Actual mode.
+    scroll: ScrollState,
     /// The size last requested for fit-to-window.
     fit_requested: Option<(u32, u32)>,
     /// The remote cursor to show over this session's picture.
@@ -219,6 +224,10 @@ struct MainWin {
     settle: Option<std::time::Instant>,
     /// The session a mouse button went down in (gets the release too).
     pressed_in: Option<u64>,
+    /// Active 1:1 scrollbar drag: session id and drag state.
+    scroll_drag: Option<(u64, ScrollDrag)>,
+    /// Hovered 1:1 scrollbar hit region.
+    scroll_hover: Option<ScrollbarHit>,
 }
 
 pub struct App {
@@ -529,13 +538,20 @@ impl App {
                 })
                 .collect(),
         };
-        let fit = fit && span.is_empty();
+        let mode = if rail.is_some() || !span.is_empty() {
+            DisplayMode::Actual
+        } else if !fit && opts.display_mode == DisplayMode::Resize {
+            DisplayMode::Actual
+        } else {
+            opts.display_mode
+        };
         let id = self.next_id;
         self.next_id += 1;
         let helper = self.new_helper(id);
         let (worker, controls) = self.spawn_worker(id, cfg.clone(), &helper.handle);
         if let Some(w) = &mut self.win {
-            w.ui.open_tab(id, name, cfg.host.clone(), fit);
+            w.ui
+                .open_tab(id, name, cfg.host.clone(), mode == DisplayMode::Resize);
             if let Some(t) = w.ui.tab_mut(id) {
                 t.live = ui::Live::for_config(&cfg);
             }
@@ -550,6 +566,7 @@ impl App {
                 controls,
                 shared: None,
                 mouse: (0, 0),
+                scroll: ScrollState::default(),
                 fit_requested: None,
                 cursor: RemoteCursor::Default,
                 cursors: Vec::new(),
@@ -576,6 +593,9 @@ impl App {
             self.rail_ended(id); // the tab's view, empty until the session is up
         }
         self.apply_options(id, &opts);
+        if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+            t.display_mode = mode;
+        }
         if !span.is_empty() {
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.spanned = true;
@@ -653,6 +673,7 @@ impl App {
             t.camera = camera;
             t.cam = opts.cam.clone();
             t.scale = opts.scale;
+            t.display_mode = opts.display_mode;
             t.clipboard = clipboard;
             t.sound = sound;
             t.printers = printers;
@@ -677,6 +698,7 @@ impl App {
         };
         SessionOptions {
             scale: t.scale,
+            display_mode: t.display_mode,
             clipboard: t.clipboard,
             sound: t.sound,
             printers: t.printers,
@@ -778,6 +800,7 @@ impl App {
         if let Some(s) = self.sessions.get_mut(&id) {
             s.worker = Some(worker);
             s.controls = controls;
+            s.scroll = ScrollState::default();
             s.fit_requested = None;
             s.cursor = RemoteCursor::Default;
             s.cursors.clear();
@@ -1058,6 +1081,10 @@ impl App {
                     w.close();
                 }
                 if let Some(w) = &mut self.win {
+                    if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                        w.scroll_drag = None;
+                    }
+                    w.scroll_hover = None;
                     w.ui.close_tab(id);
                 }
                 self.dirty();
@@ -1116,17 +1143,26 @@ impl App {
                 }
                 self.message(format!("Remote desktop scale {pct} %."), Tone::Muted);
             }
-            Action::SetFit(id, on) => {
+            Action::SetDisplayMode(id, mode) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     s.fit_requested = None;
+                    if mode != DisplayMode::Actual {
+                        s.scroll = ScrollState::default();
+                    }
                 }
-                if !on {
-                    self.message(
-                        "Fit to window off: the desktop keeps its size.",
-                        Tone::Muted,
-                    );
+                if let Some(m) = &mut self.win {
+                    if m.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                        m.scroll_drag = None;
+                    }
+                    m.scroll_hover = None;
+                    m.shown.clear();
                 }
-                self.dirty();
+                let msg = match mode {
+                    DisplayMode::Resize => "Display mode: resize to window.",
+                    DisplayMode::SmartSize => "Display mode: scale to fit window.",
+                    DisplayMode::Actual => "Display mode: actual size (1:1).",
+                };
+                self.message(msg, Tone::Muted);
             }
             Action::AddDrive(id, path) => {
                 let name = drive_name(&path);
@@ -1487,19 +1523,60 @@ impl App {
                 &self.fonts,
             );
         }
+        let active_mode = m
+            .ui
+            .active_tab()
+            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let scroll_hover = m.scroll_hover;
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
         if let Some((id, area)) = m.ui.session_area
             && m.ui.session_backdrop()
-            && let Some(fb) = self.sessions.get(&id).and_then(|s| s.last_fb.as_ref())
+            && let Some(s) = self.sessions.get_mut(&id)
+            && let Some(fb) = s.last_fb.as_ref()
         {
             // Reconnecting: the last picture, dimmed by the overlay.
-            blit(fb, &mut m.scratch, w, area, area, None);
+            blit_session(
+                fb,
+                &mut m.scratch,
+                w,
+                area,
+                area,
+                None,
+                active_mode,
+                &mut s.scroll,
+                bar_px,
+                None,
+                None,
+                colors,
+                letterbox,
+            );
         } else if let Some((id, area)) = m.ui.session_area
-            && let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref())
+            && let Some(s) = self.sessions.get_mut(&id)
+            && let Some(worker) = s.worker.as_ref()
         {
             let mut sh = lock_recovered(&worker.shared);
             worker.notified.store(false, Ordering::Release);
             let clip = m.ui.session_clip.unwrap_or(area);
-            blit(&sh.fb, &mut m.scratch, w, area, clip, None);
+            let active = m
+                .scroll_drag
+                .and_then(|(sid, d)| (sid == id).then_some(d.axis));
+            blit_session(
+                &sh.fb,
+                &mut m.scratch,
+                w,
+                area,
+                clip,
+                None,
+                active_mode,
+                &mut s.scroll,
+                bar_px,
+                scroll_hover,
+                active,
+                colors,
+                letterbox,
+            );
             sh.damage.clear();
             sh.full = false;
             m.painting = sh.ready.take();
@@ -1562,12 +1639,7 @@ impl App {
             return; // a full repaint is coming anyway
         }
         let (w, h) = m.size;
-        let area = m.ui.session_area.map(|(_, a)| a);
-        let worker =
-            m.ui.session_area
-                .and_then(|(id, _)| self.sessions.get(&id))
-                .and_then(|s| s.worker.as_ref());
-        let (Some(area), Some(worker), true) = (area, worker, m.shown.len() == w * h) else {
+        let (Some((id, area)), true) = (m.ui.session_area, m.shown.len() == w * h) else {
             // No live picture under it (RemoteApp, spanned): repaint it all.
             return self.dirty();
         };
@@ -1576,11 +1648,43 @@ impl App {
         if r.is_empty() {
             return;
         }
+        let mode = m
+            .ui
+            .active_tab()
+            .filter(|t| t.id == id)
+            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let hover = m.scroll_hover;
+        let active = m
+            .scroll_drag
+            .and_then(|(sid, d)| (sid == id).then_some(d.axis));
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return self.dirty();
+        };
+        let Some(worker) = s.worker.as_ref() else {
+            return self.dirty();
+        };
         {
             let mut cv = Canvas::new(&mut m.shown, w, h);
-            cv.fill(r, crate::theme::pal().bg_sidebar);
+            cv.fill(r, letterbox);
             let sh = lock_recovered(&worker.shared);
-            blit(&sh.fb, &mut m.shown, w, area, r, None);
+            blit_session(
+                &sh.fb,
+                &mut m.shown,
+                w,
+                area,
+                r,
+                None,
+                mode,
+                &mut s.scroll,
+                bar_px,
+                hover,
+                active,
+                colors,
+                letterbox,
+            );
         }
         let mut cv = Canvas::new(&mut m.shown, w, h);
         cv.set_clip(r);
@@ -1614,14 +1718,26 @@ impl App {
         if m.ui.session_backdrop() {
             return; // the dimmed last picture does not change
         }
-        let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
-            return;
-        };
         let (w, h) = m.size;
         if m.shown.len() != w * h {
             m.chrome_dirty = true;
             return self.render_chrome();
         }
+        let mode = m
+            .ui
+            .active_tab()
+            .filter(|t| t.id == id)
+            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
+        let clip = m.ui.session_clip.unwrap_or(area);
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(worker) = s.worker.as_ref() else {
+            return;
+        };
         let mut sh = lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         if sh.full {
@@ -1631,10 +1747,23 @@ impl App {
         }
         let damage = std::mem::take(&mut sh.damage);
         m.painting = sh.ready.take();
-        let clip = m.ui.session_clip.unwrap_or(area);
         let mut rects = Vec::new();
         for d in &damage {
-            if let Some(r) = blit(&sh.fb, &mut m.shown, w, area, clip, Some(*d)) {
+            if let Some(r) = blit_session(
+                &sh.fb,
+                &mut m.shown,
+                w,
+                area,
+                clip,
+                Some(*d),
+                mode,
+                &mut s.scroll,
+                bar_px,
+                None,
+                None,
+                colors,
+                letterbox,
+            ) {
                 rects.extend(to_sb(
                     r.x as usize,
                     r.y as usize,
@@ -1698,12 +1827,15 @@ impl App {
         if m.ui.resizing() {
             return;
         }
-        let fit = m.ui.active_tab().is_some_and(|t| t.fit);
+        let resize = m
+            .ui
+            .active_tab()
+            .is_some_and(|t| t.display_mode == DisplayMode::Resize);
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
         let want = (area.w.max(0) as u32, area.h.max(0) as u32);
-        if fit && s.fit_requested != Some(want) && s.controls.request_resize(want.0, want.1) {
+        if resize && s.fit_requested != Some(want) && s.controls.request_resize(want.0, want.1) {
             s.fit_requested = Some(want);
         }
     }
@@ -2093,14 +2225,76 @@ impl App {
         make_thumbs(&mut m.ui, &self.sessions, &[id]);
     }
 
+    fn active_session_fb_size(&self, id: u64) -> Option<(usize, usize)> {
+        let s = self.sessions.get(&id)?;
+        let sh = s.worker.as_ref()?.shared.lock().ok()?;
+        (sh.fb.width > 0 && sh.fb.height > 0).then_some((sh.fb.width, sh.fb.height))
+    }
+
+    fn scrollbar_at(&self, x: i32, y: i32) -> Option<(u64, scale::Scrollbars, ScrollbarHit)> {
+        let m = self.win.as_ref()?;
+        let (id, area) = m.ui.session_area?;
+        if m.ui.session_backdrop()
+            || m.ui.over_overlay(x, y)
+            || m.ui.over_divider(x, y)
+            || m.ui.resizing()
+            || m.ui.session_input_blocked()
+        {
+            return None;
+        }
+        let visible = m.ui.session_clip.unwrap_or(area);
+        if !visible.contains(x, y) {
+            return None;
+        }
+        let mode = m
+            .ui
+            .active_tab()
+            .filter(|t| t.id == id)
+            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        if mode != DisplayMode::Actual {
+            return None;
+        }
+        let (fb_w, fb_h) = self.active_session_fb_size(id)?;
+        let s = self.sessions.get(&id)?;
+        let bars = s.scroll.layout(area, fb_w, fb_h, scrollbar_px(m.ui.scale));
+        let hit = bars.hit(x, y)?;
+        Some((id, bars, hit))
+    }
+
     /// Shows the remote cursor while the pointer is over a session picture,
     /// otherwise the app's own (I-beam over fields, arrow elsewhere).
     fn apply_cursor(&mut self) {
         let Some(m) = &self.win else { return };
         let (x, y) = m.cursor;
+        let over_bar_or_letterbox = m.scroll_drag.is_some()
+            || m.scroll_hover.is_some()
+            || match m.ui.session_area {
+                Some((id, area)) if area.contains(x, y) => {
+                    let mode = m
+                        .ui
+                        .active_tab()
+                        .filter(|t| t.id == id)
+                        .map_or(DisplayMode::Resize, |t| t.display_mode);
+                    match mode {
+                        DisplayMode::Resize => false,
+                        DisplayMode::SmartSize => self
+                            .active_session_fb_size(id)
+                            .is_some_and(|(fw, fh)| !scale::fit_rect(area, fw, fh).contains(x, y)),
+                        DisplayMode::Actual => self
+                            .active_session_fb_size(id)
+                            .zip(self.sessions.get(&id))
+                            .is_some_and(|((fw, fh), s)| {
+                                let bars = s.scroll.layout(area, fw, fh, scrollbar_px(m.ui.scale));
+                                !bars.view.contains(x, y)
+                            }),
+                    }
+                }
+                _ => false,
+            };
         let want = match m.ui.session_area {
             // A divider's grip, or one being dragged (over the picture too).
             _ if m.ui.cursor_is_resize() => Shown::Icon(CursorIcon::ColResize),
+            _ if over_bar_or_letterbox => Shown::Icon(CursorIcon::Default),
             Some((id, area))
                 if area.contains(x, y)
                     && !m.ui.over_overlay(x, y)
@@ -2141,6 +2335,9 @@ impl App {
 
     fn mouse_to_session(&self, x: i32, y: i32) -> Option<(u64, u16, u16)> {
         let m = self.win.as_ref()?;
+        if m.scroll_drag.is_some() {
+            return None;
+        }
         let (id, area) = m.ui.session_area?;
         // The toolbar over the picture takes its own clicks.
         if m.ui.session_backdrop() || m.pressed_in != Some(id) && m.ui.over_overlay(x, y) {
@@ -2155,22 +2352,30 @@ impl App {
         if m.ui.session_input_blocked() {
             return None;
         }
+        let (fb_w, fb_h) = self.active_session_fb_size(id)?;
         let s = self.sessions.get(&id)?;
-        let fb = s
-            .worker
-            .as_ref()?
-            .shared
-            .lock()
-            .ok()
-            .map(|sh| (sh.fb.width, sh.fb.height))?;
         let visible = m.ui.session_clip.unwrap_or(area);
-        let in_area = visible.contains(x, y) || m.pressed_in == Some(id);
-        if !in_area || fb.0 == 0 {
+        let dragging = m.pressed_in == Some(id);
+        if !dragging && !visible.contains(x, y) {
             return None;
         }
-        let fx = (x - area.x).clamp(0, fb.0 as i32 - 1) as u16;
-        let fy = (y - area.y).clamp(0, fb.1 as i32 - 1) as u16;
-        Some((id, fx, fy))
+        let mode = m
+            .ui
+            .active_tab()
+            .filter(|t| t.id == id)
+            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        scale::window_to_session(
+            mode,
+            area,
+            fb_w,
+            fb_h,
+            s.scroll,
+            scrollbar_px(m.ui.scale),
+            x,
+            y,
+            dragging,
+        )
+        .map(|(fx, fy)| (id, fx, fy))
     }
 }
 
@@ -2191,36 +2396,64 @@ fn make_thumbs(ui: &mut Ui, sessions: &HashMap<u64, Session>, ids: &[u64]) {
     }
 }
 
-/// Copies the session framebuffer (or one damaged rectangle of it) into the
-/// window frame at `area`, clipped. Returns the window rectangle written.
+fn scrollbar_px(scale: f32) -> i32 {
+    (scale::SCROLLBAR_SIZE * scale).round().max(8.0) as i32
+}
+
+fn scrollbar_colors() -> ScrollbarColors {
+    let c = crate::theme::pal();
+    ScrollbarColors {
+        track: c.surface,
+        thumb: c.scrollbar,
+        thumb_hover: c.text_muted,
+        thumb_active: c.accent,
+        border: c.divider,
+    }
+}
+
 /// Copies the session picture (all of it, or one damaged rectangle) into
-/// `frame` at `area`, drawing only inside `clip` (chrome may cover part of it).
-fn blit(
+/// `frame` at `area` according to `mode`, clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+fn blit_session(
     fb: &rdp::Framebuffer,
     frame: &mut [u32],
     frame_w: usize,
     area: Rect,
     clip: Rect,
     only: Option<rdp::Damage>,
+    mode: DisplayMode,
+    scroll: &mut ScrollState,
+    bar_px: i32,
+    hover: Option<ScrollbarHit>,
+    active: Option<ScrollAxis>,
+    colors: ScrollbarColors,
+    letterbox: u32,
 ) -> Option<Rect> {
-    let (sx, sy, sw, sh) = match only {
-        Some(d) => (d.x as i32, d.y as i32, d.w as i32, d.h as i32),
-        None => (0, 0, fb.width as i32, fb.height as i32),
-    };
-    let dst = Rect::new(area.x + sx, area.y + sy, sw, sh)
-        .intersect(area)
-        .intersect(clip);
-    if dst.is_empty() {
-        return None;
+    match mode {
+        DisplayMode::Resize => {
+            *scroll = ScrollState::default();
+            scale::blit_1to1(fb, frame, frame_w, area, clip, ScrollState::default(), only)
+        }
+        DisplayMode::SmartSize => {
+            *scroll = ScrollState::default();
+            scale::blit_scaled(fb, frame, frame_w, area, clip, only, letterbox)
+        }
+        DisplayMode::Actual => {
+            let bars = scroll.layout(area, fb.width, fb.height, bar_px);
+            scroll.clamp(bars.max_x, bars.max_y);
+            let out = scale::blit_1to1(fb, frame, frame_w, bars.view, clip, *scroll, only);
+            if only.is_none() && bars.has_bars() {
+                scale::paint_scrollbars(frame, frame_w, clip, &bars, hover, active, colors);
+            }
+            match only {
+                None => {
+                    let full = area.intersect(clip);
+                    (!full.is_empty()).then_some(full).or(out)
+                }
+                Some(_) => out,
+            }
+        }
     }
-    for row in 0..dst.h {
-        let fy = (dst.y - area.y + row) as usize;
-        let fx = (dst.x - area.x) as usize;
-        let src = &fb.pixels[fy * fb.width + fx..fy * fb.width + fx + dst.w as usize];
-        let o = (dst.y + row) as usize * frame_w + dst.x as usize;
-        frame[o..o + dst.w as usize].copy_from_slice(src);
-    }
-    Some(dst)
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -2229,7 +2462,42 @@ impl ApplicationHandler<UserEvent> for App {
         for spec in std::mem::take(&mut self.pending_spans) {
             self.open_span(el, spec);
         }
+        let suppress_main_touch = self.win.as_ref().is_some_and(|m| {
+            let Some((id, area)) = m.ui.session_area else {
+                return false;
+            };
+            let Some(tab) = m.ui.active_tab().filter(|t| t.id == id) else {
+                return false;
+            };
+            match tab.display_mode {
+                DisplayMode::Resize => false,
+                DisplayMode::SmartSize => true,
+                DisplayMode::Actual => {
+                    let scrolled = self
+                        .sessions
+                        .get(&id)
+                        .is_some_and(|s| s.scroll != ScrollState::default());
+                    let has_bars = self
+                        .active_session_fb_size(id)
+                        .zip(self.sessions.get(&id))
+                        .is_some_and(|((fw, fh), s)| {
+                            s.scroll
+                                .layout(area, fw, fh, scrollbar_px(m.ui.scale))
+                                .has_bars()
+                        });
+                    scrolled || has_bars
+                }
+            }
+        });
+        let saved_session_area = if suppress_main_touch {
+            self.win.as_mut().and_then(|m| m.ui.session_area.take())
+        } else {
+            None
+        };
         self.sync_touch();
+        if let (Some(sa), Some(m)) = (saved_session_area, self.win.as_mut()) {
+            m.ui.session_area = Some(sa);
+        }
         self.helper_tick();
         let latency_at = self.latency_tick();
         // Idle auto-lock of the vault.
@@ -2373,6 +2641,8 @@ impl ApplicationHandler<UserEvent> for App {
                         to_screen: Default::default(),
                         settle: None,
                         pressed_in: None,
+                        scroll_drag: None,
+                        scroll_hover: None,
                     });
                 }
                 Err(e) => {
@@ -2384,7 +2654,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         if let Some((name, cfg)) = self.direct.take() {
-            self.start_session(name, cfg, false, SessionOptions::default(), Vec::new());
+            self.start_session(
+                name,
+                cfg,
+                false,
+                SessionOptions {
+                    display_mode: DisplayMode::Actual,
+                    ..Default::default()
+                },
+                Vec::new(),
+            );
         }
     }
 
@@ -2565,7 +2844,10 @@ impl ApplicationHandler<UserEvent> for App {
                             name,
                             *cfg,
                             false,
-                            SessionOptions::default(),
+                            SessionOptions {
+                                display_mode: DisplayMode::Actual,
+                                ..Default::default()
+                            },
                             Vec::new(),
                         );
                     }
@@ -2998,9 +3280,40 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as i32, position.y as i32);
+                let drag_info = match self.win.as_mut() {
+                    Some(m) => {
+                        m.cursor = (x, y);
+                        m.scroll_drag.and_then(|(id, drag)| {
+                            let area = m
+                                .ui
+                                .session_area
+                                .and_then(|(sid, a)| (sid == id).then_some(a))?;
+                            Some((id, drag, area, scrollbar_px(m.ui.scale)))
+                        })
+                    }
+                    None => return,
+                };
+                if let Some((id, drag, area, bar_px)) = drag_info {
+                    let fb = self.active_session_fb_size(id);
+                    if let (Some((fb_w, fb_h)), Some(s)) = (fb, self.sessions.get_mut(&id)) {
+                        let bars = s.scroll.layout(area, fb_w, fb_h, bar_px);
+                        if s.scroll.drag_to(drag, (x, y), &bars) {
+                            self.dirty();
+                        }
+                    }
+                    self.apply_cursor();
+                    return;
+                }
+                let pressed_in = self.win.as_ref().and_then(|m| m.pressed_in);
+                let next_hover = if pressed_in.is_some() {
+                    None
+                } else {
+                    self.scrollbar_at(x, y).map(|(_, _, h)| h)
+                };
                 let Some(m) = self.win.as_mut() else { return };
-                m.cursor = (x, y);
-                if m.ui.mouse_move(x, y) {
+                let bar_hover_changed = m.scroll_hover != next_hover;
+                m.scroll_hover = next_hover;
+                if m.ui.mouse_move(x, y) || bar_hover_changed {
                     self.dirty();
                 } else {
                     // Only the toolbar over the picture changed.
@@ -3016,7 +3329,9 @@ impl App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if self.win.as_mut().is_some_and(|m| m.ui.mouse_move(-1, -1)) {
+                let Some(m) = self.win.as_mut() else { return };
+                let bar_changed = m.scroll_hover.take().is_some();
+                if m.ui.mouse_move(-1, -1) || bar_changed {
                     self.dirty();
                 }
             }
@@ -3026,6 +3341,50 @@ impl App {
                     return;
                 };
                 let down = state == ElementState::Pressed;
+                if button == MouseButton::Left {
+                    if down {
+                        if let Some((id, bars, hit)) = self.scrollbar_at(x, y) {
+                            let drag = match hit {
+                                ScrollbarHit::HThumb => bars.h_thumb.map(|r| ScrollDrag {
+                                    axis: ScrollAxis::Horizontal,
+                                    grab: x - r.x,
+                                }),
+                                ScrollbarHit::VThumb => bars.v_thumb.map(|r| ScrollDrag {
+                                    axis: ScrollAxis::Vertical,
+                                    grab: y - r.y,
+                                }),
+                                ScrollbarHit::HTrack => self.sessions.get_mut(&id).and_then(|s| {
+                                    s.scroll.press_track(ScrollAxis::Horizontal, (x, y), &bars)
+                                }),
+                                ScrollbarHit::VTrack => self.sessions.get_mut(&id).and_then(|s| {
+                                    s.scroll.press_track(ScrollAxis::Vertical, (x, y), &bars)
+                                }),
+                                ScrollbarHit::Corner => None,
+                            };
+                            if let Some(m) = self.win.as_mut() {
+                                m.scroll_drag = drag.map(|d| (id, d));
+                                m.scroll_hover = Some(hit);
+                                m.pressed_in = None;
+                                m.ui.session_focus = true;
+                            }
+                            self.apply_cursor();
+                            self.dirty();
+                            return;
+                        }
+                    } else if self
+                        .win
+                        .as_mut()
+                        .is_some_and(|m| m.scroll_drag.take().is_some())
+                    {
+                        let next_hover = self.scrollbar_at(x, y).map(|(_, _, h)| h);
+                        if let Some(m) = self.win.as_mut() {
+                            m.scroll_hover = next_hover;
+                        }
+                        self.apply_cursor();
+                        self.dirty();
+                        return;
+                    }
+                }
                 let target = self.mouse_to_session(x, y);
                 if let Some((id, fx, fy)) = target {
                     self.send(
@@ -3060,10 +3419,45 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.last_input = std::time::Instant::now();
-                let Some((x, y)) = self.win.as_ref().map(|m| m.cursor) else {
+                let Some((x, y, scale)) = self
+                    .win
+                    .as_ref()
+                    .map(|m| (m.cursor.0, m.cursor.1, m.ui.scale))
+                else {
                     return;
                 };
-                if let Some((id, fx, fy)) = self.mouse_to_session(x, y) {
+                if let Some((id, bars, hit)) = self.scrollbar_at(x, y) {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(lx, ly) => {
+                            let step = 48.0 * scale;
+                            let mut px = (-lx * step).round() as i32;
+                            let mut py = (-ly * step).round() as i32;
+                            if matches!(hit, ScrollbarHit::HThumb | ScrollbarHit::HTrack) && px == 0
+                            {
+                                px = py;
+                                py = 0;
+                            }
+                            (px, py)
+                        }
+                        MouseScrollDelta::PixelDelta(p) => {
+                            let mut px = (-p.x).round() as i32;
+                            let mut py = (-p.y).round() as i32;
+                            if matches!(hit, ScrollbarHit::HThumb | ScrollbarHit::HTrack) && px == 0
+                            {
+                                px = py;
+                                py = 0;
+                            }
+                            (px, py)
+                        }
+                    };
+                    if self
+                        .sessions
+                        .get_mut(&id)
+                        .is_some_and(|s| s.scroll.pan(dx, dy, bars.max_x, bars.max_y))
+                    {
+                        self.dirty();
+                    }
+                } else if let Some((id, fx, fy)) = self.mouse_to_session(x, y) {
                     self.send(id, session::wheel(delta, (fx, fy)).into_iter().collect());
                 } else {
                     let lines = match delta {
@@ -3376,7 +3770,7 @@ impl App {
         }
         if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
             t.spanned = false;
-            t.fit = true;
+            t.display_mode = DisplayMode::Resize;
         }
         if let Some(m) = &self.win {
             m.gfx.window.focus_window();
@@ -3660,5 +4054,89 @@ mod tests {
         assert_eq!(account("CORP", "alice@corp.local"), "alice@corp.local");
         assert_eq!(account("", "alice"), "alice");
         assert_eq!(account("CORP", "  "), "");
+    }
+
+    #[test]
+    fn blit_session_handles_resize_smart_size_and_actual_modes() {
+        let mut fb = rdp::Framebuffer::new(40, 20);
+        for y in 0..20 {
+            for x in 0..40 {
+                fb.pixels[y * 40 + x] = ((x as u32 * 5) << 16) | ((y as u32 * 10) << 8) | 0x40;
+            }
+        }
+        let area = Rect::new(10, 10, 80, 60);
+        let colors = ScrollbarColors {
+            track: 0x151920,
+            thumb: 0x343c48,
+            thumb_hover: 0x454f5e,
+            thumb_active: 0x2ec4b6,
+            border: 0x1e232b,
+        };
+
+        // 1. Resize mode blits 1:1 and clears scroll offset
+        let mut frame = vec![0x010203u32; 120 * 100];
+        let mut scroll = ScrollState { x: 15, y: 8 };
+        let written = blit_session(
+            &fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Resize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(Rect::new(10, 10, 40, 20)));
+        assert_eq!(scroll, ScrollState::default());
+        assert_eq!(frame[10 * 120 + 10], fb.pixels[0]);
+
+        // 2. SmartSize fills letterbox bars and scales to fit 80x40 centered vertically
+        let mut frame = vec![0x111111u32; 120 * 100];
+        let written = blit_session(
+            &fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::SmartSize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(frame[10 * 120 + 10], 0x0a0c10, "top letterbox bar");
+        assert_eq!(frame[69 * 120 + 10], 0x0a0c10, "bottom letterbox bar");
+
+        // 3. Actual mode on oversized desktop clamps scroll and paints scrollbars
+        let big = rdp::Framebuffer::new(200, 120);
+        let mut frame = vec![0u32; 120 * 100];
+        let mut scroll = ScrollState { x: 9999, y: 9999 };
+        let written = blit_session(
+            &big,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Actual,
+            &mut scroll,
+            12,
+            Some(ScrollbarHit::VThumb),
+            Some(ScrollAxis::Horizontal),
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(scroll, ScrollState { x: 132, y: 72 });
+        assert_eq!(frame[69 * 120 + 89], colors.track);
     }
 }

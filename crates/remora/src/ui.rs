@@ -11,6 +11,7 @@ use ffwd_render::{Canvas, FontId, Rect, TextEngine};
 
 use crate::icons::Icon;
 use crate::kit::{self, Button, Font, Hint as KitHint, Kit, Lead, Segment, State, Variant};
+use crate::scale::DisplayMode;
 use crate::store::{
     AppEntry, COMPRESSION, Connection, Group, Inherit, KeyboardMode, Opens, PRESETS, Protocol,
     Quality, SessionOptions, Store, WinKeys, default_app_name, normalize_path, parent_of,
@@ -494,7 +495,7 @@ pub struct Tab {
     pub printers: bool,
     pub sound: bool,
     pub smart_cards: bool,
-    pub fit: bool,
+    pub display_mode: DisplayMode,
     /// Remote desktop scale in percent; None follows this PC's scaling.
     pub scale: Option<u32>,
     pub drives: Vec<SharedDrive>,
@@ -593,7 +594,7 @@ pub enum Action {
     SetSmartCards(u64, bool),
     /// Share a serial or parallel port ("COM3") or stop sharing it.
     SetPort(u64, String, bool),
-    SetFit(u64, bool),
+    SetDisplayMode(u64, DisplayMode),
     SetScale(u64, Option<u32>),
     AddDrive(u64, String),
     RemoveDrive(u64, usize),
@@ -1635,8 +1636,12 @@ impl Ui {
             }
             Hit::Fit(id) => {
                 let t = self.tab_mut(id)?;
-                t.fit = !t.fit;
-                return Some(Action::SetFit(id, t.fit));
+                t.display_mode = if t.display_mode == DisplayMode::Resize {
+                    DisplayMode::Actual
+                } else {
+                    DisplayMode::Resize
+                };
+                return Some(Action::SetDisplayMode(id, t.display_mode));
             }
             Hit::AddDrive(id) => return self.add_drive(id),
             Hit::RemoveDrive(id, i) => return Some(Action::RemoveDrive(id, i)),
