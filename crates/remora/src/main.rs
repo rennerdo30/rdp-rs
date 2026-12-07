@@ -597,47 +597,77 @@ fn main() {
     }
 }
 
-/// The command line's certificate check (RDP-54): `known_hosts.json` first;
-/// a new or changed certificate is asked about when stdin is a console,
-/// and refused otherwise (pass `--expect-fingerprint` in scripts).
-fn console_certificate_check() -> rdp::CertificateCheck {
-    rdp::CertificateCheck(std::sync::Arc::new(|c: &rdp::ServerCertificate| {
-        let fp = known_hosts::hex(&c.sha256);
-        let known = known_hosts::lookup(&c.host, c.port);
-        if known.as_deref() == Some(fp.as_str()) {
-            return true;
-        }
-        let what = if known.is_some() {
+fn check_console_cert_with(
+    c: &rdp::ServerCertificate,
+    fp: &str,
+    lookup: known_hosts::Lookup,
+    ask: impl FnOnce(&str) -> bool,
+    remember: impl FnOnce(&str, u16, &str) -> Result<(), String>,
+) -> bool {
+    let what = match lookup {
+        known_hosts::Lookup::Trusted => return true,
+        known_hosts::Lookup::New => "not known yet",
+        known_hosts::Lookup::Changed(previous) => {
+            rdp::trace!(
+                "cert: {}:{} fingerprint changed (previously {previous})",
+                c.host,
+                c.port
+            );
             "CHANGED since you last trusted it"
-        } else {
-            "not known yet"
-        };
-        eprintln!(
-            "The certificate of {}:{} is {what}.
-SHA-256 {}",
-            c.host,
-            c.port,
-            c.fingerprint()
-        );
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
+        }
+        known_hosts::Lookup::StoreError(err) => {
             eprintln!(
-                "refused: no console to ask; connect once interactively, or pass --expect-fingerprint {fp}"
+                "refused: cannot read or parse known_hosts.json ({err}); fix or remove it, or pass --expect-fingerprint {fp}"
             );
             return false;
         }
-        eprint!("Trust it and remember it on this PC? [y/N] ");
-        let mut answer = String::new();
-        let yes = std::io::stdin().read_line(&mut answer).is_ok()
-            && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes");
-        if !yes {
-            eprintln!("refused");
-            return false;
-        }
-        if let Err(e) = known_hosts::remember(&c.host, c.port, &fp) {
-            eprintln!("warning: cannot remember the certificate: {e}");
-        }
-        true
+    };
+    eprintln!(
+        "The certificate of {}:{} is {what}.\nSHA-256 {}",
+        c.host,
+        c.port,
+        c.fingerprint()
+    );
+    if !ask(fp) {
+        return false;
+    }
+    if let Err(e) = remember(&c.host, c.port, fp) {
+        eprintln!("warning: cannot remember the certificate: {e}");
+    }
+    true
+}
+
+/// The command line's certificate check (RDP-54): `known_hosts.json` first;
+/// a store error refuses immediately (fail closed); a new or changed
+/// certificate is asked about when stdin is a console, and refused otherwise
+/// (pass `--expect-fingerprint` in scripts).
+fn console_certificate_check() -> rdp::CertificateCheck {
+    rdp::CertificateCheck(std::sync::Arc::new(|c: &rdp::ServerCertificate| {
+        let fp = known_hosts::hex(&c.sha256);
+        let lookup = known_hosts::check(&c.host, c.port, &fp);
+        check_console_cert_with(
+            c,
+            &fp,
+            lookup,
+            |fp| {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    eprintln!(
+                        "refused: no console to ask; connect once interactively, or pass --expect-fingerprint {fp}"
+                    );
+                    return false;
+                }
+                eprint!("Trust it and remember it on this PC? [y/N] ");
+                let mut answer = String::new();
+                let yes = std::io::stdin().read_line(&mut answer).is_ok()
+                    && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes");
+                if !yes {
+                    eprintln!("refused");
+                }
+                yes
+            },
+            known_hosts::remember,
+        )
     }))
 }
 
@@ -1134,4 +1164,82 @@ fn normalize_fingerprint(s: &str) -> String {
         .filter(char::is_ascii_hexdigit)
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cert() -> rdp::ServerCertificate {
+        rdp::ServerCertificate {
+            host: "pc.example".into(),
+            port: 3389,
+            der: Vec::new(),
+            sha256: [0xAB; 32],
+        }
+    }
+
+    #[test]
+    fn console_cert_check_fails_closed_on_store_error() {
+        let cert = sample_cert();
+        let fp = known_hosts::hex(&cert.sha256);
+
+        let mut asked = false;
+        let mut remembered = false;
+        let ok = check_console_cert_with(
+            &cert,
+            &fp,
+            known_hosts::Lookup::StoreError("corrupted json".into()),
+            |_| {
+                asked = true;
+                true
+            },
+            |_, _, _| {
+                remembered = true;
+                Ok(())
+            },
+        );
+        assert!(!ok);
+        assert!(!asked, "must not prompt on StoreError");
+        assert!(!remembered, "must not write on StoreError");
+
+        let mut asked_trusted = false;
+        assert!(check_console_cert_with(
+            &cert,
+            &fp,
+            known_hosts::Lookup::Trusted,
+            |_| {
+                asked_trusted = true;
+                false
+            },
+            |_, _, _| Ok(()),
+        ));
+        assert!(!asked_trusted);
+
+        let mut saved_new = None;
+        assert!(check_console_cert_with(
+            &cert,
+            &fp,
+            known_hosts::Lookup::New,
+            |_| true,
+            |h, p, f| {
+                saved_new = Some((h.to_string(), p, f.to_string()));
+                Ok(())
+            },
+        ));
+        assert_eq!(saved_new, Some(("pc.example".into(), 3389, fp.clone())));
+
+        let mut saved_changed = false;
+        assert!(!check_console_cert_with(
+            &cert,
+            &fp,
+            known_hosts::Lookup::Changed("00".repeat(32)),
+            |_| false,
+            |_, _, _| {
+                saved_changed = true;
+                Ok(())
+            },
+        ));
+        assert!(!saved_changed);
+    }
 }

@@ -13,7 +13,7 @@ use zeroize::Zeroize;
 
 use crate::vault::{self, VaultKey};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
     pub name: String,
     pub host: String,
@@ -80,6 +80,59 @@ pub struct Connection {
     pub last_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_duration: Option<u64>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            host,
+            port,
+            user,
+            width,
+            height,
+            options,
+            password,
+            group,
+            gateway,
+            gateway_rpc,
+            kerberos,
+            legacy_security,
+            inherit,
+            opens,
+            apps,
+            protocol,
+            jump,
+            ssh_key,
+            pinned,
+            last_used,
+            last_duration,
+        } = self;
+        f.debug_struct("Connection")
+            .field("name", name)
+            .field("host", host)
+            .field("port", port)
+            .field("user", user)
+            .field("width", width)
+            .field("height", height)
+            .field("options", options)
+            .field("password", &password.as_ref().map(|_| "<redacted>"))
+            .field("group", group)
+            .field("gateway", gateway)
+            .field("gateway_rpc", gateway_rpc)
+            .field("kerberos", kerberos)
+            .field("legacy_security", legacy_security)
+            .field("inherit", inherit)
+            .field("opens", opens)
+            .field("apps", apps)
+            .field("protocol", protocol)
+            .field("jump", jump)
+            .field("ssh_key", ssh_key)
+            .field("pinned", pinned)
+            .field("last_used", last_used)
+            .field("last_duration", last_duration)
+            .finish()
+    }
 }
 
 /// What kind of connection it is.
@@ -185,7 +238,7 @@ impl Inherit {
 }
 
 /// A group of connections ("Work/Servers"): settings its members can inherit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Group {
     /// Full path, segments separated by '/'.
@@ -216,6 +269,41 @@ pub struct Group {
     /// one picked from the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<u8>,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            user,
+            password,
+            gateway,
+            gateway_rpc,
+            jump,
+            ssh_key,
+            kerberos,
+            width,
+            height,
+            options,
+            inherit,
+            color,
+        } = self;
+        f.debug_struct("Group")
+            .field("path", path)
+            .field("user", user)
+            .field("password", &password.as_ref().map(|_| "<redacted>"))
+            .field("gateway", gateway)
+            .field("gateway_rpc", gateway_rpc)
+            .field("jump", jump)
+            .field("ssh_key", ssh_key)
+            .field("kerberos", kerberos)
+            .field("width", width)
+            .field("height", height)
+            .field("options", options)
+            .field("inherit", inherit)
+            .field("color", color)
+            .finish()
+    }
 }
 
 impl Group {
@@ -1932,6 +2020,43 @@ mod tests {
             s.merge(Vec::new(), vec![rdp, ssh]),
             0,
             "duplicates still skip"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_connection_and_group_passwords() {
+        let conn = Connection {
+            name: "prod".into(),
+            host: "rdp.example".into(),
+            user: "alice".into(),
+            password: Some("hunter2-secret-pw".into()),
+            ..Connection::default()
+        };
+        let conn_dbg = format!("{conn:?}");
+        assert!(!conn_dbg.contains("hunter2-secret-pw"), "{conn_dbg}");
+        assert!(conn_dbg.contains("<redacted>"), "{conn_dbg}");
+
+        let group = Group {
+            path: "Work/Prod".into(),
+            user: "alice".into(),
+            password: Some("group-secret-pw".into()),
+            ..Group::default()
+        };
+        let group_dbg = format!("{group:?}");
+        assert!(!group_dbg.contains("group-secret-pw"), "{group_dbg}");
+        assert!(group_dbg.contains("<redacted>"), "{group_dbg}");
+
+        let conn_none = Connection::default();
+        let conn_none_dbg = format!("{conn_none:?}");
+        assert!(!conn_none_dbg.contains("<redacted>"), "{conn_none_dbg}");
+        assert!(conn_none_dbg.contains("password: None"), "{conn_none_dbg}");
+
+        let group_none = Group::default();
+        let group_none_dbg = format!("{group_none:?}");
+        assert!(!group_none_dbg.contains("<redacted>"), "{group_none_dbg}");
+        assert!(
+            group_none_dbg.contains("password: None"),
+            "{group_none_dbg}"
         );
     }
 }
