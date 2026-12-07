@@ -21,6 +21,14 @@ updates:
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
       default-days: 3
+    # Keep windows-core aligned with windows (0.62.x): #[implement] in
+    # crates/remora/src/clipboard/remote.rs expands against windows-core
+    # and must match the version re-exported by windows.
+    ignore:
+      - dependency-name: "windows-core"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
 
   - package-ecosystem: "github-actions"
     directory: "/"
