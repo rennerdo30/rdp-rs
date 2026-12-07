@@ -126,6 +126,26 @@ fn write_av_pairs(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+// ring 0.17 deprecated `constant_time::verify_slices_are_equal` without a replacement in `ring`.
+#[allow(deprecated)]
+fn verify_signature(
+    checksum: &[u8; 8],
+    seq_got: &[u8],
+    expected_mac: &[u8; 16],
+    seq_want: &[u8; 4],
+) -> bool {
+    if seq_got.len() != 4 {
+        return false;
+    }
+    let mut got = [0u8; 12];
+    got[..8].copy_from_slice(checksum);
+    got[8..].copy_from_slice(seq_got);
+    let mut want = [0u8; 12];
+    want[..8].copy_from_slice(&expected_mac[..8]);
+    want[8..].copy_from_slice(seq_want);
+    ring::constant_time::verify_slices_are_equal(&got, &want).is_ok()
+}
+
 struct Session {
     key_exch: bool,
     client_sign: [u8; 16],
@@ -218,8 +238,11 @@ impl Ntlm {
         let ti_len = r.u16()? as usize;
         r.skip(2)?;
         let ti_off = r.u32()? as usize;
+        let ti_end = ti_off
+            .checked_add(ti_len)
+            .ok_or_else(|| Error::Protocol("NTLM target info out of range".into()))?;
         let target_info = challenge
-            .get(ti_off..ti_off + ti_len)
+            .get(ti_off..ti_end)
             .ok_or_else(|| Error::Protocol("NTLM target info out of range".into()))?;
 
         if flags & NEGOTIATE_EXTENDED_SESSIONSECURITY == 0 {
@@ -334,7 +357,7 @@ impl Ntlm {
         if s.key_exch {
             s.client_seal.process(&mut checksum);
         }
-        s.client_seq += 1;
+        s.client_seq = s.client_seq.wrapping_add(1);
         let mut out = Vec::with_capacity(16 + data.len());
         out.put_u32(1);
         out.put_bytes(&checksum);
@@ -410,7 +433,7 @@ impl Ntlm {
         }
         let seq = s.server_seq.to_le_bytes();
         let expected = hmac_md5(&s.server_sign, &[&seq[..], &pdu[sign]].concat());
-        if checksum != expected[..8] || signature[12..16] != seq {
+        if !verify_signature(&checksum, &signature[12..16], &expected, &seq) {
             return Err(Error::Auth("RPC message signature mismatch".into()));
         }
         s.server_seq = s.server_seq.wrapping_add(1);
@@ -433,10 +456,10 @@ impl Ntlm {
         }
         let seq = s.server_seq.to_le_bytes();
         let expected = hmac_md5(&s.server_sign, &[&seq[..], &plain].concat());
-        if checksum != expected[..8] || data[12..16] != seq {
+        if !verify_signature(&checksum, &data[12..16], &expected, &seq) {
             return Err(Error::Auth("server message signature mismatch".into()));
         }
-        s.server_seq += 1;
+        s.server_seq = s.server_seq.wrapping_add(1);
         Ok(plain)
     }
 }
@@ -724,5 +747,78 @@ mod tests {
         bound_ntlm.negotiate();
         let auth_bound = bound_ntlm.authenticate(&injected).unwrap();
         assert_eq!(Ntlm::extract_channel_bindings(&auth_bound), Some(want));
+    }
+
+    #[test]
+    fn challenge_target_info_offset_overflow_is_rejected() {
+        let mut m = b"NTLMSSP\0".to_vec();
+        m.put_u32(2);
+        m.put_zeros(8);
+        m.put_u32(NEGOTIATE_EXTENDED_SESSIONSECURITY);
+        m.put_bytes(&[0x11; 8]);
+        m.put_zeros(8);
+        m.put_u16(16); // ti_len
+        m.put_u16(16);
+        m.put_u32(u32::MAX); // ti_off
+        let mut n = Ntlm::new("alice", "DOM", "secret", "WS");
+        n.negotiate();
+        assert!(matches!(n.authenticate(&m), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn encrypt_and_decrypt_wrap_sequence_number() {
+        let key = [0x42u8; 16];
+        let mut client = Ntlm::new("u", "", "p", "w");
+        let mut cs = session_with(&key, &key);
+        cs.client_seq = u32::MAX;
+        client.session = Some(cs);
+
+        let mut server = Ntlm::new("u", "", "p", "w");
+        let mut ss = session_with(&key, &key);
+        ss.server_seq = u32::MAX;
+        server.session = Some(ss);
+
+        let m1 = client.encrypt(b"first").unwrap();
+        let m2 = client.encrypt(b"second").unwrap();
+        assert_eq!(client.session.as_ref().unwrap().client_seq, 1);
+
+        assert_eq!(server.decrypt(&m1).unwrap(), b"first");
+        assert_eq!(server.decrypt(&m2).unwrap(), b"second");
+        assert_eq!(server.session.as_ref().unwrap().server_seq, 1);
+    }
+
+    #[test]
+    fn decrypt_and_unwrap_reject_bad_mac_and_seq() {
+        let key = [0x55u8; 16];
+        let mut client = Ntlm::new("u", "", "p", "w");
+        client.session = Some(session_with(&key, &key));
+        let sealed = client.encrypt(b"payload").unwrap();
+
+        let mut bad_mac = sealed.clone();
+        bad_mac[5] ^= 1;
+        let mut s = Ntlm::new("u", "", "p", "w");
+        s.session = Some(session_with(&key, &key));
+        assert!(matches!(s.decrypt(&bad_mac), Err(Error::Auth(_))));
+
+        let mut bad_seq = sealed.clone();
+        bad_seq[12] ^= 1;
+        let mut s = Ntlm::new("u", "", "p", "w");
+        s.session = Some(session_with(&key, &key));
+        assert!(matches!(s.decrypt(&bad_seq), Err(Error::Auth(_))));
+
+        let mut s = Ntlm::new("u", "", "p", "w");
+        s.session = Some(session_with(&key, &key));
+        assert!(matches!(s.decrypt(&sealed[..15]), Err(Error::Protocol(_))));
+
+        // unwrap_pdu rejects bad seq too
+        let mut pdu = vec![1u8; 32];
+        let mut sig = client.wrap_pdu(&mut pdu, Some(8..24), 0..32).unwrap();
+        sig[15] ^= 1;
+        let mut s = Ntlm::new("u", "", "p", "w");
+        s.session = Some(session_with(&key, &key));
+        assert!(matches!(
+            s.unwrap_pdu(&mut pdu, Some(8..24), 0..32, &sig),
+            Err(Error::Auth(_))
+        ));
     }
 }

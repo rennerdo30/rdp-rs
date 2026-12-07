@@ -379,3 +379,41 @@ fn credssp_with_cert_sends_rfc5929_channel_bindings() {
     let got_cb = handle.join().unwrap();
     assert_eq!(got_cb, expected_cb);
 }
+
+#[test]
+fn empty_server_public_key_is_rejected_without_panic() {
+    let (factory, _) = scripted(vec![(None, b"K1", false), (Some(b"R1"), b"", true)]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut srv, _) = listener.accept().unwrap();
+    let handle: JoinHandle<()> = std::thread::spawn(move || {
+        if read_req(&mut srv).is_some() {
+            reply(
+                &mut srv,
+                TsRequest {
+                    version: 4,
+                    nego_token: Some(b"R1".to_vec()),
+                    ..Default::default()
+                },
+            );
+            if read_req(&mut srv).is_some() {
+                reply(
+                    &mut srv,
+                    TsRequest {
+                        version: 4,
+                        pub_key_auth: Some(b"S>".to_vec()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    });
+    let mut f = Framer::new(sock);
+    f.set_read_timeout(Duration::from_millis(20)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pkg = factory(&params()).unwrap();
+    let res = authenticate_with(&mut f, b"", pkg.as_mut(), &params(), deadline);
+    drop(f);
+    handle.join().unwrap();
+    assert!(matches!(res, Err(Error::Protocol(_))));
+}

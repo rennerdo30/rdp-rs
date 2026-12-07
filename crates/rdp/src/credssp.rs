@@ -250,6 +250,9 @@ pub fn authenticate_with(
     params: &AuthParams<'_>,
     deadline: Instant,
 ) -> Result<()> {
+    if server_public_key.is_empty() {
+        return proto("CredSSP: empty server public key");
+    }
     // Step 2: negoTokens until the package's context is established. Until
     // the server has answered, assume it speaks our version: a package that
     // is done in one step (no mutual authentication) sends pubKeyAuth at once.
@@ -311,10 +314,16 @@ pub fn authenticate_with(
         sha256(&[SERVER_CLIENT_MAGIC, &nonce, server_public_key].concat()).to_vec()
     } else {
         let mut k = server_public_key.to_vec();
-        k[0] = k[0].wrapping_add(1);
+        let Some(first) = k.first_mut() else {
+            return proto("CredSSP: empty server public key");
+        };
+        *first = first.wrapping_add(1);
         k
     };
-    if plain != expected {
+    // ring 0.17 deprecated `constant_time::verify_slices_are_equal` without a replacement in `ring`.
+    #[allow(deprecated)]
+    let equal = ring::constant_time::verify_slices_are_equal(&plain, &expected).is_ok();
+    if !equal {
         return proto("CredSSP server public key binding mismatch (possible man in the middle)");
     }
 
