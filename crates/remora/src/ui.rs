@@ -48,6 +48,7 @@ mod editor;
 mod samples;
 mod settings;
 mod tabs;
+pub use editor::sample_form_enterprise;
 pub use samples::{
     sample, sample_apps_form, sample_apps_tab, sample_cert, sample_desktop_apps, sample_empty,
     sample_empty_found, sample_exit, sample_form, sample_form_gateway_rpc, sample_form_jump,
@@ -55,6 +56,7 @@ pub use samples::{
     sample_home_typed, sample_panel, sample_ports, sample_settings, sample_settings_found,
     sample_settings_import, sample_ssh_key, sample_tab_state,
 };
+pub use session_view::sample_ssh_passphrase;
 
 pub struct Fonts {
     pub ui: FontId,
@@ -178,6 +180,16 @@ pub enum Field {
     Jump,
     /// SSH key file: an SSH connection's own, or the jump host's.
     SshKey,
+    /// Separate RD Gateway user (`DOMAIN\user` or `user@domain`, RDP-106).
+    GatewayUser,
+    /// Separate RD Gateway password (RDP-106).
+    GatewayPassword,
+    /// Initial program instead of the desktop shell (RDP-106).
+    AlternateShell,
+    /// Working directory for `AlternateShell` (RDP-106).
+    WorkingDir,
+    /// Passphrase for an encrypted SSH jump-host key file (RDP-106).
+    SshPassphrase,
 }
 
 /// One sidebar row: a group, a connection, or one of a connection's
@@ -348,6 +360,7 @@ pub enum Hit {
     AddDrive(u64),
     RemoveDrive(u64, usize),
     CtrlAltDel(u64),
+    CtrlAltEnd(u64),
     Session(u64),
     WinMinimize,
     WinClose,
@@ -441,6 +454,18 @@ pub enum Hit {
     ShadowControl(usize),
     /// The palette's "Join a shared desktop": pick an invitation file.
     OpenInvitation,
+    /// Editor: duplicate the selected connection; export it as `.rdp`; toggle `/admin`.
+    Duplicate,
+    ExportRdp,
+    FormAdminConsole,
+    /// Session actions (RDP-106): screenshots, detach/re-attach window.
+    CopyScreenshot(u64),
+    SaveScreenshot(u64),
+    Detach(u64),
+    Reattach(u64),
+    /// Inline SSH jump-host key passphrase prompt.
+    SshPassphraseSubmit(u64),
+    SshPassphraseCancel(u64),
 }
 
 /// A RemoteApp session tab: the connection's apps and the open windows.
@@ -539,6 +564,8 @@ pub struct Tab {
     pub recording: bool,
     /// Shown on chosen monitors in their own windows, not in this tab.
     pub spanned: bool,
+    /// Shown in a detached OS window rather than inside this tab pane (RDP-106).
+    pub detached: bool,
     /// A RemoteApp session: apps in their own windows, no desktop picture.
     pub remote_app: Option<RemoteAppView>,
     /// The server the session was redirected to after logon (MS-RDPBCGR
@@ -561,6 +588,17 @@ pub struct Tab {
     /// A shared desktop (Desktop Sharing, a shadowed session): this
     /// participant's control level; None for a normal session (RDP-77).
     pub shared: Option<rdp::Control>,
+    /// Waiting for an encrypted SSH jump-host key passphrase (RDP-106).
+    pub ssh_passphrase: Option<SshPassphrasePrompt>,
+}
+
+/// Inline prompt for an encrypted SSH jump-host private key passphrase (RDP-106).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshPassphrasePrompt {
+    pub host: String,
+    pub port: u16,
+    pub key_file: std::path::PathBuf,
+    pub retry: bool,
 }
 
 /// A server certificate to trust or refuse.
@@ -611,6 +649,7 @@ pub enum Action {
     AddDrive(u64, String),
     RemoveDrive(u64, usize),
     CtrlAltDel(u64),
+    CtrlAltEnd(u64),
     /// A shared desktop: ask for control, or give it back (MS-RDPEMC).
     ShareControl(u64),
     WinMinimize,
@@ -736,6 +775,23 @@ pub enum Action {
     },
     /// Pick a Desktop Sharing invitation file and connect to it.
     PickInvitation,
+    /// Export the resolved connection to a `.rdp` file (RDP-104).
+    ExportRdp(Box<Connection>),
+    /// Copy the active session's framebuffer to the clipboard as CF_DIB (RDP-106).
+    CopyScreenshot(u64),
+    /// Save the active session's framebuffer to a PNG file (RDP-106).
+    SaveScreenshot {
+        id: u64,
+        stem: String,
+    },
+    /// Move the session into or back out of a detached floating window (RDP-106).
+    Detach(u64),
+    Reattach(u64),
+    /// User answer for an encrypted SSH jump-host private key passphrase (RDP-106).
+    SshPassphraseAnswer {
+        id: u64,
+        passphrase: Option<zeroize::Zeroizing<String>>,
+    },
 }
 
 pub enum Key {
@@ -768,6 +824,26 @@ pub enum Key {
     ToggleSidebar,
 }
 
+#[derive(Default)]
+struct SecretFields([TextField; 27]);
+
+impl Drop for SecretFields {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for f in [
+            Field::Password,
+            Field::GatewayPassword,
+            Field::SshPassphrase,
+            Field::Master,
+            Field::MasterConfirm,
+            Field::NewMaster,
+            Field::ImportPass,
+        ] {
+            self.0[f as usize].text.zeroize();
+        }
+    }
+}
+
 pub struct Ui {
     store: Store,
     selected: Option<usize>,
@@ -779,6 +855,8 @@ pub struct Ui {
     kerberos: bool,
     /// The edited connection allows legacy RDP security (never a group's).
     legacy_security: bool,
+    /// Connect to the server's console/admin session (`/admin`, never a group's).
+    admin_console: bool,
     /// The edited connection or group reaches its gateway over RPC over HTTP.
     gateway_rpc: bool,
     /// The edited connection's type (RDP or SSH).
@@ -800,7 +878,7 @@ pub struct Ui {
     /// Key derivation running.
     pub unlocking: bool,
     vault_error: Option<String>,
-    fields: [TextField; 22],
+    fields: SecretFields,
     size: usize,
     focus: Option<Field>,
     pub tabs: Vec<Tab>,
@@ -956,6 +1034,7 @@ impl Ui {
             inherit: Inherit::default(),
             kerberos: false,
             legacy_security: false,
+            admin_console: false,
             gateway_rpc: false,
             protocol: Protocol::Rdp,
             group_color: None,
@@ -1049,11 +1128,13 @@ impl Ui {
             forget: None,
             shadow: None,
         };
-        m.fields[Field::Password as usize] = TextField::secret();
-        m.fields[Field::Master as usize] = TextField::secret();
-        m.fields[Field::MasterConfirm as usize] = TextField::secret();
-        m.fields[Field::NewMaster as usize] = TextField::secret();
-        m.fields[Field::ImportPass as usize] = TextField::secret();
+        m.fields.0[Field::Password as usize] = TextField::secret();
+        m.fields.0[Field::GatewayPassword as usize] = TextField::secret();
+        m.fields.0[Field::SshPassphrase as usize] = TextField::secret();
+        m.fields.0[Field::Master as usize] = TextField::secret();
+        m.fields.0[Field::MasterConfirm as usize] = TextField::secret();
+        m.fields.0[Field::NewMaster as usize] = TextField::secret();
+        m.fields.0[Field::ImportPass as usize] = TextField::secret();
         m.store.adopt_groups();
         // The Connections tab opens on the Home view.
         m.go_home();
@@ -1063,12 +1144,86 @@ impl Ui {
         m
     }
 
+    pub(super) fn clear_secret(&mut self, f: Field) {
+        use zeroize::Zeroize;
+        let tf = self.field_mut(f);
+        tf.text.zeroize();
+        tf.set("");
+    }
+
+    /// Opens Settings ready to probe or import a dropped connection file.
+    pub fn open_import_settings(&mut self) {
+        self.clear_secret(Field::SshPassphrase);
+        self.active = None;
+        self.settings_open = true;
+        self.home_scroll = 0;
+        self.focus = None;
+    }
+
+    fn active_ssh_passphrase_id(&self) -> Option<u64> {
+        let id = self.active?;
+        self.tabs
+            .iter()
+            .find(|t| t.id == id && t.ssh_passphrase.is_some())
+            .map(|t| t.id)
+    }
+
+    fn submit_ssh_passphrase(&mut self, id: u64) -> Option<Action> {
+        let active_prompt = self
+            .tabs
+            .iter()
+            .any(|t| t.id == id && t.ssh_passphrase.is_some());
+        if !active_prompt {
+            return None;
+        }
+        if self.field(Field::SshPassphrase).text.is_empty() {
+            self.focus = Some(Field::SshPassphrase);
+            self.set_message("Enter the SSH key passphrase.", Tone::Muted);
+            return None;
+        }
+        let pass = zeroize::Zeroizing::new(self.field(Field::SshPassphrase).text.clone());
+        self.clear_secret(Field::SshPassphrase);
+        if self.focus == Some(Field::SshPassphrase) {
+            self.focus = None;
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.ssh_passphrase = None;
+        }
+        Some(Action::SshPassphraseAnswer {
+            id,
+            passphrase: Some(pass),
+        })
+    }
+
+    fn cancel_ssh_passphrase(&mut self, id: u64) -> Option<Action> {
+        let t = self.tab_mut(id)?;
+        t.ssh_passphrase.take()?;
+        self.clear_secret(Field::SshPassphrase);
+        if self.focus == Some(Field::SshPassphrase) {
+            self.focus = None;
+        }
+        Some(Action::SshPassphraseAnswer {
+            id,
+            passphrase: None,
+        })
+    }
+
+    fn save_screenshot_action(&self, id: u64) -> Option<Action> {
+        let t = self.tabs.iter().find(|t| t.id == id)?;
+        let stem = if t.name.trim().is_empty() {
+            t.host.clone()
+        } else {
+            t.name.clone()
+        };
+        Some(Action::SaveScreenshot { id, stem })
+    }
+
     fn field(&self, f: Field) -> &TextField {
-        &self.fields[f as usize]
+        &self.fields.0[f as usize]
     }
 
     fn field_mut(&mut self, f: Field) -> &mut TextField {
-        &mut self.fields[f as usize]
+        &mut self.fields.0[f as usize]
     }
 
     pub fn set_message(&mut self, text: impl Into<String>, tone: Tone) {
@@ -1293,6 +1448,7 @@ impl Ui {
                 self.new_connection_in(&g);
             }
             Hit::OpenSettings => {
+                self.clear_secret(Field::SshPassphrase);
                 self.settings_open = true;
                 self.active = None;
                 self.home_scroll = 0;
@@ -1377,6 +1533,7 @@ impl Ui {
             }
             Hit::FormKerberos => self.kerberos = !self.kerberos,
             Hit::FormLegacySecurity => self.legacy_security = !self.legacy_security,
+            Hit::FormAdminConsole => self.admin_console = !self.admin_console,
             Hit::FormGatewayRpc => self.gateway_rpc = !self.gateway_rpc,
             Hit::FormProtocol(i) => {
                 let new = if i == 1 { Protocol::Ssh } else { Protocol::Rdp };
@@ -1599,9 +1756,28 @@ impl Ui {
             Hit::Size(i) => self.size = i,
             Hit::Connect => return self.connect(),
             Hit::Save => self.save(),
+            Hit::Duplicate => self.duplicate_connection(),
+            Hit::ExportRdp => return self.export_rdp(),
             Hit::Delete => self.delete(),
-            Hit::Home => self.go_home(),
-            Hit::Tab(id) => self.active = Some(id),
+            Hit::Home => {
+                self.clear_secret(Field::SshPassphrase);
+                self.go_home();
+            }
+            Hit::Tab(id) => {
+                if self.active != Some(id) {
+                    self.clear_secret(Field::SshPassphrase);
+                }
+                self.active = Some(id);
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == id && t.ssh_passphrase.is_some())
+                {
+                    self.focus = Some(Field::SshPassphrase);
+                } else if self.focus == Some(Field::SshPassphrase) {
+                    self.focus = None;
+                }
+            }
             Hit::CloseTab(id) => return Some(Action::CloseTab(id)),
             Hit::Drawer => self.toggle_panel(),
             Hit::StatsOverlay => return self.toggle_stats(),
@@ -1715,6 +1891,13 @@ impl Ui {
             Hit::AddDrive(id) => return self.add_drive(id),
             Hit::RemoveDrive(id, i) => return Some(Action::RemoveDrive(id, i)),
             Hit::CtrlAltDel(id) => return Some(Action::CtrlAltDel(id)),
+            Hit::CtrlAltEnd(id) => return Some(Action::CtrlAltEnd(id)),
+            Hit::CopyScreenshot(id) => return Some(Action::CopyScreenshot(id)),
+            Hit::SaveScreenshot(id) => return self.save_screenshot_action(id),
+            Hit::Detach(id) => return Some(Action::Detach(id)),
+            Hit::Reattach(id) => return Some(Action::Reattach(id)),
+            Hit::SshPassphraseSubmit(id) => return self.submit_ssh_passphrase(id),
+            Hit::SshPassphraseCancel(id) => return self.cancel_ssh_passphrase(id),
             Hit::Session(_) => {}
             Hit::WinMinimize => return Some(Action::WinMinimize),
             Hit::WinClose => return Some(Action::WinClose),
@@ -1763,6 +1946,22 @@ impl Ui {
 
     pub fn store_is_vault(&self) -> bool {
         self.store.is_vault()
+    }
+
+    pub fn store_is_locked(&self) -> bool {
+        self.store.is_locked()
+    }
+
+    /// Shows the SSH jump-host key passphrase prompt in tab `id`.
+    pub fn open_ssh_passphrase(&mut self, id: u64, prompt: SshPassphrasePrompt) {
+        self.clear_secret(Field::SshPassphrase);
+        self.session_focus = false;
+        if let Some(t) = self.tab_mut(id) {
+            t.ssh_passphrase = Some(prompt);
+        }
+        if self.active == Some(id) {
+            self.focus = Some(Field::SshPassphrase);
+        }
     }
 
     pub fn focus_import(&mut self) {
@@ -1872,8 +2071,18 @@ impl Ui {
             }
             Key::Enter if self.settings_open && self.active.is_none() && !self.vault_setup => {}
             Key::Enter if self.vault_setup => return self.create_vault(),
+            Key::Enter if self.active_ssh_passphrase_id().is_some() => {
+                return self
+                    .active_ssh_passphrase_id()
+                    .and_then(|id| self.submit_ssh_passphrase(id));
+            }
             Key::Enter if self.active.is_none() => return self.connect(),
             Key::Enter => {}
+            Key::Esc if self.active_ssh_passphrase_id().is_some() => {
+                return self
+                    .active_ssh_passphrase_id()
+                    .and_then(|id| self.cancel_ssh_passphrase(id));
+            }
             Key::Esc => self.focus = None,
             Key::New => {
                 let g = self.context_group();
@@ -1905,8 +2114,14 @@ impl Ui {
                 } else {
                     (pos + n - 1) % n
                 };
+                self.clear_secret(Field::SshPassphrase);
                 self.active = ids[next];
                 self.session_focus = false;
+                if self.active_ssh_passphrase_id().is_some() {
+                    self.focus = Some(Field::SshPassphrase);
+                } else if self.focus == Some(Field::SshPassphrase) {
+                    self.focus = None;
+                }
             }
             Key::Tab | Key::BackTab if self.active.is_none() => {
                 let back = matches!(k, Key::BackTab);
@@ -2673,13 +2888,24 @@ fn session_action(r: &Connection, password: &str, app: Option<&AppEntry>) -> Act
     cfg.bitmap_cache_dir = crate::settings::bitmap_cache_dir(&r.host, r.port);
     // Opt-in per connection; never inherited from a group.
     cfg.legacy_security = r.legacy_security;
+    cfg.admin_console = r.admin_console;
+    let trim_opt = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    cfg.alternate_shell = trim_opt(&r.alternate_shell);
+    cfg.working_dir = trim_opt(&r.working_dir);
     #[cfg(windows)]
     if r.kerberos {
         cfg.auth = Some(crate::sspi::factory());
     }
     if let Some(gw) = parse_gateway(&r.gateway) {
-        // The gateway login uses the connection's credentials.
-        let mut g = rdp::GatewayConfig::new(&gw.0, &r.user, password);
+        let gw_user = {
+            let u = r.gateway_user.trim();
+            if u.is_empty() { r.user.as_str() } else { u }
+        };
+        let gw_pass = r.gateway_password.as_deref().unwrap_or(password);
+        let mut g = rdp::GatewayConfig::new(&gw.0, gw_user, gw_pass);
         g.port = gw.1;
         if r.gateway_rpc {
             g.transport = rdp::gateway::GatewayTransport::Rpc;
@@ -3647,5 +3873,140 @@ mod tests {
 
         m.remove_tab_volume(1);
         assert_eq!(m.tab_volume(1), 100);
+    }
+
+    #[test]
+    fn session_action_wires_enterprise_fields_and_gateway_creds() {
+        let c = Connection {
+            name: "App01".into(),
+            host: "app.corp.example".into(),
+            port: 3389,
+            user: "CORP\\alice".into(),
+            gateway: "rdg.corp.example".into(),
+            gateway_user: "GW\\svc".into(),
+            gateway_password: Some("gw-secret".into()),
+            gateway_rpc: true,
+            admin_console: true,
+            alternate_shell: " C:\\Tools\\pos.exe ".into(),
+            working_dir: " C:\\Tools ".into(),
+            ..Default::default()
+        };
+        match session_action(&c, "main-pw", None) {
+            Action::Connect { cfg, .. } => {
+                assert!(cfg.admin_console);
+                assert_eq!(cfg.alternate_shell.as_deref(), Some("C:\\Tools\\pos.exe"));
+                assert_eq!(cfg.working_dir.as_deref(), Some("C:\\Tools"));
+                let gw = cfg.gateway.as_ref().expect("gateway");
+                assert_eq!(gw.username, "GW\\svc");
+                assert_eq!(gw.password, "gw-secret");
+                assert_eq!(gw.transport, rdp::gateway::GatewayTransport::Rpc);
+            }
+            _ => panic!("expected Connect"),
+        }
+
+        // Empty gateway user/password falls back to main credentials.
+        let fallback = Connection {
+            name: "App02".into(),
+            host: "app2.corp.example".into(),
+            port: 3389,
+            user: "alice".into(),
+            gateway: "rdg.corp.example".into(),
+            ..Default::default()
+        };
+        match session_action(&fallback, "main-pw", None) {
+            Action::Connect { cfg, .. } => {
+                assert!(!cfg.admin_console);
+                assert!(cfg.alternate_shell.is_none());
+                assert!(cfg.working_dir.is_none());
+                let gw = cfg.gateway.as_ref().expect("gateway");
+                assert_eq!(gw.username, "alice");
+                assert_eq!(gw.password, "main-pw");
+            }
+            _ => panic!("expected Connect"),
+        }
+    }
+
+    #[test]
+    fn editor_saves_enterprise_fields_duplicates_and_exports_rdp() {
+        let mut store = Store::memory(vec![Connection {
+            name: "Prod".into(),
+            host: "prod.corp".into(),
+            port: 3389,
+            user: "alice".into(),
+            ..Default::default()
+        }]);
+        store.vault_sample();
+        let mut m = Ui::new(store, 1.0);
+        m.select(0);
+        m.field_mut(Field::Gateway).set("rdg.corp");
+        m.field_mut(Field::GatewayUser).set("GW\\alice");
+        m.field_mut(Field::GatewayPassword).set("gw-pass");
+        m.activate(Hit::SavePassword);
+        m.activate(Hit::FormAdminConsole);
+        m.field_mut(Field::AlternateShell).set("cmd.exe");
+        m.field_mut(Field::WorkingDir).set("C:\\Work");
+        m.activate(Hit::Save);
+
+        let saved = &m.store.connections[0];
+        assert_eq!(saved.gateway_user, "GW\\alice");
+        assert_eq!(saved.gateway_password.as_deref(), Some("gw-pass"));
+        assert!(saved.admin_console);
+        assert_eq!(saved.alternate_shell, "cmd.exe");
+        assert_eq!(saved.working_dir, "C:\\Work");
+
+        match m.activate(Hit::ExportRdp) {
+            Some(Action::ExportRdp(conn)) => {
+                assert_eq!(conn.name, "Prod");
+                assert!(conn.admin_console);
+                assert_eq!(conn.alternate_shell, "cmd.exe");
+                assert_eq!(conn.working_dir, "C:\\Work");
+            }
+            _ => panic!("expected ExportRdp"),
+        }
+
+        m.activate(Hit::Duplicate);
+        assert_eq!(m.store.connections.len(), 2);
+        assert_eq!(m.selected, Some(1));
+        assert!(m.store.connections[1].admin_console);
+        assert_eq!(m.store.connections[1].gateway_user, "GW\\alice");
+        assert!(m.field(Field::GatewayPassword).text.is_empty());
+    }
+
+    #[test]
+    fn ssh_passphrase_prompt_submits_retries_cancels_and_zeroizes() {
+        let mut m = sample_ssh_passphrase();
+        let tab_id = m.active.expect("active SSH passphrase tab");
+        assert_eq!(m.focus, Some(Field::SshPassphrase));
+        for ch in "hunter2".chars() {
+            m.key(Key::Char(ch));
+        }
+        match m.key(Key::Enter) {
+            Some(Action::SshPassphraseAnswer { id, passphrase }) => {
+                assert_eq!(id, tab_id);
+                assert_eq!(passphrase.as_deref().map(String::as_str), Some("hunter2"));
+            }
+            _ => panic!("expected passphrase submit on Enter"),
+        }
+        assert!(m.field(Field::SshPassphrase).text.is_empty());
+        assert!(m.tab_mut(tab_id).unwrap().ssh_passphrase.is_none());
+
+        // Retry prompt: typing then pressing Esc cancels and wipes field.
+        m.tab_mut(tab_id).unwrap().ssh_passphrase = Some(SshPassphrasePrompt {
+            host: "bastion.corp".into(),
+            port: 22,
+            key_file: std::path::PathBuf::from("C:\\Users\\alice\\.ssh\\id_ed25519"),
+            retry: true,
+        });
+        m.focus = Some(Field::SshPassphrase);
+        m.key(Key::Char('x'));
+        match m.key(Key::Esc) {
+            Some(Action::SshPassphraseAnswer { id, passphrase }) => {
+                assert_eq!(id, tab_id);
+                assert!(passphrase.is_none());
+            }
+            _ => panic!("expected passphrase cancel on Esc"),
+        }
+        assert!(m.field(Field::SshPassphrase).text.is_empty());
+        assert!(m.tab_mut(tab_id).unwrap().ssh_passphrase.is_none());
     }
 }

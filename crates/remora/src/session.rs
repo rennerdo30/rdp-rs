@@ -453,6 +453,24 @@ pub fn ctrl_alt_del() -> Vec<InputEvent> {
     ]
 }
 
+/// Ctrl+Alt+End as Set 1 make/break scancodes (extended `0x4F` for End), opening
+/// the remote Windows Security screen inside an RDP session (MS-RDPBCGR 2.2.8.1.1.3.1.1.1).
+pub fn ctrl_alt_end() -> Vec<InputEvent> {
+    let k = |scancode, extended, down| InputEvent::Key {
+        scancode,
+        extended,
+        down,
+    };
+    vec![
+        k(0x1D, false, true),
+        k(0x38, false, true),
+        k(0x4F, true, true),
+        k(0x4F, true, false),
+        k(0x38, false, false),
+        k(0x1D, false, false),
+    ]
+}
+
 pub fn release_modifiers() -> Vec<InputEvent> {
     [
         (0x1D, false),
@@ -629,5 +647,31 @@ mod tests {
         assert!(slot.lock().unwrap().is_none(), "tap detached cleanly");
         w.close();
         w.thread.take().map(|t| t.join());
+    }
+
+    #[test]
+    fn ctrl_alt_end_presses_and_releases_in_reverse_order() {
+        let seq: Vec<(u8, bool, bool)> = ctrl_alt_end()
+            .into_iter()
+            .map(|e| match e {
+                InputEvent::Key {
+                    scancode,
+                    extended,
+                    down,
+                } => (scancode, extended, down),
+                _ => panic!("expected Key event"),
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (0x1D, false, true),
+                (0x38, false, true),
+                (0x4F, true, true),
+                (0x4F, true, false),
+                (0x38, false, false),
+                (0x1D, false, false),
+            ]
+        );
     }
 }

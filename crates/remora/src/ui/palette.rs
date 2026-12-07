@@ -96,11 +96,16 @@ pub enum Command {
     Reconnect(u64),
     CloseTab(u64),
     CtrlAltDel(u64),
+    CtrlAltEnd(u64),
+    CopyScreenshot(u64),
+    SaveScreenshot(u64),
     /// The session's Keyboard setting (RDP-32).
     Keyboard(u64, KeyboardMode),
     FullScreen,
     DisplayMode(u64, DisplayMode),
     Unspan(u64),
+    Detach(u64),
+    Reattach(u64),
     Clipboard(u64),
     Sound(u64),
     Microphone(u64),
@@ -155,6 +160,9 @@ impl Command {
             Command::Reconnect(id) => Hit::Reconnect(id),
             Command::CloseTab(id) => Hit::CloseTab(id),
             Command::CtrlAltDel(id) => Hit::CtrlAltDel(id),
+            Command::CtrlAltEnd(id) => Hit::CtrlAltEnd(id),
+            Command::CopyScreenshot(id) => Hit::CopyScreenshot(id),
+            Command::SaveScreenshot(id) => Hit::SaveScreenshot(id),
             Command::Keyboard(id, k) => Hit::TabKeyboard(
                 id,
                 KeyboardMode::ALL
@@ -171,6 +179,8 @@ impl Command {
                     .unwrap_or_default(),
             ),
             Command::Unspan(id) => Hit::Unspan(id),
+            Command::Detach(id) => Hit::Detach(id),
+            Command::Reattach(id) => Hit::Reattach(id),
             Command::Clipboard(id) => Hit::Clipboard(id),
             Command::Sound(id) => Hit::Sound(id),
             Command::Microphone(id) => Hit::Microphone(id),
@@ -549,6 +559,18 @@ impl Ui {
                     "Show",
                 );
             }
+            if t.detached && live {
+                push(
+                    Command::Reattach(id),
+                    s,
+                    "Re-attach window".into(),
+                    "Brings the detached session back into this tab".into(),
+                    "reattach dock return window tab",
+                    Lead::Icon(Icon::Monitor, Tone::Accent),
+                    Chip::None,
+                    "Re-attach",
+                );
+            }
             if !apps {
                 let (title, icon) = if self.fullscreen {
                     ("Exit full screen", Icon::ExitFullscreen)
@@ -798,6 +820,48 @@ impl Ui {
                         Chip::None,
                         "Send",
                     );
+                    push(
+                        Command::CtrlAltEnd(id),
+                        s,
+                        "Send Ctrl+Alt+End".into(),
+                        "Opens the remote Windows Security screen inside RDP".into(),
+                        "ctrl alt end security screen",
+                        Lead::Icon(Icon::Keyboard, Tone::Neutral),
+                        Chip::None,
+                        "Send",
+                    );
+                    push(
+                        Command::CopyScreenshot(id),
+                        s,
+                        "Copy screenshot".into(),
+                        "Copies the session picture to the clipboard".into(),
+                        "screenshot copy image clipboard capture",
+                        Lead::Icon(Icon::Copy, Tone::Neutral),
+                        Chip::None,
+                        "Copy",
+                    );
+                    push(
+                        Command::SaveScreenshot(id),
+                        s,
+                        "Save screenshot…".into(),
+                        "Saves the session picture as a PNG image".into(),
+                        "screenshot save png export image",
+                        Lead::Icon(Icon::Download, Tone::Neutral),
+                        Chip::None,
+                        "Save…",
+                    );
+                    if !t.detached {
+                        push(
+                            Command::Detach(id),
+                            s,
+                            "Detach window".into(),
+                            "Moves the session into its own window".into(),
+                            "detach popout separate window",
+                            Lead::Icon(Icon::Window, Tone::Neutral),
+                            Chip::None,
+                            "Detach",
+                        );
+                    }
                 }
                 // A shared desktop (RDP-77): control is the sharer's to give.
                 if let Some(level) = t.shared {
@@ -2145,5 +2209,25 @@ mod tests {
         m.mouse_up(4, h as i32 - 4);
         assert!(m.palette.is_none(), "a click on the dimmed window closes");
         assert!(m.store.connections.len() == 4, "and runs nothing");
+    }
+
+    #[test]
+    fn enterprise_session_commands_follow_detached_state() {
+        let mut m = super::super::sample(true);
+        let cmds: Vec<Command> = m.palette_entries().into_iter().map(|e| e.cmd).collect();
+        for want in [
+            Command::CtrlAltEnd(1),
+            Command::CopyScreenshot(1),
+            Command::SaveScreenshot(1),
+            Command::Detach(1),
+        ] {
+            assert!(cmds.contains(&want), "missing {want:?}");
+        }
+        assert!(!cmds.contains(&Command::Reattach(1)));
+
+        m.tab_mut(1).unwrap().detached = true;
+        let cmds: Vec<Command> = m.palette_entries().into_iter().map(|e| e.cmd).collect();
+        assert!(cmds.contains(&Command::Reattach(1)));
+        assert!(!cmds.contains(&Command::Detach(1)));
     }
 }

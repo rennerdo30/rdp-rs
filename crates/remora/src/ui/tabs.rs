@@ -44,6 +44,7 @@ impl Ui {
             cam: None,
             recording: false,
             spanned: false,
+            detached: false,
             remote_app: None,
             redirected_to: None,
             network: None,
@@ -54,6 +55,7 @@ impl Ui {
             live: Live::default(),
             helper: HelperView::default(),
             shared: None,
+            ssh_passphrase: None,
         });
         self.active = Some(id);
         self.session_focus = false;
@@ -63,15 +65,22 @@ impl Ui {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
+        let was_active = self.active == Some(id);
         self.session_ended(id);
         self.tabs.remove(i);
-        if self.active == Some(id) {
+        if was_active {
+            self.clear_secret(Field::SshPassphrase);
             self.active = if self.tabs.is_empty() {
                 None
             } else {
                 Some(self.tabs[i.min(self.tabs.len() - 1)].id)
             };
             self.session_focus = false;
+            if self.active_ssh_passphrase_id().is_some() {
+                self.focus = Some(Field::SshPassphrase);
+            } else if self.focus == Some(Field::SshPassphrase) {
+                self.focus = None;
+            }
         }
     }
 

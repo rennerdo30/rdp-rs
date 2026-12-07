@@ -9,7 +9,7 @@ pub(super) const APP_PROGRAM_EMPTY_ERR: &str =
 const UDP_HINT: &str = "Graphics and sound over UDP when the server offers it; TCP if UDP fails";
 
 /// Fields cleared for a new connection or group.
-const FORM: [Field; 14] = [
+const FORM: [Field; 18] = [
     Field::Name,
     Field::Host,
     Field::Port,
@@ -17,6 +17,10 @@ const FORM: [Field; 14] = [
     Field::Password,
     Field::GroupPath,
     Field::Gateway,
+    Field::GatewayUser,
+    Field::GatewayPassword,
+    Field::AlternateShell,
+    Field::WorkingDir,
     Field::AppProgram,
     Field::AppName,
     Field::AppArgs,
@@ -38,9 +42,14 @@ impl Ui {
         self.field_mut(Field::Host).set(&c.host);
         self.field_mut(Field::Port).set(&c.port.to_string());
         self.field_mut(Field::User).set(&c.user);
-        self.field_mut(Field::Password).set("");
+        self.clear_secret(Field::Password);
         self.field_mut(Field::GroupPath).set(&c.group);
         self.field_mut(Field::Gateway).set(&c.gateway);
+        self.field_mut(Field::GatewayUser).set(&c.gateway_user);
+        self.clear_secret(Field::GatewayPassword);
+        self.field_mut(Field::AlternateShell)
+            .set(&c.alternate_shell);
+        self.field_mut(Field::WorkingDir).set(&c.working_dir);
         self.field_mut(Field::Jump).set(&c.jump);
         self.field_mut(Field::SshKey).set(&c.ssh_key);
         self.protocol = c.protocol;
@@ -48,6 +57,7 @@ impl Ui {
             .set(c.options.helper.fingerprint.as_deref().unwrap_or(""));
         self.kerberos = c.kerberos;
         self.legacy_security = c.legacy_security;
+        self.admin_console = c.admin_console;
         self.gateway_rpc = c.gateway_rpc;
         self.size = size_index(c.width, c.height);
         self.opts = c.options.clone();
@@ -61,7 +71,7 @@ impl Ui {
         ] {
             self.field_mut(f).set("");
         }
-        self.save_password = c.password.is_some();
+        self.save_password = c.password.is_some() || c.gateway_password.is_some();
         self.inherit = c.inherit;
         self.focus = Some(if c.protocol == Protocol::Ssh {
             Field::Host
@@ -80,18 +90,22 @@ impl Ui {
         for f in FORM {
             self.field_mut(f).set("");
         }
+        self.clear_secret(Field::Password);
+        self.clear_secret(Field::GatewayPassword);
         self.field_mut(Field::Name).set(g.name());
         self.field_mut(Field::GroupPath).set(g.parent());
         self.field_mut(Field::User).set(&g.user);
         self.field_mut(Field::Gateway).set(&g.gateway);
+        self.field_mut(Field::GatewayUser).set(&g.gateway_user);
         self.field_mut(Field::Jump).set(&g.jump);
         self.field_mut(Field::SshKey).set(&g.ssh_key);
         self.kerberos = g.kerberos;
+        self.admin_console = false;
         self.gateway_rpc = g.gateway_rpc;
         self.group_color = g.color;
         self.size = size_index(g.width, g.height);
         self.opts = g.options.clone();
-        self.save_password = g.password.is_some();
+        self.save_password = g.password.is_some() || g.gateway_password.is_some();
         self.inherit = g.inherit;
         self.focus = None;
     }
@@ -118,10 +132,13 @@ impl Ui {
         for f in FORM {
             self.field_mut(f).set("");
         }
+        self.clear_secret(Field::Password);
+        self.clear_secret(Field::GatewayPassword);
         self.field_mut(Field::Port).set("3389");
         self.field_mut(Field::GroupPath).set(group);
         self.protocol = Protocol::Rdp;
         self.legacy_security = false;
+        self.admin_console = false;
         self.size = 0;
         self.opts = SessionOptions::default();
         self.opens = Opens::Desktop;
@@ -144,6 +161,9 @@ impl Ui {
         for f in FORM {
             self.field_mut(f).set("");
         }
+        self.clear_secret(Field::Password);
+        self.clear_secret(Field::GatewayPassword);
+        self.admin_console = false;
         self.field_mut(Field::GroupPath).set(&parent);
         self.size = 0;
         self.opts = SessionOptions::default();
@@ -182,6 +202,37 @@ impl Ui {
         let typed = &self.field(Field::Password).text;
         if typed.is_empty() {
             self.own_password().cloned()
+        } else {
+            Some(typed.clone())
+        }
+    }
+
+    /// The saved RD Gateway password of the edited connection or group.
+    fn own_gateway_password(&self) -> Option<&String> {
+        match &self.group_edit {
+            Some(Some(path)) => self
+                .store
+                .group_index(path)
+                .and_then(|i| self.store.groups[i].gateway_password.as_ref()),
+            Some(None) => None,
+            None => self
+                .selected
+                .and_then(|i| self.store.connections.get(i))
+                .and_then(|c| c.gateway_password.as_ref()),
+        }
+    }
+
+    /// The RD Gateway password to store: what was typed, else the saved one (vault only).
+    fn form_gateway_password(&self, inherited: bool) -> Option<String> {
+        if inherited {
+            return self.own_gateway_password().cloned();
+        }
+        if !(self.save_password && self.store.is_vault()) {
+            return None;
+        }
+        let typed = &self.field(Field::GatewayPassword).text;
+        if typed.is_empty() {
+            self.own_gateway_password().cloned()
         } else {
             Some(typed.clone())
         }
@@ -282,6 +333,27 @@ impl Ui {
             group: normalize_path(&self.field(Field::GroupPath).text),
             gateway,
             gateway_rpc: self.gateway_rpc,
+            gateway_user: if ssh {
+                String::new()
+            } else {
+                self.field(Field::GatewayUser).text.trim().to_string()
+            },
+            gateway_password: if ssh {
+                None
+            } else {
+                self.form_gateway_password(inherit.credentials)
+            },
+            admin_console: !ssh && self.admin_console,
+            alternate_shell: if ssh {
+                String::new()
+            } else {
+                self.field(Field::AlternateShell).text.trim().to_string()
+            },
+            working_dir: if ssh {
+                String::new()
+            } else {
+                self.field(Field::WorkingDir).text.trim().to_string()
+            },
             kerberos: self.kerberos,
             legacy_security: self.legacy_security,
             inherit,
@@ -294,7 +366,6 @@ impl Ui {
             pinned: kept.0,
             last_used: kept.1,
             last_duration: kept.2,
-            ..Default::default()
         })
     }
 
@@ -464,6 +535,8 @@ impl Ui {
             password: self.form_password(inherit.credentials),
             gateway: self.field(Field::Gateway).text.trim().to_string(),
             gateway_rpc: self.gateway_rpc,
+            gateway_user: self.field(Field::GatewayUser).text.trim().to_string(),
+            gateway_password: self.form_gateway_password(inherit.credentials),
             jump: self.field(Field::Jump).text.trim().to_string(),
             ssh_key: self.field(Field::SshKey).text.trim().to_string(),
             kerberos: self.kerberos,
@@ -472,7 +545,6 @@ impl Ui {
             options: self.opts.clone(),
             inherit,
             color: self.group_color,
-            ..Default::default()
         })
     }
 
@@ -555,6 +627,43 @@ impl Ui {
         self.go_home();
     }
 
+    pub(super) fn duplicate_connection(&mut self) {
+        if self.group_edit.is_some() {
+            return;
+        }
+        let Some(i) = self.selected else { return };
+        let names: Vec<&str> = self
+            .store
+            .connections
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let dup = self.store.connections[i].duplicate(&names);
+        let name = dup.name.clone();
+        let next = i + 1;
+        self.store.connections.insert(next, dup);
+        self.select(next);
+        match self.store.save() {
+            Ok(()) => self.set_message(format!("Duplicated as {name}."), Tone::Muted),
+            Err(e) => self.set_message(e, Tone::Danger),
+        }
+    }
+
+    pub(super) fn export_rdp(&mut self) -> Option<Action> {
+        if self.group_edit.is_some() {
+            return None;
+        }
+        let c = match self.form() {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_message(e, Tone::Danger);
+                return None;
+            }
+        };
+        let resolved = self.store.resolve(&c);
+        Some(Action::ExportRdp(Box::new(resolved)))
+    }
+
     pub(super) fn connect(&mut self) -> Option<Action> {
         match self.group_edit.clone() {
             Some(Some(path)) => return self.connect_all(&path),
@@ -571,21 +680,30 @@ impl Ui {
                 return None;
             }
         };
-        let typed = self.field(Field::Password).text.clone();
+        let typed = zeroize::Zeroizing::new(self.field(Field::Password).text.clone());
+        let typed_gw = zeroize::Zeroizing::new(self.field(Field::GatewayPassword).text.clone());
         if !c.inherit.credentials
             && self.save_password
             && self.store.is_vault()
-            && !typed.is_empty()
+            && (!typed.is_empty() || !typed_gw.is_empty())
         {
             // Connecting with "Save password" on remembers what was typed.
             if let Some(i) = self.selected {
-                self.store.connections[i].password = c.password.clone();
+                if !typed.is_empty() {
+                    self.store.connections[i].password = c.password.clone();
+                }
+                if !typed_gw.is_empty() {
+                    self.store.connections[i].gateway_password = c.gateway_password.clone();
+                }
                 if let Err(e) = self.store.save() {
                     self.set_message(e, Tone::Danger);
                 }
             }
         }
-        let r = self.store.resolve(&c);
+        let mut r = self.store.resolve(&c);
+        if !typed_gw.is_empty() {
+            r.gateway_password = Some(typed_gw.to_string());
+        }
         if r.protocol == Protocol::Ssh {
             return self.open_ssh(&r);
         }
@@ -606,7 +724,7 @@ impl Ui {
         }
         // A typed password wins; otherwise the saved one (vault only).
         let password = if typed.is_empty() {
-            r.password.clone().unwrap_or_default()
+            zeroize::Zeroizing::new(r.password.clone().unwrap_or_default())
         } else {
             typed
         };
@@ -621,12 +739,16 @@ impl Ui {
     /// Opens every connection in a group (and its sub-groups) that has a
     /// user and a password: saved, or typed in the group form.
     fn connect_all(&mut self, path: &str) -> Option<Action> {
-        let typed = self.field(Field::Password).text.clone();
+        let typed = zeroize::Zeroizing::new(self.field(Field::Password).text.clone());
+        let typed_gw = zeroize::Zeroizing::new(self.field(Field::GatewayPassword).text.clone());
         let mut acts = Vec::new();
         let mut skipped = 0;
         let members: Vec<Connection> = self.store.members(path).cloned().collect();
         for c in &members {
-            let r = self.store.resolve(c);
+            let mut r = self.store.resolve(c);
+            if r.gateway_password.is_none() && !typed_gw.is_empty() {
+                r.gateway_password = Some(typed_gw.to_string());
+            }
             if r.protocol == Protocol::Ssh {
                 // Each opens a terminal of its own.
                 match self.ssh_launch(&r) {
@@ -638,7 +760,7 @@ impl Ui {
             let pw = r
                 .password
                 .clone()
-                .or_else(|| (!typed.is_empty()).then(|| typed.clone()));
+                .or_else(|| (!typed.is_empty()).then(|| typed.to_string()));
             match pw {
                 Some(pw) if !r.user.is_empty() && route_error(&r).is_none() => {
                     let first = r.apps.first().filter(|_| r.opens == Opens::Apps);
@@ -688,6 +810,9 @@ impl Ui {
                 };
                 if !g.gateway.is_empty() {
                     t += &format!(" · via {}", g.gateway);
+                    if !g.gateway_user.is_empty() {
+                        t += &format!(" ({})", g.gateway_user);
+                    }
                 }
                 t
             }
@@ -757,6 +882,9 @@ impl Ui {
                 }
                 return v;
             }
+            4 if self.group_edit.is_none() && !self.form_is_ssh() => {
+                return vec![Field::AlternateShell, Field::WorkingDir];
+            }
             _ => return Vec::new(),
         }
         let mut v = vec![Field::Name];
@@ -788,6 +916,10 @@ impl Ui {
         v.push(Field::Password);
         if own {
             v.push(Field::Gateway);
+            if !self.field(Field::Gateway).text.trim().is_empty() {
+                v.push(Field::GatewayUser);
+                v.push(Field::GatewayPassword);
+            }
             v.push(Field::Jump);
             if !self.field(Field::Jump).text.trim().is_empty() {
                 v.push(Field::SshKey);
@@ -893,6 +1025,9 @@ impl Ui {
             if !conn.gateway.is_empty() {
                 pills.push(("Gateway", Tone::Info, Lead::Icon(Icon::Globe)));
             }
+            if conn.admin_console {
+                pills.push(("Admin", Tone::Info, Lead::Icon(Icon::Shield)));
+            }
             if conn.kerberos {
                 pills.push(("Windows sign-in", Tone::Neutral, Lead::Icon(Icon::Shield)));
             }
@@ -913,18 +1048,17 @@ impl Ui {
         let bh = p(34.0);
         let by = top + p(26.0);
         let mut bx = x + w;
+        let saved_conn = self.selected.is_some() && !group_mode;
         let connect = if group_mode { "Connect all" } else { "Connect" };
         let mut buttons = vec![
             (Button::primary(connect).icon(Icon::Play), Hit::Connect),
             (Button::secondary("Save"), Hit::Save),
         ];
-        if open_group.is_some() {
+        if let Some(_path) = &open_group {
             buttons.push((
                 Button::secondary("Connection").icon(Icon::Plus),
                 Hit::NewInGroup,
             ));
-        }
-        if self.selected.is_some() || open_group.is_some() {
             buttons.push((
                 Button::new("Delete", Variant::DangerGhost).icon(Icon::Trash),
                 Hit::Delete,
@@ -981,11 +1115,36 @@ impl Ui {
             }
         }
 
+        if saved_conn {
+            let sy = top + p(98.0);
+            let sbh = p(30.0);
+            let mut sx = x;
+            for (b, hit) in [
+                (
+                    Button::secondary("Duplicate").icon(Icon::Copy),
+                    Hit::Duplicate,
+                ),
+                (
+                    Button::secondary("Export .rdp…").icon(Icon::Download),
+                    Hit::ExportRdp,
+                ),
+                (
+                    Button::new("Delete", Variant::DangerGhost).icon(Icon::Trash),
+                    Hit::Delete,
+                ),
+            ] {
+                let bw = self.btn_w(te, f, &b);
+                self.btn(cv, te, f, Rect::new(sx, sy, bw, sbh), &b, hit);
+                sx += bw + p(8.0);
+            }
+        }
+
         // Page switcher; an SSH connection has only General.
         let ssh = self.form_is_ssh();
         if ssh {
             self.form_page = 0;
         }
+        let nav_y = top + p(if saved_conn { 142.0 } else { 104.0 });
         let pages: Vec<(String, Option<Icon>, bool, Hit)> = [
             ("General", Icon::Sliders),
             ("Display", Icon::Monitor),
@@ -1005,10 +1164,16 @@ impl Ui {
         })
         .collect();
         if !ssh {
-            self.segmented_i(cv, te, f, Rect::new(x, top + p(104.0), w, p(38.0)), &pages);
+            self.segmented_i(cv, te, f, Rect::new(x, nav_y, w, p(38.0)), &pages);
         }
 
-        let mut y = top + p(if ssh { 104.0 } else { 164.0 });
+        let mut y = top
+            + p(match (ssh, saved_conn) {
+                (true, true) => 142.0,
+                (true, false) => 104.0,
+                (false, true) => 202.0,
+                (false, false) => 164.0,
+            });
         let parent = normalize_path(&self.field(Field::GroupPath).text);
         let inh = self.form_inherit();
         y = match self.form_page {
@@ -1098,7 +1263,7 @@ impl Ui {
         if !group_mode && area.w >= p(1100.0) {
             let sx = x + w + p(32.0);
             let sw = p(380.0).min(area.right() - p(40.0) - sx);
-            bottom = bottom.max(self.paint_summary(cv, te, f, sx, top + p(104.0), sw) + p(40.0));
+            bottom = bottom.max(self.paint_summary(cv, te, f, sx, nav_y, sw) + p(40.0));
         }
 
         // Scrolling: remember the height, keep the offset in range, show a bar.
@@ -1145,14 +1310,14 @@ impl Ui {
         Kit::new(cv, te, f, s).text_in(
             Font::Regular,
             size::BODY,
-            Rect::new(r.x + p(16.0), r.y, p(110.0), r.h),
+            Rect::new(r.x + p(16.0), r.y, p(132.0), r.h),
             label,
             pal().text_secondary,
         );
         let input = Rect::new(
-            r.x + p(132.0),
+            r.x + p(154.0),
             r.y + (r.h - p(32.0)) / 2,
-            r.w - p(132.0) - p(12.0),
+            r.w - p(154.0) - p(12.0),
             p(32.0),
         );
         self.text_input_i(cv, te, f, input, icon, field, placeholder);
@@ -1311,12 +1476,12 @@ impl Ui {
             Kit::new(cv, te, f, s).text_in(
                 Font::Regular,
                 size::BODY,
-                Rect::new(r.x + p(16.0), r.y, p(110.0), r.h),
+                Rect::new(r.x + p(16.0), r.y, p(132.0), r.h),
                 "Host",
                 pal().text_secondary,
             );
             let port_w = p(84.0);
-            let hx = r.x + p(132.0);
+            let hx = r.x + p(154.0);
             let hw = r.right() - p(12.0) - port_w - p(8.0) - hx;
             let iy = r.y + (r.h - p(32.0)) / 2;
             self.text_input_i(
@@ -1448,13 +1613,14 @@ impl Ui {
             return y + rh;
         }
         let saved = self.save_password && self.own_password().is_some();
-        // The transport switch only once a gateway is entered, the key
-        // file only once a jump host is.
+        let gw_saved = self.save_password && self.own_gateway_password().is_some();
+        // The transport switch and optional gateway credentials only once a gateway
+        // is entered, the key file only once a jump host is.
         let has_gateway = !self.field(Field::Gateway).text.trim().is_empty();
         let has_jump = !self.field(Field::Jump).text.trim().is_empty();
         let mut rows = vec![rh, rh, p(60.0), p(60.0), rh];
         if has_gateway {
-            rows.push(p(60.0));
+            rows.extend([p(60.0), rh, rh]);
         }
         rows.push(rh);
         if has_jump {
@@ -1541,7 +1707,32 @@ impl Ui {
                 gateway_rpc,
                 Hit::FormGatewayRpc,
             );
-            next = 6;
+            self.field_row_i(
+                cv,
+                te,
+                f,
+                cells[6],
+                "Gateway user",
+                Some(Icon::User),
+                Field::GatewayUser,
+                r"Optional; else main user (DOMAIN\user)",
+            );
+            let gw_pw_hint = if gw_saved {
+                SAVED_MASK
+            } else {
+                "Optional; else connection password"
+            };
+            self.field_row_i(
+                cv,
+                te,
+                f,
+                cells[7],
+                "Gateway password",
+                Some(Icon::Key),
+                Field::GatewayPassword,
+                gw_pw_hint,
+            );
+            next = 8;
         }
         self.field_row_i(
             cv,
@@ -1591,12 +1782,12 @@ impl Ui {
         k.text_in(
             Font::Regular,
             size::BODY,
-            Rect::new(r.x + p(16.0), r.y, p(110.0), r.h),
+            Rect::new(r.x + p(16.0), r.y, p(132.0), r.h),
             "Colour",
             c.text_secondary,
         );
         let d = p(22.0);
-        let mut x = r.x + p(132.0);
+        let mut x = r.x + p(154.0);
         let cy = r.y + r.h / 2;
         let mut hits = Vec::new();
         for i in 0..n {
@@ -2481,6 +2672,43 @@ impl Ui {
                 Hit::FormLegacySecurity,
             );
             y += p(60.0) + p(20.0);
+            self.caption(cv, te, f, x, y, w, "SESSION");
+            y += p(24.0);
+            let rh = p(52.0);
+            let cells = self.card(cv, x, y, w, &[p(60.0), rh, rh]);
+            let admin = self.admin_console;
+            self.card_switch_i(
+                cv,
+                te,
+                f,
+                cells[0],
+                Some(Icon::Shield),
+                "Console / admin session (/admin)",
+                "Attach to session 0 and skip Connection Broker redirection",
+                admin,
+                Hit::FormAdminConsole,
+            );
+            self.field_row_i(
+                cv,
+                te,
+                f,
+                cells[1],
+                "Alternate shell",
+                Some(Icon::Terminal),
+                Field::AlternateShell,
+                r"Optional program, e.g. C:\Tools\pos.exe",
+            );
+            self.field_row_i(
+                cv,
+                te,
+                f,
+                cells[2],
+                "Working directory",
+                Some(Icon::Folder),
+                Field::WorkingDir,
+                "Optional startup folder for the alternate shell",
+            );
+            y += p(60.0) + 2 * rh + p(20.0);
             // Shadowing another user's session on this server (RDP-85).
             self.caption(cv, te, f, x, y, w, "OTHER SESSIONS");
             y += p(24.0);
@@ -2630,4 +2858,31 @@ impl Ui {
     pub(super) fn form_is_ssh(&self) -> bool {
         self.group_edit.is_none() && self.protocol == Protocol::Ssh
     }
+}
+
+/// Snapshot sample: enterprise connection on the Advanced page (`/admin`,
+/// alternate shell, working directory) with secondary actions (`Duplicate`,
+/// `Export .rdp…`) in the header.
+pub fn sample_form_enterprise() -> Ui {
+    let c = Connection {
+        name: "ERP-Prod01".into(),
+        host: "erp.corp.example".into(),
+        port: 3389,
+        user: "CORP\\alice".into(),
+        group: "Production".into(),
+        password: Some("secret".into()),
+        gateway: "rdg.corp.example".into(),
+        gateway_user: "GW\\alice-adm".into(),
+        gateway_password: Some("gw-secret".into()),
+        admin_console: true,
+        alternate_shell: r"C:\ERP\erpclient.exe".into(),
+        working_dir: r"C:\ERP".into(),
+        ..Default::default()
+    };
+    let mut store = Store::memory(vec![c]);
+    store.vault_sample();
+    let mut m = Ui::new(store, 1.0);
+    m.select(0);
+    m.form_page = 4;
+    m
 }

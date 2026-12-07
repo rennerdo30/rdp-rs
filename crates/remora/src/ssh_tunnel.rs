@@ -120,7 +120,6 @@ pub type HostKeyCheck = Arc<dyn Fn(&HostKeyPrompt) -> bool + Send + Sync>;
 
 /// A prompt for the passphrase of an encrypted SSH private key file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Used by the passphrase prompt UI in Wave 2.5.
 pub struct PassphrasePrompt {
     pub host: String,
     pub port: u16,
@@ -130,7 +129,6 @@ pub struct PassphrasePrompt {
 
 /// Asks the user for an encrypted key file's passphrase (may block until
 /// they answer); `None` cancels sign-in.
-#[allow(dead_code)] // Used by the passphrase prompt UI in Wave 2.5.
 pub type PassphraseCheck = Arc<dyn Fn(&PassphrasePrompt) -> Option<String> + Send + Sync>;
 
 /// What a host key's records say.
@@ -357,7 +355,6 @@ pub fn connector(jump: JumpHost, check: HostKeyCheck) -> rdp::Connector {
 
 /// A connector that reaches each RDP host through `jump`, asking for a
 /// passphrase if the configured key file is encrypted.
-#[allow(dead_code)] // Used by the passphrase prompt UI in Wave 2.5.
 pub fn connector_with_passphrase(
     jump: JumpHost,
     check: HostKeyCheck,
