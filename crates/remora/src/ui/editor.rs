@@ -695,13 +695,14 @@ impl Ui {
                 } else {
                     format!("{} × {}", g.width, g.height)
                 };
+                let mode = g.options.display_mode.label();
                 let scale = g
                     .options
                     .scale
                     .map_or("Auto scale".to_string(), |v| format!("{v} %"));
                 let q = g.options.quality;
                 format!(
-                    "{size} · {scale} · {} · {}-bit",
+                    "{size} · {mode} · {scale} · {} · {}-bit",
                     preset_name(q.connection),
                     q.color_depth
                 )
@@ -1863,6 +1864,24 @@ impl Ui {
             w,
             "Fit window follows the tab's size; a fixed size stays as chosen.",
         );
+        y += p(40.0);
+
+        self.caption(cv, te, f, x, y, w, "DISPLAY MODE");
+        y += p(24.0);
+        let items: Vec<(String, bool, Hit)> = DisplayMode::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.label().to_string(),
+                    self.opts.display_mode == *m,
+                    Hit::FormDisplayMode(i),
+                )
+            })
+            .collect();
+        self.segmented(cv, te, f, Rect::new(x, y, w, p(34.0)), &items);
+        y += p(34.0);
+        self.hint(cv, te, f, x, y + p(16.0), w, self.opts.display_mode.hint());
         y += p(40.0);
 
         self.caption(cv, te, f, x, y, w, "SCALE");

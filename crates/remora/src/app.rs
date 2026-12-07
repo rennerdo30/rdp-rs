@@ -538,9 +538,10 @@ impl App {
                 })
                 .collect(),
         };
-        let mode = if rail.is_some() || !span.is_empty() {
-            DisplayMode::Actual
-        } else if !fit && opts.display_mode == DisplayMode::Resize {
+        let mode = if rail.is_some()
+            || !span.is_empty()
+            || (!fit && opts.display_mode == DisplayMode::Resize)
+        {
             DisplayMode::Actual
         } else {
             opts.display_mode
@@ -550,8 +551,7 @@ impl App {
         let helper = self.new_helper(id);
         let (worker, controls) = self.spawn_worker(id, cfg.clone(), &helper.handle);
         if let Some(w) = &mut self.win {
-            w.ui
-                .open_tab(id, name, cfg.host.clone(), mode == DisplayMode::Resize);
+            w.ui.open_tab(id, name, cfg.host.clone(), mode == DisplayMode::Resize);
             if let Some(t) = w.ui.tab_mut(id) {
                 t.live = ui::Live::for_config(&cfg);
             }
@@ -1523,10 +1523,9 @@ impl App {
                 &self.fonts,
             );
         }
-        let active_mode = m
-            .ui
-            .active_tab()
-            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let active_mode =
+            m.ui.active_tab()
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
         let bar_px = scrollbar_px(m.ui.scale);
         let scroll_hover = m.scroll_hover;
         let colors = scrollbar_colors();
@@ -1648,11 +1647,10 @@ impl App {
         if r.is_empty() {
             return;
         }
-        let mode = m
-            .ui
-            .active_tab()
-            .filter(|t| t.id == id)
-            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
         let bar_px = scrollbar_px(m.ui.scale);
         let hover = m.scroll_hover;
         let active = m
@@ -1723,11 +1721,10 @@ impl App {
             m.chrome_dirty = true;
             return self.render_chrome();
         }
-        let mode = m
-            .ui
-            .active_tab()
-            .filter(|t| t.id == id)
-            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
         let bar_px = scrollbar_px(m.ui.scale);
         let colors = scrollbar_colors();
         let letterbox = crate::theme::pal().bg_sidebar;
@@ -1827,10 +1824,9 @@ impl App {
         if m.ui.resizing() {
             return;
         }
-        let resize = m
-            .ui
-            .active_tab()
-            .is_some_and(|t| t.display_mode == DisplayMode::Resize);
+        let resize =
+            m.ui.active_tab()
+                .is_some_and(|t| t.display_mode == DisplayMode::Resize);
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -2246,11 +2242,10 @@ impl App {
         if !visible.contains(x, y) {
             return None;
         }
-        let mode = m
-            .ui
-            .active_tab()
-            .filter(|t| t.id == id)
-            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
         if mode != DisplayMode::Actual {
             return None;
         }
@@ -2270,11 +2265,10 @@ impl App {
             || m.scroll_hover.is_some()
             || match m.ui.session_area {
                 Some((id, area)) if area.contains(x, y) => {
-                    let mode = m
-                        .ui
-                        .active_tab()
-                        .filter(|t| t.id == id)
-                        .map_or(DisplayMode::Resize, |t| t.display_mode);
+                    let mode =
+                        m.ui.active_tab()
+                            .filter(|t| t.id == id)
+                            .map_or(DisplayMode::Resize, |t| t.display_mode);
                     match mode {
                         DisplayMode::Resize => false,
                         DisplayMode::SmartSize => self
@@ -2359,11 +2353,10 @@ impl App {
         if !dragging && !visible.contains(x, y) {
             return None;
         }
-        let mode = m
-            .ui
-            .active_tab()
-            .filter(|t| t.id == id)
-            .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
         scale::window_to_session(
             mode,
             area,
@@ -3284,10 +3277,9 @@ impl App {
                     Some(m) => {
                         m.cursor = (x, y);
                         m.scroll_drag.and_then(|(id, drag)| {
-                            let area = m
-                                .ui
-                                .session_area
-                                .and_then(|(sid, a)| (sid == id).then_some(a))?;
+                            let area =
+                                m.ui.session_area
+                                    .and_then(|(sid, a)| (sid == id).then_some(a))?;
                             Some((id, drag, area, scrollbar_px(m.ui.scale)))
                         })
                     }
