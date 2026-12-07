@@ -2951,13 +2951,12 @@ impl App {
                 let Some(m) = self.win.as_mut() else { return };
                 m.ui.scale = scale_factor as f32;
                 // Tabs on Auto follow the monitor the window moved to.
-                let auto: Vec<u64> = m
-                    .ui
-                    .tabs
-                    .iter()
-                    .filter(|t| t.scale.is_none())
-                    .map(|t| t.id)
-                    .collect();
+                let auto: Vec<u64> =
+                    m.ui.tabs
+                        .iter()
+                        .filter(|t| t.scale.is_none())
+                        .map(|t| t.id)
+                        .collect();
                 let pct = self.auto_scale();
                 for id in auto {
                     if let Some(s) = self.sessions.get(&id) {
