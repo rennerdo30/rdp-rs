@@ -95,6 +95,12 @@ struct Gfx {
     surface: Surface<Rc<Window>, Rc<Window>>,
 }
 
+/// Locks a mutex, recovering its inner value if a worker thread panicked while
+/// holding it so one faulted session never panics the UI thread.
+fn lock_recovered<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn to_sb(x: usize, y: usize, w: usize, h: usize) -> Option<softbuffer::Rect> {
     Some(softbuffer::Rect {
         x: x as u32,
@@ -1490,7 +1496,7 @@ impl App {
         } else if let Some((id, area)) = m.ui.session_area
             && let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref())
         {
-            let mut sh = worker.shared.lock().unwrap();
+            let mut sh = lock_recovered(&worker.shared);
             worker.notified.store(false, Ordering::Release);
             let clip = m.ui.session_clip.unwrap_or(area);
             blit(&sh.fb, &mut m.scratch, w, area, clip, None);
@@ -1573,7 +1579,7 @@ impl App {
         {
             let mut cv = Canvas::new(&mut m.shown, w, h);
             cv.fill(r, crate::theme::pal().bg_sidebar);
-            let sh = worker.shared.lock().unwrap();
+            let sh = lock_recovered(&worker.shared);
             blit(&sh.fb, &mut m.shown, w, area, r, None);
         }
         let mut cv = Canvas::new(&mut m.shown, w, h);
@@ -1616,7 +1622,7 @@ impl App {
             m.chrome_dirty = true;
             return self.render_chrome();
         }
-        let mut sh = worker.shared.lock().unwrap();
+        let mut sh = lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         if sh.full {
             drop(sh);
@@ -2178,7 +2184,7 @@ fn make_thumbs(ui: &mut Ui, sessions: &HashMap<u64, Session>, ids: &[u64]) {
             continue;
         };
         let pic = {
-            let sh = worker.shared.lock().unwrap();
+            let sh = lock_recovered(&worker.shared);
             crate::thumb::of_framebuffer(&sh.fb, tw, th)
         };
         ui.set_thumb(id, pic);
@@ -2751,7 +2757,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref())
                 {
                     // Hidden tab: drop the damage; switching to it blits the whole picture.
-                    let mut sh = worker.shared.lock().unwrap();
+                    let mut sh = lock_recovered(&worker.shared);
                     sh.damage.clear();
                     sh.ready = None;
                     drop(sh);
@@ -2925,7 +2931,7 @@ impl App {
                 self.dirty();
             }
             WindowEvent::Resized(sz) => {
-                let m = self.win.as_mut().unwrap();
+                let Some(m) = self.win.as_mut() else { return };
                 m.size = (sz.width as usize, sz.height as usize);
                 m.ui.maximized = m.gfx.window.is_maximized();
                 if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height))
@@ -2942,18 +2948,15 @@ impl App {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.settle();
-                self.win.as_mut().unwrap().ui.scale = scale_factor as f32;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.scale = scale_factor as f32;
                 // Tabs on Auto follow the monitor the window moved to.
-                let auto: Vec<u64> = self
-                    .win
-                    .as_ref()
-                    .unwrap()
-                    .ui
-                    .tabs
-                    .iter()
-                    .filter(|t| t.scale.is_none())
-                    .map(|t| t.id)
-                    .collect();
+                let auto: Vec<u64> =
+                    m.ui.tabs
+                        .iter()
+                        .filter(|t| t.scale.is_none())
+                        .map(|t| t.id)
+                        .collect();
                 let pct = self.auto_scale();
                 for id in auto {
                     if let Some(s) = self.sessions.get(&id) {
@@ -2963,7 +2966,8 @@ impl App {
                 self.dirty();
             }
             WindowEvent::RedrawRequested => {
-                if self.win.as_ref().unwrap().chrome_dirty {
+                let Some(m) = self.win.as_ref() else { return };
+                if m.chrome_dirty {
                     self.render_chrome();
                     self.send_caption();
                     self.fit_active();
@@ -2974,10 +2978,11 @@ impl App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.win.as_mut().unwrap().ui.window_active = focused;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.window_active = focused;
                 // Alt+Tab away leaves no Alt release behind.
-                self.win.as_mut().unwrap().ui.alt_key(false);
-                if let Some((id, _)) = self.win.as_ref().unwrap().ui.session_area {
+                m.ui.alt_key(false);
+                if let Some((id, _)) = m.ui.session_area {
                     // Away: let go of the modifiers. Back: the remote lock
                     // keys take this PC's (Caps Lock pressed meanwhile).
                     self.send(
@@ -2993,7 +2998,7 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as i32, position.y as i32);
-                let m = self.win.as_mut().unwrap();
+                let Some(m) = self.win.as_mut() else { return };
                 m.cursor = (x, y);
                 if m.ui.mouse_move(x, y) {
                     self.dirty();
@@ -3011,13 +3016,15 @@ impl App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if self.win.as_mut().unwrap().ui.mouse_move(-1, -1) {
+                if self.win.as_mut().is_some_and(|m| m.ui.mouse_move(-1, -1)) {
                     self.dirty();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.last_input = std::time::Instant::now();
-                let (x, y) = self.win.as_ref().unwrap().cursor;
+                let Some((x, y)) = self.win.as_ref().map(|m| m.cursor) else {
+                    return;
+                };
                 let down = state == ElementState::Pressed;
                 let target = self.mouse_to_session(x, y);
                 if let Some((id, fx, fy)) = target {
@@ -3028,7 +3035,7 @@ impl App {
                             .collect(),
                     );
                 }
-                let m = self.win.as_mut().unwrap();
+                let Some(m) = self.win.as_mut() else { return };
                 if button == MouseButton::Left {
                     let action = if down {
                         let was = m.ui.session_focus;
@@ -3053,7 +3060,9 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.last_input = std::time::Instant::now();
-                let (x, y) = self.win.as_ref().unwrap().cursor;
+                let Some((x, y)) = self.win.as_ref().map(|m| m.cursor) else {
+                    return;
+                };
                 if let Some((id, fx, fy)) = self.mouse_to_session(x, y) {
                     self.send(id, session::wheel(delta, (fx, fy)).into_iter().collect());
                 } else {
@@ -3061,7 +3070,7 @@ impl App {
                         MouseScrollDelta::LineDelta(_, l) => l,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
-                    if self.win.as_mut().unwrap().ui.scroll(x, y, lines) {
+                    if self.win.as_mut().is_some_and(|m| m.ui.scroll(x, y, lines)) {
                         self.dirty();
                     }
                 }
@@ -3069,11 +3078,13 @@ impl App {
             // Files dragged over the window: the drop target shows over a
             // session whose helper takes files (or says why it cannot).
             WindowEvent::HoveredFile(_) => {
-                self.win.as_mut().unwrap().ui.dropping += 1;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.dropping += 1;
                 self.dirty();
             }
             WindowEvent::HoveredFileCancelled => {
-                self.win.as_mut().unwrap().ui.dropping = 0;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.dropping = 0;
                 self.dirty();
             }
             WindowEvent::DroppedFile(path) => self.dropped_file(path),
@@ -3379,7 +3390,7 @@ impl App {
         let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
             return;
         };
-        let mut sh = worker.shared.lock().unwrap();
+        let mut sh = lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         let damage = std::mem::take(&mut sh.damage);
         let full = std::mem::take(&mut sh.full);
@@ -3608,5 +3619,46 @@ fn account(domain: &str, user: &str) -> String {
         u.to_string()
     } else {
         format!("{d}\\{u}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_recovered_reads_and_updates_unpoisoned_mutex() {
+        let m = std::sync::Mutex::new(10u32);
+        *lock_recovered(&m) = 42;
+        assert_eq!(*lock_recovered(&m), 42);
+    }
+
+    #[test]
+    fn lock_recovered_recovers_poisoned_mutex_after_worker_panic() {
+        let shared = Arc::new(std::sync::Mutex::new(1u32));
+        let worker = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let mut guard = lock_recovered(&worker);
+            *guard = 77;
+            panic!("simulated session worker panic");
+        });
+        assert!(handle.join().is_err());
+        assert!(shared.is_poisoned());
+
+        {
+            let mut guard = lock_recovered(&shared);
+            assert_eq!(*guard, 77);
+            *guard = 88;
+        }
+        assert_eq!(*lock_recovered(&shared), 88);
+    }
+
+    #[test]
+    fn account_combines_domain_and_plain_user() {
+        assert_eq!(account("CORP", "alice"), r"CORP\alice");
+        assert_eq!(account("CORP", r"OTHER\alice"), r"OTHER\alice");
+        assert_eq!(account("CORP", "alice@corp.local"), "alice@corp.local");
+        assert_eq!(account("", "alice"), "alice");
+        assert_eq!(account("CORP", "  "), "");
     }
 }
