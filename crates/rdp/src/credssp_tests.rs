@@ -374,7 +374,14 @@ fn credssp_with_cert_sends_rfc5929_channel_bindings() {
     let mut f = Framer::new(sock);
     f.set_read_timeout(Duration::from_millis(20)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let _ = authenticate_with_cert(&mut f, PUBLIC_KEY, Some(&cert_der), &params(), None, deadline);
+    let _ = authenticate_with_cert(
+        &mut f,
+        PUBLIC_KEY,
+        Some(&cert_der),
+        &params(),
+        None,
+        deadline,
+    );
     drop(f);
     let got_cb = handle.join().unwrap();
     assert_eq!(got_cb, expected_cb);

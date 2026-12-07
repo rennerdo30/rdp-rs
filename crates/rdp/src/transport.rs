@@ -550,7 +550,10 @@ mod tests {
         assert!(!sink.is_empty());
         std::thread::sleep(Duration::from_millis(20));
         let after = reads.load(Ordering::Acquire);
-        assert!(after > before, "reader did not resume ({after} <= {before})");
+        assert!(
+            after > before,
+            "reader did not resume ({after} <= {before})"
+        );
 
         // Dropping Reader unblocks the reader thread cleanly.
         drop(reader);

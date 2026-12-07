@@ -309,7 +309,10 @@ impl std::fmt::Debug for Config {
             .field("bitmap_cache_dir", &self.bitmap_cache_dir)
             .field("progress", &self.progress.as_ref().map(|_| "<fn>"))
             .field("legacy_security", &self.legacy_security)
-            .field("assistance", &self.assistance.as_ref().map(|_| "<redacted>"))
+            .field(
+                "assistance",
+                &self.assistance.as_ref().map(|_| "<redacted>"),
+            )
             .field("multitransport", &self.multitransport)
             .finish()
     }

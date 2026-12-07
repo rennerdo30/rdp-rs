@@ -584,12 +584,12 @@ fn rpc_tls_http_auth_sends_rfc5929_channel_bindings() {
 
         let mut out = rustls::StreamOwned::new(tls_out, out_raw);
         let mut inn = rustls::StreamOwned::new(tls_in, in_raw);
-        let read_auth3 =
-            |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-             buf: &mut Vec<u8>,
-             method: &str| {
-                let read_head = |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-                                 buf: &mut Vec<u8>| {
+        let read_auth3 = |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                          buf: &mut Vec<u8>,
+                          method: &str| {
+            let read_head =
+                |stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                 buf: &mut Vec<u8>| {
                     let mut tmp = [0u8; 4096];
                     loop {
                         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -600,27 +600,25 @@ fn rpc_tls_http_auth_sends_rfc5929_channel_bindings() {
                         buf.extend_from_slice(&tmp[..n]);
                     }
                 };
-                let h1 = read_head(stream, buf);
-                assert!(h1.starts_with(method), "{h1}");
-                ntlm_message(&h1, 1);
-                let ch = ws::base64_encode(&ntlm_challenge());
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {ch}\r\n\
+            let h1 = read_head(stream, buf);
+            assert!(h1.starts_with(method), "{h1}");
+            ntlm_message(&h1, 1);
+            let ch = ws::base64_encode(&ntlm_challenge());
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {ch}\r\n\
                              Content-Length: 0\r\n\r\n"
-                        )
-                        .as_bytes(),
                     )
-                    .unwrap();
-                let h3 = read_head(stream, buf);
-                let token = header(&h3, "Authorization")
-                    .strip_prefix("NTLM ")
-                    .unwrap();
-                let msg = ws::base64_decode(token).unwrap();
-                assert_eq!(msg[8], 3);
-                Ntlm::extract_channel_bindings(&msg).expect("channel bindings in RPC HTTP Type 3")
-            };
+                    .as_bytes(),
+                )
+                .unwrap();
+            let h3 = read_head(stream, buf);
+            let token = header(&h3, "Authorization").strip_prefix("NTLM ").unwrap();
+            let msg = ws::base64_decode(token).unwrap();
+            assert_eq!(msg[8], 3);
+            Ntlm::extract_channel_bindings(&msg).expect("channel bindings in RPC HTTP Type 3")
+        };
 
         let mut out_buf = Vec::new();
         let mut in_buf = Vec::new();

@@ -356,8 +356,10 @@ impl Ntlm {
             let buf = Zeroizing::new([&exported[..], magic].concat());
             Zeroizing::new(md5(&buf))
         };
-        let client_seal_key = derive(b"session key to client-to-server sealing key magic constant\0");
-        let server_seal_key = derive(b"session key to server-to-client sealing key magic constant\0");
+        let client_seal_key =
+            derive(b"session key to client-to-server sealing key magic constant\0");
+        let server_seal_key =
+            derive(b"session key to server-to-client sealing key magic constant\0");
         self.session = Some(Session {
             key_exch,
             client_sign: *derive(b"session key to client-to-server signing key magic constant\0"),
