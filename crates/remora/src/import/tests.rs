@@ -853,3 +853,400 @@ fn text_without_mobaxterm_sessions_is_not_taken_for_them() {
     let ini = b"[Misc]\r\nBookmarksFile=1\r\n";
     assert!(probe(ini).is_err());
 }
+
+// --- Microsoft .rdp files ----------------------------------------------------
+
+fn encode_utf16_le(s: &str, with_bom: bool) -> Vec<u8> {
+    let mut out = if with_bom {
+        vec![0xFF, 0xFE]
+    } else {
+        Vec::new()
+    };
+    out.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+    out
+}
+
+#[test]
+fn rdp_file_utf8_and_bom_import_as_top_level_connection() {
+    let plain = b"full address:s:srv1.corp\r\nusername:s:alice\r\n";
+    assert_eq!(
+        probe(plain).unwrap(),
+        Probe {
+            format: Format::RdpFile,
+            needs_password: false
+        }
+    );
+    let imported = read(plain, "", &FakeDpapi).unwrap();
+    assert!(imported.groups.is_empty());
+    assert_eq!(imported.connections.len(), 1);
+    let c = &imported.connections[0];
+    assert_eq!(c.name, "srv1.corp");
+    assert_eq!(c.host, "srv1.corp");
+    assert_eq!(c.port, 3389);
+    assert_eq!(c.user, "alice");
+    assert_eq!(c.group, "");
+
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(plain);
+    assert_eq!(probe(&with_bom).unwrap().format, Format::RdpFile);
+    assert_eq!(
+        read(&with_bom, "", &FakeDpapi).unwrap().connections,
+        imported.connections
+    );
+}
+
+#[test]
+fn rdp_file_utf16le_with_and_without_bom_supports_non_ascii() {
+    let text = concat!(
+        "full address:s:office.corp:3390\r\n",
+        "username:s:Müller\r\n",
+        "domain:s:CORP\r\n",
+        "remoteapplicationmode:i:1\r\n",
+        "remoteapplicationprogram:s:||BüroApp\r\n",
+        "remoteapplicationname:s:Büro\r\n",
+    );
+    for with_bom in [true, false] {
+        let bytes = encode_utf16_le(text, with_bom);
+        assert_eq!(
+            probe(&bytes).unwrap(),
+            Probe {
+                format: Format::RdpFile,
+                needs_password: false
+            }
+        );
+        let parsed = rdpfile::parse(&bytes).unwrap();
+        assert_eq!(parsed.connection.host, "office.corp");
+        assert_eq!(parsed.connection.port, 3390);
+        assert_eq!(parsed.connection.user, r"CORP\Müller");
+        assert_eq!(parsed.connection.opens, crate::store::Opens::Apps);
+        assert_eq!(parsed.connection.apps[0].name, "Büro");
+    }
+}
+
+#[test]
+fn rdp_file_ipv6_alternate_address_and_server_port() {
+    let v6_port = rdpfile::parse(b"full address:s:[::1]:3390\n").unwrap();
+    assert_eq!(
+        (v6_port.connection.host.as_str(), v6_port.connection.port),
+        ("::1", 3390)
+    );
+
+    let v6_bracket = rdpfile::parse(b"full address:s:[fe80::1]\n").unwrap();
+    assert_eq!(
+        (
+            v6_bracket.connection.host.as_str(),
+            v6_bracket.connection.port
+        ),
+        ("fe80::1", 3389)
+    );
+
+    let v6_bare = rdpfile::parse(b"full address:s:2001:db8::1\n").unwrap();
+    assert_eq!(
+        (v6_bare.connection.host.as_str(), v6_bare.connection.port),
+        ("2001:db8::1", 3389)
+    );
+
+    let alt_fallback =
+        rdpfile::parse(b"full address:s:   \nalternate full address:s:backup.corp:3395\n").unwrap();
+    assert_eq!(
+        (
+            alt_fallback.connection.host.as_str(),
+            alt_fallback.connection.port
+        ),
+        ("backup.corp", 3395)
+    );
+
+    let alt_only = rdpfile::parse(b"alternate full address:s:alt.corp\n").unwrap();
+    assert_eq!(
+        (alt_only.connection.host.as_str(), alt_only.connection.port),
+        ("alt.corp", 3389)
+    );
+
+    let port_override = rdpfile::parse(b"full address:s:[::1]:3390\nserver port:i:4444\n").unwrap();
+    assert_eq!(
+        (
+            port_override.connection.host.as_str(),
+            port_override.connection.port
+        ),
+        ("::1", 4444)
+    );
+
+    let zero_port = rdpfile::parse(b"full address:s:h:0\nserver port:i:0\n").unwrap();
+    assert_eq!(zero_port.connection.port, 3389);
+}
+
+#[test]
+fn rdp_file_domain_and_username_combining() {
+    let joined = rdpfile::parse(b"full address:s:h\nusername:s:admin\ndomain:s:CORP\n").unwrap();
+    assert_eq!(joined.connection.user, r"CORP\admin");
+
+    let upn = rdpfile::parse(b"full address:s:h\nusername:s:alice@corp\ndomain:s:CORP\n").unwrap();
+    assert_eq!(upn.connection.user, "alice@corp");
+
+    let prefixed =
+        rdpfile::parse(b"full address:s:h\nusername:s:DOM\\bob\ndomain:s:CORP\n").unwrap();
+    assert_eq!(prefixed.connection.user, r"DOM\bob");
+}
+
+#[test]
+fn rdp_file_gateway_usage_methods() {
+    for method in ["1", "2"] {
+        let s =
+            format!("full address:s:h\ngatewayhostname:s:gw.corp\ngatewayusagemethod:i:{method}\n");
+        let parsed = rdpfile::parse(s.as_bytes()).unwrap();
+        assert_eq!(parsed.connection.gateway, "gw.corp");
+    }
+    for method in ["0", "4"] {
+        let s =
+            format!("full address:s:h\ngatewayhostname:s:gw.corp\ngatewayusagemethod:i:{method}\n");
+        let parsed = rdpfile::parse(s.as_bytes()).unwrap();
+        assert_eq!(parsed.connection.gateway, "");
+    }
+    let omitted = rdpfile::parse(b"full address:s:h\ngatewayhostname:s:gw.corp:443\n").unwrap();
+    assert_eq!(omitted.connection.gateway, "gw.corp:443");
+}
+
+#[test]
+fn rdp_file_display_sizing_and_color_depth() {
+    let windowed = rdpfile::parse(
+        b"full address:s:h\nscreen mode id:i:1\ndesktopwidth:i:1600\ndesktopheight:i:900\nsmart sizing:i:1\nsession bpp:i:24\n",
+    )
+    .unwrap();
+    assert!(!windowed.fullscreen);
+    assert!(windowed.smart_sizing);
+    assert_eq!(
+        (windowed.connection.width, windowed.connection.height),
+        (1600, 900)
+    );
+    assert_eq!(windowed.connection.options.quality.color_depth, 24);
+
+    let fullscreen = rdpfile::parse(
+        b"full address:s:h\nscreen mode id:i:2\ndesktopwidth:i:1920\ndesktopheight:i:1080\nsmart sizing:i:0\n",
+    )
+    .unwrap();
+    assert!(fullscreen.fullscreen);
+    assert!(!fullscreen.smart_sizing);
+    assert_eq!(
+        (fullscreen.connection.width, fullscreen.connection.height),
+        (0, 0)
+    );
+
+    for bpp in [15u16, 16, 24, 32] {
+        let parsed =
+            rdpfile::parse(format!("full address:s:h\nsession bpp:i:{bpp}\n").as_bytes()).unwrap();
+        assert_eq!(parsed.connection.options.quality.color_depth, bpp);
+    }
+    let invalid_bpp = rdpfile::parse(b"full address:s:h\nsession bpp:i:8\n").unwrap();
+    assert_eq!(invalid_bpp.connection.options.quality.color_depth, 32);
+}
+
+#[test]
+fn rdp_file_sharing_audio_and_safe_drive_port_handling() {
+    let parsed = rdpfile::parse(
+        b"full address:s:h\n\
+          redirectclipboard:i:1\n\
+          redirectprinters:i:1\n\
+          redirectsmartcards:i:1\n\
+          redirectcomports:i:1\n\
+          redirectdrives:i:1\n\
+          drivestoredirect:s:*\n\
+          audiomode:i:0\n\
+          audiocapturemode:i:1\n",
+    )
+    .unwrap();
+    let o = &parsed.connection.options;
+    assert!(o.clipboard && o.printers && o.smart_cards && o.sound && o.microphone);
+    assert!(
+        o.ports.is_empty(),
+        "COM ports stay unshared until enabled in Remora"
+    );
+    assert!(
+        o.drives.is_empty(),
+        "drives stay unshared until enabled in Remora"
+    );
+    assert!(parsed.redirect_com_ports);
+    assert!(parsed.redirect_drives);
+    assert_eq!(parsed.drives_to_redirect.as_deref(), Some("*"));
+
+    for mode in [1, 2] {
+        let s = format!("full address:s:h\naudiomode:i:{mode}\n");
+        let p = rdpfile::parse(s.as_bytes()).unwrap();
+        assert!(!p.connection.options.sound);
+    }
+}
+
+#[test]
+fn rdp_file_remoteapp_and_metadata_fields() {
+    let app = rdpfile::parse_with_name(
+        b"full address:s:app.corp\n\
+          remoteapplicationmode:i:1\n\
+          remoteapplicationprogram:s:||Excel\n\
+          remoteapplicationname:s:Microsoft Excel\n\
+          remoteapplicationcmdline:s:/r book.xlsx\n\
+          shell working directory:s:C:\\Docs\n\
+          administrative session:i:1\n\
+          alternate shell:s:cmd.exe\n\
+          authentication level:i:2\n\
+          enablecredsspsupport:i:0\n\
+          password 51:b:01000000AABBCCDD\n\
+          unknown setting:s:ignored value\n",
+        Some("Finance App"),
+    )
+    .unwrap();
+    assert_eq!(app.connection.name, "Finance App");
+    assert_eq!(app.connection.opens, crate::store::Opens::Apps);
+    assert_eq!(app.connection.apps.len(), 1);
+    assert_eq!(app.connection.apps[0].name, "Microsoft Excel");
+    assert_eq!(app.connection.apps[0].program, "||Excel");
+    assert_eq!(app.connection.apps[0].args, "/r book.xlsx");
+    assert_eq!(app.connection.apps[0].working_dir, r"C:\Docs");
+    assert!(app.admin);
+    assert_eq!(app.alternate_shell.as_deref(), Some("cmd.exe"));
+    assert_eq!(app.working_dir.as_deref(), Some(r"C:\Docs"));
+    assert_eq!(app.authentication_level, Some(2));
+    assert_eq!(app.enable_credssp, Some(false));
+    assert!(!app.connection.legacy_security);
+
+    let fallback_name = rdpfile::parse(
+        b"full address:s:app.corp\n\
+          remoteapplicationmode:i:1\n\
+          remoteapplicationprogram:s:||notepad\n",
+    )
+    .unwrap();
+    assert_eq!(fallback_name.connection.apps[0].name, "Notepad");
+
+    let desktop = rdpfile::parse(
+        b"full address:s:app.corp\n\
+          remoteapplicationmode:i:0\n\
+          remoteapplicationprogram:s:||Excel\n",
+    )
+    .unwrap();
+    assert_eq!(desktop.connection.opens, crate::store::Opens::Desktop);
+    assert!(desktop.connection.apps.is_empty());
+}
+
+#[test]
+fn rdp_file_round_trip_and_export_safety() {
+    use crate::store::{AppEntry, Connection, Opens, SessionOptions};
+
+    let mut options = SessionOptions::default();
+    options.quality.color_depth = 24;
+    options.clipboard = true;
+    options.sound = true;
+    options.printers = true;
+    options.smart_cards = true;
+    options.microphone = true;
+
+    let desktop = Connection {
+        name: "rdp.corp".into(),
+        host: "rdp.corp".into(),
+        port: 3390,
+        user: r"CORP\alice".into(),
+        width: 1440,
+        height: 900,
+        options,
+        password: Some("s3cret-pw".into()),
+        gateway: "gw.corp".into(),
+        ..Connection::default()
+    };
+    let exported = rdpfile::export_rdp(&desktop);
+    assert!(
+        !exported.contains("s3cret-pw"),
+        "passwords are never written to .rdp exports"
+    );
+    let parsed = rdpfile::parse(exported.as_bytes()).unwrap();
+    let mut expected = desktop.clone();
+    expected.password = None;
+    assert_eq!(parsed.connection, expected);
+    assert!(!parsed.fullscreen);
+
+    let ipv6_fit = Connection {
+        name: "v6".into(),
+        host: "::1".into(),
+        port: 3389,
+        ..Connection::default()
+    };
+    let exported_v6 = rdpfile::export_rdp(&ipv6_fit);
+    let parsed_v6 = rdpfile::parse_with_name(exported_v6.as_bytes(), Some("v6")).unwrap();
+    assert_eq!(parsed_v6.connection, ipv6_fit);
+    assert!(parsed_v6.fullscreen);
+
+    let remote_app = Connection {
+        name: "Work Apps".into(),
+        host: "apps.corp".into(),
+        port: 3389,
+        opens: Opens::Apps,
+        apps: vec![AppEntry {
+            name: "Calc".into(),
+            program: "||calc".into(),
+            args: "/sci".into(),
+            working_dir: r"C:\Work".into(),
+        }],
+        ..Connection::default()
+    };
+    let exported_app = rdpfile::export_rdp(&remote_app);
+    let parsed_app = rdpfile::parse_with_name(exported_app.as_bytes(), Some("Work Apps")).unwrap();
+    assert_eq!(parsed_app.connection, remote_app);
+
+    let injected = Connection {
+        name: "bad".into(),
+        host: "srv.corp\r\nredirectdrives:i:1".into(),
+        user: "u\nredirectclipboard:i:1".into(),
+        gateway: "gw\r\ngatewayusagemethod:i:0".into(),
+        ..Connection::default()
+    };
+    let exported_safe = rdpfile::export_rdp(&injected);
+    assert!(!exported_safe.lines().any(|l| l == "redirectdrives:i:1"));
+    assert!(!exported_safe.lines().any(|l| l == "redirectclipboard:i:1"));
+    let parsed_safe = rdpfile::parse(exported_safe.as_bytes()).unwrap();
+    assert!(!parsed_safe.redirect_drives);
+    assert!(!parsed_safe.connection.options.clipboard);
+}
+
+#[test]
+fn rdp_file_rejects_malformed_binary_and_non_rdp_inputs() {
+    let bad_bytes: [&[u8]; 7] = [
+        b"",
+        b"\x00\x01\x02",
+        b"\xFF\xFE\x00",
+        b"\xFF\xFE\x00\xD8",
+        b"\xC3\x28",
+        b"\x00\x00\x00\x00",
+        b"full address:s:h\x07\n",
+    ];
+    for raw in bad_bytes {
+        assert!(
+            rdpfile::parse(raw).is_err(),
+            "expected binary/invalid error"
+        );
+        assert!(probe(raw).is_err(), "expected probe failure");
+    }
+
+    let oversized = vec![b'a'; (1 << 20) + 1];
+    assert!(rdpfile::parse(&oversized).is_err());
+
+    for invalid_text in [
+        &b"desktopwidth:i:1920\n"[..],
+        b"full address:x:host\n",
+        b"full address:s:host\ngarbage\n",
+    ] {
+        assert!(rdpfile::parse(invalid_text).is_err());
+        assert!(probe(invalid_text).is_err());
+    }
+    assert!(rdpfile::parse(b"full address:s:\n").is_err());
+    assert!(read(b"full address:s:\n", "", &FakeDpapi).is_err());
+
+    for other in [
+        &br#"{"version":5,"connections":[]}"#[..],
+        b"[Misc]\r\nfoo=bar\r\n",
+        b"<Connections/>",
+        b"<RDCMan/>",
+        b"Here is a note mentioning full address:s:host in prose.\n",
+    ] {
+        assert_ne!(
+            probe(other).ok().map(|p| p.format),
+            Some(Format::RdpFile),
+            "must not misidentify other formats as .rdp"
+        );
+    }
+}
