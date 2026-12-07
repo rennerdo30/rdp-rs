@@ -27,6 +27,9 @@ struct TabView {
     cam: Option<String>,
     redirected_to: Option<String>,
     network: Option<String>,
+    spanned: bool,
+    detached: bool,
+    apps: bool,
 }
 
 impl Ui {
@@ -796,6 +799,115 @@ impl Ui {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_ssh_passphrase_prompt(
+        &mut self,
+        cv: &mut Canvas,
+        te: &mut TextEngine,
+        f: &Fonts,
+        area: Rect,
+        id: u64,
+        sp: &SshPassphrasePrompt,
+    ) {
+        let s = self.scale;
+        let p = |v: f32| (v * s).round() as i32;
+        let c = pal();
+        let w = p(480.0).min(area.w - p(32.0));
+        let h = p(300.0);
+        let r = Rect::new(
+            area.x + (area.w - w) / 2,
+            area.y + ((area.h - h) / 2).max(p(16.0)),
+            w,
+            h,
+        );
+        let tone = if sp.retry {
+            Tone::Warning
+        } else {
+            Tone::Accent
+        };
+        let host = if sp.port == crate::ssh_tunnel::PORT {
+            sp.host.clone()
+        } else {
+            format!("{}:{}", sp.host, sp.port)
+        };
+        let key_desc = format!("Private key: {}", sp.key_file.display());
+        let sub = if sp.retry {
+            "That passphrase did not unlock the key. Try again."
+        } else {
+            "Passphrase is kept in memory only for this connection."
+        };
+        let sub_color = if sp.retry { c.danger } else { c.text_muted };
+        let x = r.x + p(28.0);
+        let tw = r.w - p(56.0);
+        {
+            let mut k = Kit::new(cv, te, f, s);
+            k.dialog(r);
+            let d = p(44.0);
+            let tile = Rect::new(x, r.y + p(28.0), d, d);
+            k.cv.fill_round(tile, 12.0 * s, tone.subtle());
+            k.icon_in(Icon::Key, tile, 22.0, tone.color());
+            let hx = x + d + p(14.0);
+            k.text(
+                Font::Semi,
+                size::HEADING + 1.0,
+                hx,
+                r.y + p(46.0),
+                "Unlock SSH jump-host key",
+                c.text,
+                r.right() - hx - p(28.0),
+            );
+            k.text(
+                Font::Regular,
+                12.0,
+                hx,
+                r.y + p(65.0),
+                &host,
+                c.text_muted,
+                r.right() - hx - p(28.0),
+            );
+            let mut y = r.y + p(102.0);
+            y = k.paragraph(
+                Font::Regular,
+                12.5,
+                x,
+                y,
+                tw,
+                &key_desc,
+                c.text_secondary,
+                false,
+            );
+            k.text(Font::Regular, 12.0, x, y, sub, sub_color, tw);
+        }
+        let field_rect = Rect::new(x, r.y + p(172.0), tw, p(36.0));
+        self.text_input_i(
+            cv,
+            te,
+            f,
+            field_rect,
+            Some(Icon::Key),
+            Field::SshPassphrase,
+            "Key passphrase",
+        );
+        let by = r.bottom() - p(28.0) - p(36.0);
+        let left = (Button::secondary("Cancel"), Hit::SshPassphraseCancel(id));
+        let right = (
+            Button::primary("Unlock and connect").icon(Icon::Unlock),
+            Hit::SshPassphraseSubmit(id),
+        );
+        let rw = self.btn_w(te, f, &right.0);
+        let lw = self.btn_w(te, f, &left.0);
+        let rx = r.right() - p(28.0) - rw;
+        self.btn(cv, te, f, Rect::new(rx, by, rw, p(36.0)), &right.0, right.1);
+        self.btn(
+            cv,
+            te,
+            f,
+            Rect::new(rx - p(8.0) - lw, by, lw, p(36.0)),
+            &left.0,
+            left.1,
+        );
+    }
+
     /// The quick panel: four pages (Sharing, Display, Quality, Session) of
     /// grouped cards, like Windows Settings. Its body scrolls. Docked, the
     /// page switcher leads with the pin beside it; floating, a header with
@@ -844,6 +956,9 @@ impl Ui {
             cam: tab.cam.clone(),
             redirected_to: tab.redirected_to.clone(),
             network: tab.network.clone(),
+            spanned: tab.spanned,
+            detached: tab.detached,
+            apps: tab.remote_app.is_some(),
         };
         let x = d.x + p(12.0);
         let w = d.w - p(24.0);
@@ -1525,15 +1640,41 @@ impl Ui {
 
         self.caption(cv, te, f, x, y, w, "Actions");
         y += p(26.0);
-        self.btn(
-            cv,
-            te,
-            f,
-            Rect::new(x, y, w, p(34.0)),
-            &Button::secondary("Send Ctrl+Alt+Del").icon(Icon::Keyboard),
-            Hit::CtrlAltDel(id),
-        );
-        y += p(42.0);
+        if !t.apps {
+            let mut btns: Vec<(Button<'_>, Hit)> = vec![
+                (
+                    Button::secondary("Send Ctrl+Alt+Del").icon(Icon::Keyboard),
+                    Hit::CtrlAltDel(id),
+                ),
+                (
+                    Button::secondary("Send Ctrl+Alt+End").icon(Icon::Keyboard),
+                    Hit::CtrlAltEnd(id),
+                ),
+                (
+                    Button::secondary("Copy screenshot").icon(Icon::Copy),
+                    Hit::CopyScreenshot(id),
+                ),
+                (
+                    Button::secondary("Save screenshot…").icon(Icon::Download),
+                    Hit::SaveScreenshot(id),
+                ),
+            ];
+            if t.detached {
+                btns.push((
+                    Button::secondary("Re-attach window").icon(Icon::Monitor),
+                    Hit::Reattach(id),
+                ));
+            } else if !t.spanned && matches!(t.state, TabState::Connected { .. }) {
+                btns.push((
+                    Button::secondary("Detach window").icon(Icon::Window),
+                    Hit::Detach(id),
+                ));
+            }
+            for (b, hit) in btns {
+                self.btn(cv, te, f, Rect::new(x, y, w, p(34.0)), &b, hit);
+                y += p(40.0);
+            }
+        }
         let half = (w - p(8.0)) / 2;
         self.btn(
             cv,

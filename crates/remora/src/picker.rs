@@ -15,13 +15,17 @@ use std::sync::mpsc::{Sender, channel};
 type Done = Box<dyn FnOnce(Vec<PathBuf>) + Send>;
 
 /// What the dialog picks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     /// A folder to share.
     Folder,
     /// Where to write a connections backup.
     SaveBackup,
-    /// A file to import: a Remora backup, mRemoteNG or RDCMan connections.
+    /// Where to export a single `.rdp` file (suggested stem).
+    SaveRdp(String),
+    /// Where to save a session screenshot PNG (suggested stem).
+    SaveScreenshot(String),
+    /// A file to import: a Remora backup, mRemoteNG, RDCMan, MobaXterm or `.rdp` file.
     OpenBackup,
     /// Files to send to the server helper (several at once).
     Files,
@@ -116,6 +120,16 @@ fn pick(kind: Pick, owner: isize) -> Vec<PathBuf> {
                 .set_file_name("remora-connections.rdpbackup")
                 .add_filter("Remora backup", &["rdpbackup"])
                 .save_file(),
+            Pick::SaveRdp(stem) => dialog
+                .set_title("Export .rdp connection")
+                .set_file_name(format!("{}.rdp", sanitize_filename(&stem)))
+                .add_filter("Remote Desktop file", &["rdp"])
+                .save_file(),
+            Pick::SaveScreenshot(stem) => dialog
+                .set_title("Save screenshot")
+                .set_file_name(format!("{}.png", sanitize_filename(&stem)))
+                .add_filter("PNG image", &["png"])
+                .save_file(),
             // The import tells the format from the content; the filters
             // only help find the file.
             Pick::Invitation => dialog
@@ -135,6 +149,7 @@ fn pick(kind: Pick, owner: isize) -> Vec<PathBuf> {
                         "mxtsessions",
                         "mobaconf",
                         "ini",
+                        "rdp",
                     ],
                 )
                 .add_filter("Remora backup", &["rdpbackup", "bin"])
@@ -144,6 +159,7 @@ fn pick(kind: Pick, owner: isize) -> Vec<PathBuf> {
                     "MobaXterm (MobaXterm.ini, .mobaconf, .mxtsessions)",
                     &["mxtsessions", "mobaconf", "ini"],
                 )
+                .add_filter("Remote Desktop file (.rdp)", &["rdp"])
                 .pick_file(),
         };
         one.into_iter().collect()
@@ -216,5 +232,68 @@ impl winit::raw_window_handle::HasDisplayHandle for Owner {
     ) -> Result<winit::raw_window_handle::DisplayHandle<'_>, winit::raw_window_handle::HandleError>
     {
         Ok(winit::raw_window_handle::DisplayHandle::windows())
+    }
+}
+
+/// Replaces filesystem-unsafe characters and Windows reserved device names with safe file stems.
+fn sanitize_filename(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    for ch in stem.trim().chars() {
+        let mapped = match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        };
+        out.push(mapped);
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return "remora".to_string();
+    }
+    let first_segment = trimmed.split('.').next().unwrap_or("");
+    let upper = first_segment.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("{trimmed}_")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_filename;
+
+    #[test]
+    fn sanitize_filename_strips_illegal_chars_and_reserved_names() {
+        assert_eq!(sanitize_filename("prod/web:01*?"), "prod_web_01__");
+        assert_eq!(sanitize_filename("  ...  "), "remora");
+        assert_eq!(sanitize_filename("con"), "con_");
+        assert_eq!(sanitize_filename("NUL.extra"), "NUL.extra_");
+        assert_eq!(sanitize_filename("DC01 (Prod)"), "DC01 (Prod)");
     }
 }

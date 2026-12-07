@@ -499,7 +499,14 @@ fn shared_desktop(args: &Args) -> i32 {
             }
         };
     }
-    app::run(Some((name, cfg)))
+    app::run(Some((
+        name,
+        cfg,
+        store::SessionOptions {
+            display_mode: scale::DisplayMode::Actual,
+            ..Default::default()
+        },
+    )))
 }
 
 fn strip_quotes(s: &str) -> String {
@@ -747,7 +754,7 @@ fn main() {
         if args.rdp_file.is_some() && !args.verbose {
             release_own_console();
         }
-        std::process::exit(app::run(Some((launch.name, launch.cfg))));
+        std::process::exit(app::run(Some((launch.name, launch.cfg, launch.options))));
     }
 }
 
@@ -920,9 +927,21 @@ fn build_connect_config(
         cfg.gateway = Some(gw);
     }
 
-    let options = rdp_file
+    let mut options = rdp_file
         .map(|(_, f)| f.connection.options.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| store::SessionOptions {
+            display_mode: scale::DisplayMode::Actual,
+            ..Default::default()
+        });
+    options.quality.gfx = cfg.graphics == rdp::Graphics::Gfx;
+    options.quality.video = cfg.video;
+    options.quality.udp = cfg.multitransport;
+    options.quality.compression = match cfg.compression {
+        rdp::Compression::Off | rdp::Compression::Rdp4 => store::Comp::Off,
+        rdp::Compression::Rdp5 => store::Comp::Rdp5,
+        rdp::Compression::Rdp6 => store::Comp::Rdp6,
+        rdp::Compression::Rdp61 => store::Comp::Rdp61,
+    };
     Ok(LaunchConfig { name, cfg, options })
 }
 
@@ -1277,11 +1296,13 @@ fn snapshot_ui(
         ("-connecting-steps", || sv::sample_connecting(false)),
         ("-connecting-gateway", || sv::sample_connecting(true)),
         ("-editor-gateway-rpc", ui::sample_form_gateway_rpc),
+        ("-form-enterprise", ui::sample_form_enterprise),
         // SSH (RDP-87) and the SSH jump host (RDP-88).
         ("-form-ssh", ui::sample_form_ssh),
         ("-form-jump", ui::sample_form_jump),
         ("-home-ssh", ui::sample_home_ssh),
         ("-connecting-jump", sv::sample_connecting_jump),
+        ("-ssh-passphrase", ui::sample_ssh_passphrase),
         ("-ssh-key", || ui::sample_ssh_key(false)),
         ("-ssh-key-changed", || ui::sample_ssh_key(true)),
         ("-reconnecting", sv::sample_reconnecting),

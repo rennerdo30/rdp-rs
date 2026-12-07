@@ -61,6 +61,12 @@ pub enum UserEvent {
     Picked(Option<u64>, Option<std::path::PathBuf>),
     /// A session waits for the user to trust its server certificate.
     Certificate(u64, ui::CertPrompt, std::sync::mpsc::Sender<bool>),
+    /// A session waits for the passphrase of an encrypted SSH jump-host key.
+    SshPassphrase(
+        u64,
+        ui::SshPassphrasePrompt,
+        std::sync::mpsc::Sender<Option<zeroize::Zeroizing<String>>>,
+    ),
     /// The update check found a newer release.
     UpdateAvailable(remora_update::Candidate),
     /// "Check now" finished without an update (or failed: the reason).
@@ -173,8 +179,12 @@ struct Session {
     retry_pending: bool,
     /// The worker waits for this answer about the server certificate.
     cert_reply: Option<std::sync::mpsc::Sender<bool>>,
+    /// The tunnel thread waits for an SSH jump-host key passphrase.
+    ssh_passphrase_reply: Option<std::sync::mpsc::Sender<Option<zeroize::Zeroizing<String>>>>,
     /// Shown in its own windows on chosen monitors (see `span`).
     spanned: bool,
+    /// Shown in a single detached floating window (`span` with `detached: true`).
+    detached: bool,
     /// RemoteApp: its apps' windows on this PC's desktop (see `remoteapp`).
     rail: Option<crate::remoteapp::RailSession>,
     /// Keyboard layout and typing translation state (see `keyboard`); a
@@ -235,6 +245,11 @@ struct MainWin {
     scroll_hover: Option<ScrollbarHit>,
 }
 
+struct PendingSpan {
+    spec: crate::span::SpanSpec,
+    detached: bool,
+}
+
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     te: TextEngine,
@@ -242,7 +257,7 @@ pub struct App {
     win: Option<MainWin>,
     sessions: HashMap<u64, Session>,
     next_id: u64,
-    direct: Option<(String, Config)>,
+    direct: Option<(String, Config, SessionOptions)>,
     mods: ModifiersState,
     /// Set by the drawn close button; the event loop exits after the event.
     quit: bool,
@@ -253,7 +268,7 @@ pub struct App {
     /// Session windows on chosen monitors, and those still to open (the
     /// event loop creates windows), and the session whose window has focus.
     spans: Vec<crate::span::SpanWin>,
-    pending_spans: Vec<crate::span::SpanSpec>,
+    pending_spans: Vec<PendingSpan>,
     span_focus: Option<u64>,
     /// The RemoteApp session whose app window has the keyboard.
     app_focus: Option<u64>,
@@ -268,7 +283,7 @@ pub struct App {
     pub exit_code: i32,
 }
 
-pub fn run(direct: Option<(String, Config)>) -> i32 {
+pub fn run(direct: Option<(String, Config, SessionOptions)>) -> i32 {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
@@ -432,10 +447,16 @@ impl App {
     /// session has the keyboard and its setting asks for it.
     fn update_key_hook(&self) {
         let span = self.span_focus.is_some_and(|id| {
+            let detached = self.spans.iter().any(|s| s.session == id && s.detached);
             self.win.as_ref().is_some_and(|m| {
-                m.ui.tabs
-                    .iter()
-                    .any(|t| t.id == id && t.win_keys != WinKeys::Local)
+                m.ui.tabs.iter().any(|t| {
+                    t.id == id
+                        && if detached {
+                            t.win_keys == WinKeys::Remote
+                        } else {
+                            t.win_keys != WinKeys::Local
+                        }
+                })
             })
         });
         // App windows are never full screen: only "Remote" sends the keys.
@@ -522,7 +543,11 @@ impl App {
         let (klid, keyboard) = crate::keyboard::local();
         cfg.keyboard = keyboard;
         // Picture quality is fixed at logon; reconnects keep this config.
+        let keep_rdp4 = cfg.compression == rdp::Compression::Rdp4;
         opts.quality.apply(&mut cfg);
+        if keep_rdp4 {
+            cfg.compression = rdp::Compression::Rdp4;
+        }
         // RemoteApp: the desktop is all monitors; apps get their own windows.
         let rail = cfg
             .remote_app
@@ -594,7 +619,9 @@ impl App {
                 retries: 0,
                 retry_pending: false,
                 cert_reply: None,
+                ssh_passphrase_reply: None,
                 spanned: false,
+                detached: false,
                 rail,
                 keys: std::cell::RefCell::new({
                     let mut k = crate::keyboard::Keys::new(klid, sent_layout);
@@ -626,7 +653,10 @@ impl App {
             }
             for mut spec in span {
                 spec.session = id;
-                self.pending_spans.push(spec);
+                self.pending_spans.push(PendingSpan {
+                    spec,
+                    detached: false,
+                });
             }
         }
         self.dirty();
@@ -958,10 +988,13 @@ impl App {
                 jump,
             } => {
                 if let Some(j) = jump {
-                    // RDP-88: the stream goes through the jump host; a new
-                    // host key asks in the session tab this opens.
+                    // RDP-88: the stream goes through the jump host; new
+                    // host keys and encrypted key passphrases prompt in the session tab.
                     let check = ssh_key_check(self.proxy.clone(), self.next_id);
-                    cfg.connector = Some(crate::ssh_tunnel::connector(*j, check));
+                    let pass = ssh_passphrase_check(self.proxy.clone(), self.next_id);
+                    cfg.connector = Some(crate::ssh_tunnel::connector_with_passphrase(
+                        *j, check, pass,
+                    ));
                 }
                 if fit && let Some(m) = &self.win {
                     let (w, h) = m.ui.session_size_for(m.size.0 as i32, m.size.1 as i32);
@@ -1085,6 +1118,9 @@ impl App {
                     if let Some(tx) = s.cert_reply.take() {
                         let _ = tx.send(false);
                     }
+                    if let Some(tx) = s.ssh_passphrase_reply.take() {
+                        let _ = tx.send(None);
+                    }
                     if s.retry_pending {
                         s.retry_pending = false;
                         s.last_fb = None;
@@ -1098,6 +1134,10 @@ impl App {
                         w.close();
                     }
                 }
+                if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                    t.cert = None;
+                    t.ssh_passphrase = None;
+                }
             }
             Action::Reconnect(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
@@ -1109,10 +1149,21 @@ impl App {
             }
             Action::CloseTab(id) => {
                 self.helper_closed(id);
-                if let Some(mut s) = self.sessions.remove(&id)
-                    && let Some(w) = s.worker.as_mut()
-                {
-                    w.close();
+                self.spans.retain(|sp| sp.session != id);
+                self.pending_spans.retain(|p| p.spec.session != id);
+                if self.span_focus == Some(id) {
+                    self.span_focus = None;
+                }
+                if let Some(mut s) = self.sessions.remove(&id) {
+                    if let Some(tx) = s.cert_reply.take() {
+                        let _ = tx.send(false);
+                    }
+                    if let Some(tx) = s.ssh_passphrase_reply.take() {
+                        let _ = tx.send(None);
+                    }
+                    if let Some(w) = s.worker.as_mut() {
+                        w.close();
+                    }
                 }
                 if let Some(w) = &mut self.win {
                     if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
@@ -1232,6 +1283,7 @@ impl App {
                 }
             }
             Action::CtrlAltDel(id) => self.send(id, session::ctrl_alt_del()),
+            Action::CtrlAltEnd(id) => self.send(id, session::ctrl_alt_end()),
             Action::WinMinimize => {
                 if let Some(m) = &self.win {
                     m.gfx.window.set_minimized(true);
@@ -1241,7 +1293,8 @@ impl App {
             Action::Quit => self.quit = true,
             Action::ToggleRecording(id) => self.toggle_recording(id),
             Action::ShareControl(id) => self.request_shared_control(id),
-            Action::Unspan(id) => self.unspan(id),
+            Action::Unspan(id) | Action::Reattach(id) => self.unspan(id),
+            Action::Detach(id) => self.detach(id),
             Action::Relayout => {
                 if let Some(m) = &mut self.win {
                     m.shown.clear();
@@ -1564,6 +1617,76 @@ impl App {
                         }
                     },
                 );
+            }
+            Action::ExportRdp(conn) => {
+                let stem = if conn.name.trim().is_empty() {
+                    conn.host.clone()
+                } else {
+                    conn.name.clone()
+                };
+                let content = crate::import::rdpfile::export_rdp(&conn);
+                let proxy = std::sync::Mutex::new(self.proxy.clone());
+                crate::picker::pick_with(
+                    crate::picker::Pick::SaveRdp(stem),
+                    self.hwnd(),
+                    move |path| {
+                        let (Some(path), Ok(p)) = (path, proxy.lock()) else {
+                            return;
+                        };
+                        let note = match std::fs::write(&path, content.as_bytes()) {
+                            Ok(()) => (format!("Exported to {}.", path.display()), Tone::Success),
+                            Err(e) => (format!("Export failed: {e}"), Tone::Danger),
+                        };
+                        let _ = p.send_event(UserEvent::Notice(note.0, note.1));
+                    },
+                );
+            }
+            Action::CopyScreenshot(id) => {
+                let Some(fb) = self.snapshot_framebuffer(id) else {
+                    self.message("No frame captured yet.", Tone::Muted);
+                    return;
+                };
+                match crate::screenshot::copy_to_clipboard(&fb) {
+                    Ok(()) => self.message("Copied screenshot to clipboard.", Tone::Success),
+                    Err(e) => self.message(format!("Screenshot failed: {e}"), Tone::Danger),
+                }
+            }
+            Action::SaveScreenshot { id, stem } => {
+                let Some(fb) = self.snapshot_framebuffer(id) else {
+                    self.message("No frame captured yet.", Tone::Muted);
+                    return;
+                };
+                let proxy = std::sync::Mutex::new(self.proxy.clone());
+                crate::picker::pick_with(
+                    crate::picker::Pick::SaveScreenshot(stem),
+                    self.hwnd(),
+                    move |path| {
+                        let (Some(path), Ok(p)) = (path, proxy.lock()) else {
+                            return;
+                        };
+                        let note = match crate::screenshot::save_png(&fb, &path) {
+                            Ok(()) => (
+                                format!("Screenshot saved to {}.", path.display()),
+                                Tone::Success,
+                            ),
+                            Err(e) => (format!("Screenshot failed: {e}"), Tone::Danger),
+                        };
+                        let _ = p.send_event(UserEvent::Notice(note.0, note.1));
+                    },
+                );
+            }
+            Action::SshPassphraseAnswer { id, passphrase } => {
+                if let Some(tx) = self
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.ssh_passphrase_reply.take())
+                {
+                    let _ = tx.send(passphrase);
+                }
+                if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                    t.ssh_passphrase = None;
+                }
+                self.dirty();
             }
             Action::Import { path, password } => {
                 let proxy = self.proxy.clone();
@@ -2278,15 +2401,29 @@ impl App {
 
     fn ended(&mut self, id: u64, state: TabState) {
         self.helper_connection_ended(id);
-        // Its monitor windows close; the tab tells what happened.
+        // Its monitor or detached windows close; the tab tells what happened.
+        self.pending_spans.retain(|p| p.spec.session != id);
         if self.spans.iter().any(|s| s.session == id) {
             self.spans.retain(|s| s.session != id);
-            if let Some(s) = self.sessions.get_mut(&id) {
-                s.spanned = false;
+            if self.span_focus == Some(id) {
+                self.span_focus = None;
             }
-            if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
-                t.spanned = false;
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.spanned = false;
+            s.detached = false;
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
             }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
+        }
+        if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+            t.spanned = false;
+            t.detached = false;
+            t.cert = None;
+            t.ssh_passphrase = None;
         }
         self.rail_ended(id);
         // The worker's recorder finishes its file when the worker goes.
@@ -2576,8 +2713,8 @@ fn blit_session(
 impl ApplicationHandler<UserEvent> for App {
     /// After a resize or move settles, present the whole window once more.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        for spec in std::mem::take(&mut self.pending_spans) {
-            self.open_span(el, spec);
+        for pending in std::mem::take(&mut self.pending_spans) {
+            self.open_span(el, pending);
         }
         let suppress_main_touch = self.win.as_ref().is_some_and(|m| {
             let Some((id, area)) = m.ui.session_area else {
@@ -2775,17 +2912,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if let Some((name, cfg)) = self.direct.take() {
-            self.start_session(
-                name,
-                cfg,
-                false,
-                SessionOptions {
-                    display_mode: DisplayMode::Actual,
-                    ..Default::default()
-                },
-                Vec::new(),
-            );
+        if let Some((name, cfg, opts)) = self.direct.take() {
+            self.start_session(name, cfg, false, opts, Vec::new());
         }
     }
 
@@ -3028,6 +3156,23 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return self.dirty();
             }
+            UserEvent::SshPassphrase(id, prompt, reply) => {
+                match self.sessions.get_mut(&id) {
+                    Some(s) => {
+                        if let Some(old) = s.ssh_passphrase_reply.replace(reply) {
+                            let _ = old.send(None);
+                        }
+                    }
+                    None => {
+                        let _ = reply.send(None);
+                        return;
+                    }
+                }
+                if let Some(m) = &mut self.win {
+                    m.ui.open_ssh_passphrase(id, prompt);
+                }
+                return self.dirty();
+            }
             UserEvent::Retry(id) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && std::mem::take(&mut s.retry_pending)
@@ -3163,7 +3308,12 @@ impl ApplicationHandler<UserEvent> for App {
             session::Event::Frame if self.sessions.get(&id).is_some_and(|s| s.rail.is_some()) => {
                 self.render_rail(id);
             }
-            session::Event::Frame if self.sessions.get(&id).is_some_and(|s| s.spanned) => {
+            session::Event::Frame
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.spanned || s.detached) =>
+            {
                 self.render_spans(id);
             }
             session::Event::Frame => {
@@ -3272,7 +3422,15 @@ impl ApplicationHandler<UserEvent> for App {
 impl App {
     /// Disconnects every session and ends the event loop.
     fn close_all(&mut self, el: &ActiveEventLoop) {
+        self.spans.clear();
+        self.pending_spans.clear();
         for s in self.sessions.values_mut() {
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
+            }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
             if let Some(w) = s.worker.as_mut() {
                 w.close();
             }
@@ -3884,6 +4042,37 @@ fn ssh_key_check(proxy: EventLoopProxy<UserEvent>, id: u64) -> crate::ssh_tunnel
     })
 }
 
+/// Asks the user in the session tab for an encrypted SSH jump-host key passphrase.
+fn ssh_passphrase_check(
+    proxy: EventLoopProxy<UserEvent>,
+    id: u64,
+) -> crate::ssh_tunnel::PassphraseCheck {
+    let proxy = std::sync::Mutex::new(proxy);
+    Arc::new(move |p: &crate::ssh_tunnel::PassphrasePrompt| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = ui::SshPassphrasePrompt {
+            host: p.host.clone(),
+            port: p.port,
+            key_file: p.key_file.clone(),
+            retry: p.retry,
+        };
+        let sent = proxy
+            .lock()
+            .map(|ev| {
+                ev.send_event(UserEvent::SshPassphrase(id, prompt, tx))
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !sent {
+            return None;
+        }
+        rx.recv()
+            .ok()
+            .flatten()
+            .map(|mut z| std::mem::take(&mut *z))
+    })
+}
+
 /// Whether a "remember on this PC" key is stored.
 fn remembered_exists(ui: &mut Ui) -> bool {
     ui.store_mut()
@@ -3958,43 +4147,129 @@ fn local_stamp() -> String {
 }
 
 impl App {
-    /// Opens one monitor window of a session spread over several monitors.
-    fn open_span(&mut self, el: &ActiveEventLoop, spec: crate::span::SpanSpec) {
+    fn snapshot_framebuffer(&self, id: u64) -> Option<rdp::Framebuffer> {
+        let worker = self.sessions.get(&id)?.worker.as_ref()?;
+        let sh = lock_recovered(&worker.shared);
+        if sh.fb.width == 0 || sh.fb.height == 0 {
+            return None;
+        }
+        let mut fb = rdp::Framebuffer::new(sh.fb.width, sh.fb.height);
+        fb.pixels.copy_from_slice(&sh.fb.pixels);
+        Some(fb)
+    }
+
+    fn detach(&mut self, id: u64) {
+        let title = {
+            let Some(s) = self.sessions.get(&id) else {
+                return;
+            };
+            if s.worker.is_none() || s.spanned || s.detached || s.rail.is_some() {
+                return;
+            }
+            self.win
+                .as_ref()
+                .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| s.cfg.host.clone())
+        };
+        let (fw, fh) = self.snapshot_framebuffer(id).map_or((1280, 800), |fb| {
+            (
+                (fb.width as i32).clamp(400, 3840),
+                (fb.height as i32).clamp(300, 2160),
+            )
+        });
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.detached = true;
+            s.fit_requested = None;
+        }
+        if let Some(m) = &mut self.win {
+            m.ui.session_focus = false;
+            if let Some(t) = m.ui.tab_mut(id) {
+                t.detached = true;
+            }
+        }
+        self.pending_spans.push(PendingSpan {
+            spec: crate::span::SpanSpec {
+                session: id,
+                rect: (0, 0, fw, fh),
+                fb: (0, 0),
+                first: true,
+                title,
+            },
+            detached: true,
+        });
+        self.dirty();
+    }
+
+    /// Opens one monitor or detached window of a session.
+    fn open_span(&mut self, el: &ActiveEventLoop, pending: PendingSpan) {
+        let spec = pending.spec;
+        let id = spec.session;
         let (x, y, w, h) = spec.rect;
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(format!("{} - Remora", spec.title))
-            .with_decorations(false)
-            .with_position(winit::dpi::PhysicalPosition::new(x, y))
             .with_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32))
             .with_window_icon(crate::icon::window_icon(64));
-        let made = el
-            .create_window(attrs)
-            .map_err(|e| e.to_string())
-            .and_then(|win| crate::span::SpanWin::new(Rc::new(win), spec));
+        let made = if pending.detached {
+            attrs = attrs.with_decorations(true).with_resizable(true);
+            el.create_window(attrs)
+                .map_err(|e| e.to_string())
+                .and_then(|win| crate::span::SpanWin::new_detached(Rc::new(win), spec))
+        } else {
+            attrs = attrs
+                .with_decorations(false)
+                .with_position(winit::dpi::PhysicalPosition::new(x, y));
+            el.create_window(attrs)
+                .map_err(|e| e.to_string())
+                .and_then(|win| crate::span::SpanWin::new(Rc::new(win), spec))
+        };
         match made {
             Ok(sw) => {
                 sw.window.request_redraw();
                 sw.window.focus_window();
                 self.spans.push(sw);
             }
-            Err(e) => self.message(format!("Cannot open the monitor window: {e}"), Tone::Danger),
+            Err(e) => {
+                if pending.detached {
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        s.detached = false;
+                    }
+                    if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                        t.detached = false;
+                    }
+                    self.dirty();
+                    self.message(format!("Cannot detach window: {e}"), Tone::Danger);
+                } else {
+                    self.message(format!("Cannot open the monitor window: {e}"), Tone::Danger);
+                }
+            }
         }
     }
 
-    /// Back from the monitors into the window's tab (the desktop then
-    /// follows the tab's size).
+    /// Back from monitor or detached windows into the window's tab.
     fn unspan(&mut self, id: u64) {
         self.spans.retain(|s| s.session != id);
+        self.pending_spans.retain(|p| p.spec.session != id);
         if self.span_focus == Some(id) {
             self.span_focus = None;
         }
+        let was_spanned = self.sessions.get(&id).is_some_and(|s| s.spanned)
+            || self
+                .win
+                .as_ref()
+                .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                .is_some_and(|t| t.spanned);
         if let Some(s) = self.sessions.get_mut(&id) {
             s.spanned = false;
+            s.detached = false;
             s.fit_requested = None;
         }
         if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
             t.spanned = false;
-            t.display_mode = DisplayMode::Resize;
+            t.detached = false;
+            if was_spanned {
+                t.display_mode = DisplayMode::Resize;
+            }
         }
         if let Some(m) = &self.win {
             m.gfx.window.focus_window();
@@ -4057,17 +4332,39 @@ impl App {
         match event {
             WindowEvent::CloseRequested => self.unspan(id),
             WindowEvent::Resized(sz) => {
+                let detached = self.spans[i].detached;
                 self.spans[i].resized(sz.width, sz.height);
+                if detached {
+                    let resize = self
+                        .win
+                        .as_ref()
+                        .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                        .is_some_and(|t| t.display_mode == DisplayMode::Resize);
+                    if resize
+                        && sz.width >= 200
+                        && sz.height >= 200
+                        && let Some(s) = self.sessions.get_mut(&id)
+                    {
+                        let want = (sz.width.min(8192) & !1, sz.height.min(8192));
+                        if s.fit_requested != Some(want)
+                            && s.controls.request_resize(want.0, want.1)
+                        {
+                            s.fit_requested = Some(want);
+                        }
+                    }
+                }
                 self.spans[i].window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged {
                 mut inner_size_writer,
                 ..
             } => {
-                // The window keeps its monitor's size in physical pixels.
-                let (w, h) = self.spans[i].size;
-                let _ = inner_size_writer
-                    .request_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32));
+                if !self.spans[i].detached {
+                    // The window keeps its monitor's size in physical pixels.
+                    let (w, h) = self.spans[i].size;
+                    let _ = inner_size_writer
+                        .request_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32));
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.spans[i].needs_full = true;
@@ -4490,5 +4787,29 @@ mod tests {
         );
         let def_name = default.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(def_name.starts_with("session "));
+    }
+
+    #[test]
+    fn importable_file_extensions_match_supported_imports() {
+        use std::path::Path;
+        for ok in [
+            "corp.rdp",
+            "CORP.RDP",
+            "remora.rdpbackup",
+            "legacy.bin",
+            "confCons.xml",
+            "team.RDG",
+            "work.mxtsessions",
+            "home.mobaconf",
+            "MobaXterm.ini",
+        ] {
+            assert!(helpers::is_importable_file(Path::new(ok)), "expected {ok}");
+        }
+        for bad in ["notes.txt", "shot.png", "setup.exe", "README", "folder/"] {
+            assert!(
+                !helpers::is_importable_file(Path::new(bad)),
+                "unexpected {bad}"
+            );
+        }
     }
 }

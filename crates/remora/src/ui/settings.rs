@@ -507,7 +507,7 @@ impl Ui {
             cells[1],
             Icon::FolderOpen,
             "Import connections",
-            "From a Remora backup, mRemoteNG, RDCMan or MobaXterm",
+            "From a Remora backup, mRemoteNG, RDCMan, MobaXterm or .rdp file",
             "Import…",
             Hit::Import,
         );
@@ -537,6 +537,7 @@ impl Ui {
                 Some(Format::MRemoteNg) => "mRemoteNG",
                 Some(Format::RdcMan) => "Remote Desktop Connection Manager",
                 Some(Format::MobaXterm) => "MobaXterm",
+                Some(Format::RdpFile) => "Remote Desktop file (.rdp)",
                 _ => "Remora backup",
             };
             // The password row only when the file needs one.
