@@ -259,7 +259,7 @@ impl App {
         let (Some(worker), Some(rs)) = (s.worker.as_ref(), s.rail.as_mut()) else {
             return;
         };
-        let mut sh = worker.shared.lock().unwrap();
+        let mut sh = super::lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         let damage = std::mem::take(&mut sh.damage);
         let full = std::mem::take(&mut sh.full);
