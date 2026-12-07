@@ -14,7 +14,7 @@ Everything on these channels is end-to-end encrypted (Noise, then ChaCha20-Poly1
 - Opens links you click in the session in the browser on your own PC (after Remora asks you), once you pick "Remora Agent" as the app for HTTP and HTTPS.
 - Runs once per session (a second copy exits).
 
-Supported: Windows 10/11 Pro and Enterprise, Remote Desktop Session Host, RemoteApp sessions, Server Core. It has no tray icon; the only windows it shows are the pairing dialog and, for Send To, a message when nothing could be sent.
+Supported: Windows 10/11 Pro and Enterprise, Remote Desktop Session Host, RemoteApp sessions, Server Core. It runs quietly in the notification area (see [Tray icon](#tray-icon); omitted automatically on Server Core without a shell); the only windows it shows are the pairing dialog and, for Send To, a message when nothing could be sent.
 
 ## Pairing
 

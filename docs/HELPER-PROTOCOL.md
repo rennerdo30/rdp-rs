@@ -689,10 +689,10 @@ sent such an offer (its decoder refuses the trailing bytes).
 
 ## 10. Non-goals in 1.x
 
-- Folder transfers, compression of chunks (the frame `flags` field is
-  reserved for a later minor), side connections (any future one must be
-  TLS 1.3 or QUIC pinned over this channel), running programs on the
-  client, IK handshakes, and rekeying (64-bit counters cannot run out).
+- Compression of chunks (the frame `flags` field is reserved for a later
+  minor), side connections (any future one must be TLS 1.3 or QUIC pinned
+  over this channel), running programs on the client, IK handshakes, and
+  rekeying (64-bit counters cannot run out).
 
 ## 11. Driving it (both sides)
 
