@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.1
+
+- **Fixed: copy and cut in text fields.** Ctrl+C and Ctrl+Insert copy a field's text and Ctrl+X cuts it, in the connection form, quick search, the sidebar filter and the command palette; Shift+Insert pastes. Fields copy their whole line; password fields are never copied (RDP-118).
+
 ## 1.0.0
 
 - **Client-side Smart Sizing and 1:1 scrollbars.** Scale-to-fit (`SmartSize`) and 1:1 scrollable viewport (`Actual`) modes with mapped pointer coordinates, alongside the Display panel hint wrap fix (RDP-103, RDP-35).
