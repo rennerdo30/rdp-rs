@@ -15,7 +15,7 @@ each session in its own tab. Website: [remora.renner.dev](https://remora.renner.
 
 ![Remora with a session open: the connections sidebar, the remote desktop in a tab and the floating session toolbar (sample data)](docs/images/session.webp)
 
-> **Status: stable ([v1.0.0](https://github.com/rennerdo30/rdp-rs/releases)).**
+> **Status: stable ([v1.0.1](https://github.com/rennerdo30/rdp-rs/releases)).**
 > Connects to Windows with NLA for everyday use through the graphics pipeline
 > (GFX, H.264, the default) and classic bitmap codecs. Please report any
 > server quirks or bugs you run into.

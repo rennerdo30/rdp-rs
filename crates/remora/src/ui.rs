@@ -810,6 +810,10 @@ pub enum Key {
     Esc,
     SelectAll,
     Paste(String),
+    /// Ctrl+C or Ctrl+Insert in a field.
+    Copy,
+    /// Ctrl+X in a field.
+    Cut,
     New,
     Save,
     /// Ctrl+F: the sidebar's search.
@@ -2168,6 +2172,8 @@ impl Ui {
                     Key::Home => tf.home(),
                     Key::End => tf.end(),
                     Key::SelectAll => tf.select_all(),
+                    Key::Copy => return tf.copy_text().map(|t| Action::CopyText(t.to_owned())),
+                    Key::Cut => return tf.cut().map(Action::CopyText),
                     _ => {}
                 }
             }
@@ -3352,6 +3358,22 @@ mod tests {
             click(&mut m, &mut te, &fonts, Hit::RailClose(3, 0x2002)),
             Some(Action::RailClose(3, 0x2002))
         ));
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_x_copy_a_field_but_never_the_password() {
+        let mut m = sample(false);
+        m.focus = Some(Field::Host);
+        m.field_mut(Field::Host).set("host.corp");
+        assert!(matches!(m.key(Key::Copy), Some(Action::CopyText(t)) if t == "host.corp"));
+        assert!(matches!(m.key(Key::Cut), Some(Action::CopyText(t)) if t == "host.corp"));
+        assert!(m.field(Field::Host).text.is_empty());
+
+        m.focus = Some(Field::Password);
+        m.field_mut(Field::Password).set("pw");
+        assert!(m.key(Key::Copy).is_none());
+        assert!(m.key(Key::Cut).is_none());
+        assert_eq!(m.field(Field::Password).text, "pw");
     }
 
     #[test]
