@@ -1036,7 +1036,7 @@ impl Ui {
             }
             // Ctrl+S would save the hidden editor form.
             Key::Save => Ok(None),
-            Key::Char(_) | Key::Paste(_) | Key::Backspace | Key::Delete if quick => {
+            Key::Char(_) | Key::Paste(_) | Key::Cut | Key::Backspace | Key::Delete if quick => {
                 self.home.pick = 0;
                 Err(k)
             }

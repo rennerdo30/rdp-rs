@@ -13,7 +13,7 @@
 
 use ffwd_render::{Canvas, Rect, TextEngine};
 
-use super::{Fonts, Hit, Key, TabState, Ui};
+use super::{Action, Fonts, Hit, Key, TabState, Ui};
 use crate::fuzzy::fuzzy;
 use crate::icons::Icon;
 use crate::kit::{self, Font, Hint, Kit};
@@ -1362,6 +1362,12 @@ impl Ui {
             Key::Left => p.query.left(),
             Key::Right => p.query.right(),
             Key::SelectAll => p.query.select_all(),
+            Key::Copy => return p.query.copy_text().map(|t| Action::CopyText(t.to_owned())),
+            Key::Cut => {
+                let cut = p.query.cut().map(Action::CopyText);
+                edited(p);
+                return cut;
+            }
             _ => {}
         }
         None

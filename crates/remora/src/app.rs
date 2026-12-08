@@ -2093,6 +2093,11 @@ impl App {
                 NamedKey::Tab if ctrl && self.mods.shift_key() => Key::PrevTab,
                 NamedKey::Tab if ctrl => Key::NextTab,
                 NamedKey::Backspace => Key::Backspace,
+                // The Windows edit-control shortcuts beside Ctrl+C/V.
+                NamedKey::Insert if ctrl => Key::Copy,
+                NamedKey::Insert if self.mods.shift_key() => {
+                    Key::Paste(crate::clipboard::read_text()?)
+                }
                 NamedKey::Delete => Key::Delete,
                 NamedKey::ArrowLeft => Key::Left,
                 NamedKey::ArrowRight => Key::Right,
@@ -2111,6 +2116,8 @@ impl App {
             },
             WKey::Character(s) if ctrl => match s.to_lowercase().as_str() {
                 "a" => Key::SelectAll,
+                "c" => Key::Copy,
+                "x" => Key::Cut,
                 "v" => Key::Paste(crate::clipboard::read_text()?),
                 "n" => Key::New,
                 "f" => Key::Find,
