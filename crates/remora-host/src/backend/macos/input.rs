@@ -33,12 +33,12 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventType, CGMouseButton, CGScrollEventUnit,
+    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
 };
 
 use super::map::{self, Modifiers, Mouse, MouseKind, SharedMap, Utf16Pairs, Wheel};
 use super::outage::Throttle;
-use super::sys::{self, CapsLock};
+use super::sys::CapsLock;
 use crate::backend::{Button, InputSink, Toggles};
 use crate::info;
 
@@ -165,7 +165,7 @@ impl QuartzInputSink {
     fn may_post(&mut self) -> bool {
         if !self.trusted && self.checked.elapsed() >= TRUST_RECHECK {
             self.checked = Instant::now();
-            if sys::process_trusted() {
+            if CGPreflightPostEventAccess() {
                 self.trusted = true;
                 info!("Accessibility was granted: the client's input is delivered now");
             }

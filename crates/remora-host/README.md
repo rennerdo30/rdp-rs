@@ -77,10 +77,10 @@ Never on the Mac you work at: the client's input goes to that desktop.
      refuses to start. The first refusal also makes macOS show its prompt;
      allow it there or in the settings, then start the host again (macOS
      applies the grant to programs started afterwards).
-   - **Accessibility** (needed for input): without it the host starts, says
-     so, and clients can watch but their keyboard and mouse input is dropped.
-     The host looks again every few seconds and logs when the grant arrived,
-     so no restart is needed.
+   - **Accessibility** (needed for input): the host requests permission to
+     post keyboard and mouse events at startup. Clients can watch while
+     permission is missing. Approve the request on the Mac. Restart the host
+     if macOS does not apply the new permission to the running process.
 3. `remora-host set-password`, then `remora-host run` (port 3390, all
    interfaces). It prints the fingerprint and a warning that it is reachable
    from the network. The first time, macOS may ask whether `remora-host` may
@@ -122,7 +122,17 @@ into the old picture size until the client reconnects. No input for the login wi
 the user's session); the pointer shape is not sent (the client draws its own pointer);
 Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
 the Windows keys are Command and Alt is Option (Apple's own mapping for PC
-keyboards). Nothing here runs as a LaunchAgent or daemon yet.
+keyboards).
+
+### Menu bar status on macOS
+
+Run `python3 crates/remora-host/macos/install-menu-bar.py` from the checkout
+as the signed-in Mac user with Xcode or the Command Line Tools installed.
+The monitor icon starts at login. Its light fills when Remora Host is
+listening. The menu shows the listening addresses and opens the server log
+folder when one exists. It can start, stop, and restart per-user Remora
+Host LaunchAgents. Stopping or restarting the server disconnects active
+sessions. Quitting the menu bar item closes the indicator.
 
 ## Security model
 

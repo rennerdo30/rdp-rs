@@ -166,8 +166,9 @@ rectangles; the first frame covers everything.
   key events.
   The pure mapping, picture and restart-timing logic (`backend/macos/map.rs`,
   `picture.rs`, `outage.rs`) are compiled and tested on every platform. It
-  needs Screen Recording (the host refuses to start without it) and Accessibility (the
-  host starts without it, says so, and input is dropped until it is granted).
+  needs Screen Recording (the host refuses to start without it) and Accessibility
+  (the host requests event-posting permission at startup and drops input until
+  it is granted).
   Main display only; input does not reach the login window or lock screen
   (the host runs in the user's session; a later issue), although the
   picture of a locked screen arrives once the display is woken (frames

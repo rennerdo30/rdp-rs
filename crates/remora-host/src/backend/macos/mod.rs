@@ -9,8 +9,8 @@
 //! Permissions (TCC): Screen Recording for the capture and Accessibility for
 //! the input, granted to the program that starts the host (the terminal, or
 //! the host binary itself). Without Screen Recording the host refuses to
-//! start; without Accessibility clients can watch but their input is
-//! dropped, and the host says so at start.
+//! start. The host requests permission to post input at startup. Until it is
+//! granted, clients can watch and their input is dropped.
 //!
 //! A capture stream that ScreenCaptureKit stops with an error (display
 //! sleep, display reconfiguration, a permission change) is restarted at most
@@ -66,11 +66,13 @@ use crate::info;
 ///
 /// Screen Recording must be granted: without it the host refuses to start
 /// (the first refusal also makes macOS show its permission prompt).
-/// Accessibility may be missing: the host starts, says so, and the sink
-/// delivers input once the permission is there.
+/// The host requests Accessibility at startup. The sink delivers input once
+/// permission is granted.
 #[cfg(target_os = "macos")]
 pub fn backend() -> io::Result<Backend> {
-    use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+    use objc2_core_graphics::{
+        CGPreflightScreenCaptureAccess, CGRequestPostEventAccess, CGRequestScreenCaptureAccess,
+    };
 
     if !CGPreflightScreenCaptureAccess() {
         // Shows the system's prompt (once per program); the answer only
@@ -81,10 +83,10 @@ pub fn backend() -> io::Result<Backend> {
             "Screen Recording is not granted: allow the program that runs remora-host (the terminal, or the remora-host binary) in System Settings > Privacy & Security > Screen & System Audio Recording, then start remora-host again",
         ));
     }
-    let trusted = sys::process_trusted();
+    let trusted = CGRequestPostEventAccess();
     if !trusted {
         info!(
-            "WARNING: Accessibility is not granted, so clients can watch but their keyboard and mouse input is dropped. Allow the program that runs remora-host in System Settings > Privacy & Security > Accessibility; the host notices within a few seconds."
+            "Requested macOS permission to post keyboard and mouse events. Until it is granted, clients can watch and their input is dropped."
         );
     }
     let capturer = ScreenCaptureKitCapturer::new()?;
