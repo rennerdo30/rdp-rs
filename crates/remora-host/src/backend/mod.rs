@@ -4,7 +4,9 @@
 //! - [`demo`]: an animated test pattern that draws the input it receives;
 //!   cross-platform, used by the tests and safe to run anywhere.
 //! - `windows`: DXGI Desktop Duplication and SendInput (Windows only).
-//! - [`unsupported`]: Linux and macOS, which have no backend yet.
+//! - `macos`: ScreenCaptureKit and Quartz events (macOS only; its pure
+//!   mapping logic is compiled into the tests on every platform).
+//! - [`unsupported`]: Linux, which has no backend yet.
 
 use std::io;
 use std::time::Duration;
@@ -12,6 +14,8 @@ use std::time::Duration;
 pub use rdp::server::Rect;
 
 pub mod demo;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos;
 pub mod unsupported;
 #[cfg(windows)]
 pub mod windows;
@@ -37,6 +41,17 @@ pub trait Capturer: Send {
     /// The next changed frame, waiting at most `timeout`; None when nothing
     /// changed in that time.
     fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<Frame<'_>>>;
+
+    /// A client's session became active, before its first frame. A capturer
+    /// that has something to do for a session (keep the display awake, say)
+    /// starts it here; the default does nothing.
+    fn session_started(&mut self) {}
+
+    /// The session that [`session_started`](Capturer::session_started)
+    /// announced has ended, however it ended (the client left, the host
+    /// stopped, an error). Called once per started session, with no
+    /// session left running; the default does nothing.
+    fn session_ended(&mut self) {}
 }
 
 /// Mouse buttons.
@@ -75,6 +90,10 @@ pub trait InputSink: Send {
     fn wheel(&mut self, delta: i16, horizontal: bool);
     /// The client's toggle key states (sent on focus and at connect).
     fn sync(&mut self, toggles: Toggles);
+    /// A client's session became active, before any of its input. A sink
+    /// that remembers something between events (a pointer position, say)
+    /// drops what belongs to the previous client; the default does nothing.
+    fn session_started(&mut self) {}
 }
 
 /// Decides who may log on.
@@ -96,14 +115,19 @@ pub enum CaptureMode {
     Gdi,
 }
 
-/// The platform's backend: the Windows desktop, or an error that says this
-/// platform is not supported yet.
+/// The platform's backend: the Windows or macOS desktop, or an error that
+/// says this platform is not supported yet.
 pub fn os_backend(mode: CaptureMode) -> io::Result<Backend> {
     #[cfg(windows)]
     {
         windows::backend(mode)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
+        macos::backend()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = mode;
         unsupported::backend()

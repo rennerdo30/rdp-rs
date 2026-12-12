@@ -62,6 +62,10 @@ pub struct Desktop {
     pub capturer: Box<dyn Capturer>,
     pub input: Box<dyn InputSink>,
     shadow: Option<Shadow>,
+    /// Keys and buttons the current client holds down.
+    held: Held,
+    /// True between [`Desktop::begin_session`] and [`Desktop::end_session`].
+    session_active: bool,
 }
 
 impl Desktop {
@@ -70,7 +74,94 @@ impl Desktop {
             capturer,
             input,
             shadow: None,
+            held: Held::default(),
+            session_active: false,
         }
+    }
+
+    /// A client's session became active: the capturer hears of it, once per
+    /// session (an activation repeated within the session changes nothing).
+    fn begin_session(&mut self) {
+        if !std::mem::replace(&mut self.session_active, true) {
+            self.capturer.session_started();
+        }
+    }
+
+    /// The client's session is over, whatever the reason: its keys and
+    /// buttons are released and, if it had become active, the capturer
+    /// hears that the session ended. Safe to call when no session began.
+    fn end_session(&mut self) {
+        self.release_held();
+        if std::mem::take(&mut self.session_active) {
+            self.capturer.session_ended();
+        }
+    }
+
+    /// Releases whatever the client that just left still held, so that no
+    /// key or button stays down on the host (a client that drops with
+    /// Shift held would otherwise shift every later keystroke, a held
+    /// button turn every later move into a drag).
+    fn release_held(&mut self) {
+        self.held.release(self.input.as_mut());
+    }
+}
+
+/// The keys (scancode with its E0/E1 form, as given to
+/// [`InputSink::key`]) and mouse buttons that are down, in press order.
+#[derive(Debug, Default)]
+struct Held {
+    keys: Vec<(u16, bool)>,
+    buttons: Vec<Button>,
+}
+
+impl Held {
+    /// Key and button up events for everything held, last pressed first.
+    fn release(&mut self, sink: &mut dyn InputSink) {
+        for (code, extended) in self.keys.drain(..).rev() {
+            sink.key(code, extended, false);
+        }
+        for b in self.buttons.drain(..).rev() {
+            sink.button(b, false);
+        }
+    }
+}
+
+/// An input sink that notes what is held on its way to the real one.
+struct Tracking<'a> {
+    sink: &'a mut dyn InputSink,
+    held: &'a mut Held,
+}
+
+impl InputSink for Tracking<'_> {
+    fn key(&mut self, scancode: u16, extended: bool, down: bool) {
+        let k = (scancode, extended);
+        self.held.keys.retain(|h| *h != k);
+        if down {
+            self.held.keys.push(k);
+        }
+        self.sink.key(scancode, extended, down);
+    }
+    fn unicode(&mut self, ch: u16, down: bool) {
+        self.sink.unicode(ch, down);
+    }
+    fn mouse_move(&mut self, x: u16, y: u16) {
+        self.sink.mouse_move(x, y);
+    }
+    fn button(&mut self, b: Button, down: bool) {
+        self.held.buttons.retain(|h| *h != b);
+        if down {
+            self.held.buttons.push(b);
+        }
+        self.sink.button(b, down);
+    }
+    fn wheel(&mut self, delta: i16, horizontal: bool) {
+        self.sink.wheel(delta, horizontal);
+    }
+    fn sync(&mut self, toggles: Toggles) {
+        self.sink.sync(toggles);
+    }
+    fn session_started(&mut self) {
+        self.sink.session_started();
     }
 }
 
@@ -127,8 +218,24 @@ fn flush(s: &mut ServerSession, t: &mut ServerTransport) -> rdp::Result<()> {
     Ok(())
 }
 
-/// Runs one connection to its end on the calling thread.
+/// Runs one connection to its end on the calling thread. However it ends
+/// (the client leaves, the host stops, an error), the keys and buttons the
+/// client still held are released and the capturer is told that the session
+/// it was told had started has ended.
 pub fn serve_connection(
+    stream: TcpStream,
+    cfg: &HostConfig,
+    auth: &dyn Authenticator,
+    limiter: &RateLimiter,
+    desk: &mut Desktop,
+    stop: &AtomicBool,
+) -> Result<SessionEnd, SessionError> {
+    let r = serve(stream, cfg, auth, limiter, desk, stop);
+    desk.end_session();
+    r
+}
+
+fn serve(
     stream: TcpStream,
     cfg: &HostConfig,
     auth: &dyn Authenticator,
@@ -225,12 +332,18 @@ pub fn serve_connection(
                     }
                     Event::Active => {
                         info!("session active, {width}x{height}");
+                        desk.begin_session();
+                        desk.input.session_started();
                         pending.full = true;
                         s.send_default_pointer();
                     }
                     Event::Input(input) => {
+                        let mut sink = Tracking {
+                            sink: desk.input.as_mut(),
+                            held: &mut desk.held,
+                        };
                         for e in input {
-                            deliver(desk.input.as_mut(), &mut mouse, e);
+                            deliver(&mut sink, &mut mouse, e);
                         }
                     }
                     Event::Refresh(rects) => pending.areas.extend(rects),
@@ -498,6 +611,62 @@ mod tests {
         fn sync(&mut self, t: Toggles) {
             self.0.push(format!("sync {} {}", t.num_lock, t.caps_lock));
         }
+        fn session_started(&mut self) {
+            self.0.push("session started".into());
+        }
+    }
+
+    /// A capturer that counts the session hooks into a shared log.
+    struct Hooks(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Capturer for Hooks {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn next_frame(&mut self, _: Duration) -> io::Result<Option<crate::Frame<'_>>> {
+            Ok(None)
+        }
+        fn session_started(&mut self) {
+            self.0.lock().unwrap().push("started");
+        }
+        fn session_ended(&mut self) {
+            self.0.lock().unwrap().push("ended");
+        }
+    }
+
+    #[test]
+    fn a_session_is_started_and_ended_once_however_often_it_is_reported() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut desk = Desktop::new(Box::new(Hooks(log.clone())), Box::new(Rec::default()));
+        // Nothing began: nothing to end (a connection that never activated).
+        desk.end_session();
+        assert!(log.lock().unwrap().is_empty());
+        // A repeated activation is the same session.
+        desk.begin_session();
+        desk.begin_session();
+        assert_eq!(*log.lock().unwrap(), ["started"]);
+        desk.end_session();
+        desk.end_session();
+        assert_eq!(*log.lock().unwrap(), ["started", "ended"]);
+        // The next client's session is a new one.
+        desk.begin_session();
+        desk.end_session();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["started", "ended", "started", "ended"]
+        );
+    }
+
+    #[test]
+    fn the_tracking_sink_passes_the_session_start_on() {
+        let mut rec = Rec::default();
+        let mut held = Held::default();
+        Tracking {
+            sink: &mut rec,
+            held: &mut held,
+        }
+        .session_started();
+        assert_eq!(rec.0, ["session started"]);
     }
 
     #[test]
@@ -584,5 +753,62 @@ mod tests {
                 "sync true false",
             ]
         );
+    }
+
+    #[test]
+    fn what_a_client_still_holds_is_released_last_pressed_first() {
+        let mut rec = Rec::default();
+        let mut held = Held::default();
+        let mut p = Pointer {
+            last: Some((5, 5)),
+            width: 800,
+            height: 600,
+        };
+        let key = |scancode, extended, down| ClientInput::Key {
+            scancode,
+            extended,
+            extended1: false,
+            down,
+        };
+        {
+            let mut sink = Tracking {
+                sink: &mut rec,
+                held: &mut held,
+            };
+            for e in [
+                key(0x2A, false, true), // left Shift
+                key(0x1E, false, true), // A
+                key(0x1E, false, true), // A repeats: still held once
+                key(0x48, true, true),  // Up
+                key(0x1E, false, false),
+                ClientInput::Mouse {
+                    flags: PTRFLAGS_BUTTON2 | PTRFLAGS_DOWN,
+                    x: 5,
+                    y: 5,
+                },
+                ClientInput::Mouse {
+                    flags: PTRFLAGS_BUTTON1 | PTRFLAGS_DOWN,
+                    x: 5,
+                    y: 5,
+                },
+                ClientInput::Mouse {
+                    flags: PTRFLAGS_BUTTON2,
+                    x: 5,
+                    y: 5,
+                },
+            ] {
+                deliver(&mut sink, &mut p, e);
+            }
+        }
+        rec.0.clear();
+        held.release(&mut rec);
+        assert_eq!(
+            rec.0,
+            ["key 0x48 true false", "key 0x2a false false", "Left false"]
+        );
+        // Released once: a second end of session sends nothing.
+        rec.0.clear();
+        held.release(&mut rec);
+        assert!(rec.0.is_empty());
     }
 }
