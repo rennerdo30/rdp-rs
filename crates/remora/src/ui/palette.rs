@@ -13,10 +13,11 @@
 
 use ffwd_render::{Canvas, Rect, TextEngine};
 
-use super::{Fonts, Hit, Key, TabState, Ui};
+use super::{Action, Fonts, Hit, Key, TabState, Ui};
 use crate::fuzzy::fuzzy;
 use crate::icons::Icon;
 use crate::kit::{self, Font, Hint, Kit};
+use crate::scale::DisplayMode;
 use crate::store::{KeyboardMode, Opens};
 use crate::text_field::TextField;
 use crate::theme::{self, ThemeChoice, Tone, pal, radius};
@@ -95,11 +96,16 @@ pub enum Command {
     Reconnect(u64),
     CloseTab(u64),
     CtrlAltDel(u64),
+    CtrlAltEnd(u64),
+    CopyScreenshot(u64),
+    SaveScreenshot(u64),
     /// The session's Keyboard setting (RDP-32).
     Keyboard(u64, KeyboardMode),
     FullScreen,
-    Fit(u64),
+    DisplayMode(u64, DisplayMode),
     Unspan(u64),
+    Detach(u64),
+    Reattach(u64),
     Clipboard(u64),
     Sound(u64),
     Microphone(u64),
@@ -154,6 +160,9 @@ impl Command {
             Command::Reconnect(id) => Hit::Reconnect(id),
             Command::CloseTab(id) => Hit::CloseTab(id),
             Command::CtrlAltDel(id) => Hit::CtrlAltDel(id),
+            Command::CtrlAltEnd(id) => Hit::CtrlAltEnd(id),
+            Command::CopyScreenshot(id) => Hit::CopyScreenshot(id),
+            Command::SaveScreenshot(id) => Hit::SaveScreenshot(id),
             Command::Keyboard(id, k) => Hit::TabKeyboard(
                 id,
                 KeyboardMode::ALL
@@ -162,8 +171,16 @@ impl Command {
                     .unwrap_or_default(),
             ),
             Command::FullScreen => Hit::FullScreen,
-            Command::Fit(id) => Hit::Fit(id),
+            Command::DisplayMode(id, m) => Hit::DisplayMode(
+                id,
+                DisplayMode::ALL
+                    .iter()
+                    .position(|&x| x == m)
+                    .unwrap_or_default(),
+            ),
             Command::Unspan(id) => Hit::Unspan(id),
+            Command::Detach(id) => Hit::Detach(id),
+            Command::Reattach(id) => Hit::Reattach(id),
             Command::Clipboard(id) => Hit::Clipboard(id),
             Command::Sound(id) => Hit::Sound(id),
             Command::Microphone(id) => Hit::Microphone(id),
@@ -542,6 +559,18 @@ impl Ui {
                     "Show",
                 );
             }
+            if t.detached && live {
+                push(
+                    Command::Reattach(id),
+                    s,
+                    "Re-attach window".into(),
+                    "Brings the detached session back into this tab".into(),
+                    "reattach dock return window tab",
+                    Lead::Icon(Icon::Monitor, Tone::Accent),
+                    Chip::None,
+                    "Re-attach",
+                );
+            }
             if !apps {
                 let (title, icon) = if self.fullscreen {
                     ("Exit full screen", Icon::ExitFullscreen)
@@ -720,16 +749,35 @@ impl Ui {
                     );
                 }
                 if !apps && !t.spanned {
-                    push(
-                        Command::Fit(id),
-                        s,
-                        "Fit to window".into(),
-                        "Resize the remote desktop with the window".into(),
-                        "resize size scale",
-                        Lead::Icon(Icon::Sliders, Tone::Neutral),
-                        on_off(t.fit),
-                        if t.fit { "Turn off" } else { "Turn on" },
-                    );
+                    for m in DisplayMode::ALL
+                        .into_iter()
+                        .filter(|m| *m != t.display_mode)
+                    {
+                        let (title, kw) = match m {
+                            DisplayMode::Resize => (
+                                "Display: resize to window",
+                                "display mode fit window resize smart sizing scale",
+                            ),
+                            DisplayMode::SmartSize => (
+                                "Display: scale to fit",
+                                "display mode smart sizing scale fit zoom shrink stretch",
+                            ),
+                            DisplayMode::Actual => (
+                                "Display: actual size (1:1)",
+                                "display mode actual size 1:1 scrollbars pan native unscaled",
+                            ),
+                        };
+                        push(
+                            Command::DisplayMode(id, m),
+                            s,
+                            title.into(),
+                            m.hint().into(),
+                            kw,
+                            Lead::Icon(Icon::Monitor, Tone::Neutral),
+                            Chip::None,
+                            "Use",
+                        );
+                    }
                     let (title, sub, tone, chip) = if t.recording {
                         (
                             "Stop recording",
@@ -772,6 +820,48 @@ impl Ui {
                         Chip::None,
                         "Send",
                     );
+                    push(
+                        Command::CtrlAltEnd(id),
+                        s,
+                        "Send Ctrl+Alt+End".into(),
+                        "Opens the remote Windows Security screen inside RDP".into(),
+                        "ctrl alt end security screen",
+                        Lead::Icon(Icon::Keyboard, Tone::Neutral),
+                        Chip::None,
+                        "Send",
+                    );
+                    push(
+                        Command::CopyScreenshot(id),
+                        s,
+                        "Copy screenshot".into(),
+                        "Copies the session picture to the clipboard".into(),
+                        "screenshot copy image clipboard capture",
+                        Lead::Icon(Icon::Copy, Tone::Neutral),
+                        Chip::None,
+                        "Copy",
+                    );
+                    push(
+                        Command::SaveScreenshot(id),
+                        s,
+                        "Save screenshot…".into(),
+                        "Saves the session picture as a PNG image".into(),
+                        "screenshot save png export image",
+                        Lead::Icon(Icon::Download, Tone::Neutral),
+                        Chip::None,
+                        "Save…",
+                    );
+                    if !t.detached {
+                        push(
+                            Command::Detach(id),
+                            s,
+                            "Detach window".into(),
+                            "Moves the session into its own window".into(),
+                            "detach popout separate window",
+                            Lead::Icon(Icon::Window, Tone::Neutral),
+                            Chip::None,
+                            "Detach",
+                        );
+                    }
                 }
                 // A shared desktop (RDP-77): control is the sharer's to give.
                 if let Some(level) = t.shared {
@@ -1272,6 +1362,12 @@ impl Ui {
             Key::Left => p.query.left(),
             Key::Right => p.query.right(),
             Key::SelectAll => p.query.select_all(),
+            Key::Copy => return p.query.copy_text().map(|t| Action::CopyText(t.to_owned())),
+            Key::Cut => {
+                let cut = p.query.cut().map(Action::CopyText);
+                edited(p);
+                return cut;
+            }
             _ => {}
         }
         None
@@ -1852,13 +1948,41 @@ mod tests {
     }
 
     #[test]
+    fn display_mode_choices_other_than_the_current_one() {
+        let mut live = super::super::sample(true);
+        let c = cmds(&live);
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::SmartSize)));
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Actual)));
+        assert!(!c.contains(&Command::DisplayMode(1, DisplayMode::Resize)));
+        assert_eq!(
+            Command::DisplayMode(1, DisplayMode::SmartSize).hit(),
+            Hit::DisplayMode(1, 1)
+        );
+        let found = items(&mut live, "smart sizing");
+        assert!(
+            found
+                .iter()
+                .any(|i| i.entry.cmd == Command::DisplayMode(1, DisplayMode::SmartSize)),
+            "smart sizing query should match Scale to fit"
+        );
+        live.tab_mut(1).unwrap().display_mode = DisplayMode::SmartSize;
+        let c = cmds(&live);
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Resize)));
+        assert!(c.contains(&Command::DisplayMode(1, DisplayMode::Actual)));
+        assert!(!c.contains(&Command::DisplayMode(1, DisplayMode::SmartSize)));
+    }
+
+    #[test]
     fn remote_app_sessions_have_no_picture_commands() {
         let m = super::super::sample_apps_tab();
         let c = cmds(&m);
         assert!(c.contains(&Command::Clipboard(3)));
         assert!(!c.contains(&Command::FullScreen));
         assert!(!c.contains(&Command::Record(3)));
-        assert!(!c.contains(&Command::Fit(3)));
+        assert!(
+            !c.iter()
+                .any(|cmd| matches!(cmd, Command::DisplayMode(3, _)))
+        );
     }
 
     #[test]
@@ -2091,5 +2215,25 @@ mod tests {
         m.mouse_up(4, h as i32 - 4);
         assert!(m.palette.is_none(), "a click on the dimmed window closes");
         assert!(m.store.connections.len() == 4, "and runs nothing");
+    }
+
+    #[test]
+    fn enterprise_session_commands_follow_detached_state() {
+        let mut m = super::super::sample(true);
+        let cmds: Vec<Command> = m.palette_entries().into_iter().map(|e| e.cmd).collect();
+        for want in [
+            Command::CtrlAltEnd(1),
+            Command::CopyScreenshot(1),
+            Command::SaveScreenshot(1),
+            Command::Detach(1),
+        ] {
+            assert!(cmds.contains(&want), "missing {want:?}");
+        }
+        assert!(!cmds.contains(&Command::Reattach(1)));
+
+        m.tab_mut(1).unwrap().detached = true;
+        let cmds: Vec<Command> = m.palette_entries().into_iter().map(|e| e.cmd).collect();
+        assert!(cmds.contains(&Command::Reattach(1)));
+        assert!(!cmds.contains(&Command::Detach(1)));
     }
 }

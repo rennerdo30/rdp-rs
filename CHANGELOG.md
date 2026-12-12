@@ -2,8 +2,23 @@
 
 ## Unreleased
 
-- **Remora Host on macOS (experimental).** `remora-host run` on a Mac (built and tested on macOS 27 with Apple silicon; ScreenCaptureKit needs macOS 12.3 or later) shares the main display with keyboard and mouse: ScreenCaptureKit at full Retina resolution, sending only what changed, and Quartz input with Apple's mapping for PC keyboards (Alt is Option, the Windows keys are Command; on Japanese keyboards Muhenkan is Eisu and Henkan is Kana). It needs Screen Recording and, for input, Accessibility in System Settings > Privacy & Security, and says so when they are missing. It wakes a sleeping display and keeps it awake while a client is connected. Checked live: the picture of a locked, sleeping MacBook reaches Remora at 3024x1964; keyboard and mouse are not checked live yet (RDP-92).
+- **Remora Host on macOS (experimental).** `remora-host run` on a Mac (built and tested on macOS 27 with Apple silicon; ScreenCaptureKit needs macOS 12.3 or later) shares the main display with keyboard and mouse: ScreenCaptureKit at full Retina resolution, sending only what changed, and Quartz input with Apple's mapping for PC keyboards (Alt is Option, the Windows keys are Command; on Japanese keyboards Muhenkan is Eisu and Henkan is Kana). It needs Screen Recording and, for input, Accessibility in System Settings > Privacy & Security, and requests the permissions at startup. It wakes a sleeping display and keeps it awake while a client is connected. Checked live: the picture of a locked, sleeping MacBook reaches Remora at 3024x1964; keyboard and mouse are not checked live yet (RDP-92).
 - **No stuck keys after a client leaves.** When a client disconnects while holding a key or mouse button, Remora Host now releases it, on Windows and macOS, so the next client does not get shifted letters or endless drags (RDP-92).
+- **Remora Host menu bar controls.** The Mac menu shows whether the host is listening, lists its addresses, and can start, stop, or restart the user’s Remora Host LaunchAgents (RDP-92).
+
+## 1.0.1
+
+- **Fixed: copy and cut in text fields.** Ctrl+C and Ctrl+Insert copy a field's text and Ctrl+X cuts it, in the connection form, quick search, the sidebar filter and the command palette; Shift+Insert pastes. Fields copy their whole line; password fields are never copied (RDP-118).
+
+## 1.0.0
+
+- **Client-side Smart Sizing and 1:1 scrollbars.** Scale-to-fit (`SmartSize`) and 1:1 scrollable viewport (`Actual`) modes with mapped pointer coordinates, alongside the Display panel hint wrap fix (RDP-103, RDP-35).
+- **Standard `.rdp` files.** Open `.rdp` files directly from the command line (`remora file.rdp`), drag-and-drop onto the app or import via **Import…**, and export saved connections as `.rdp` files without secrets (RDP-104).
+- **WASAPI audio, microphone, live session volume, and AAC audio in MP4 recordings.** Low-latency WASAPI playback and microphone capture, live session **Volume** selector (`Mute`..`100 %`), and optional AAC audio track plus recording folder and frame rate settings in Settings (RDP-105).
+- **Enterprise connections & session tools.** Separate RD Gateway user and password, `/admin` console session, alternate shell and working directory (GUI and CLI), encrypted SSH jump-host key passphrase prompt, Duplicate connection, `Ctrl+Alt+End`, Screenshot copy/save, and Detach/Re-attach session window (RDP-106).
+- **Hardened security, transport & certificate management.** RFC 5929 EPA channel bindings, constant-time MAC verification, zeroized secrets with redacted `Debug`, multi-address DNS fallback, bounded reader channel, fail-closed race-safe `known_hosts.json`, Settings **Trusted hosts** manager, optional Windows root trust store verification, and removal of UI-thread `.unwrap()` panics in `app.rs` (RDP-99, RDP-100, RDP-101).
+- **RD Gateway RPC over HTTP channel recycling.** MS-RPCH IN/OUT channel recycling past the 1 GiB limit while pinning the gateway TLS certificate (RDP-108).
+- **Cross-platform client build, UI modularization, and host codec foundations.** Non-Windows `remora-client` compilation with CI coverage, modularized UI code, and server-side Planar RLE bitmap, pointer, Display Control, clipboard, and `host.toml` building blocks (RDP-93, RDP-98, RDP-102, RDP-107).
 
 ## 0.1.0-beta.15
 

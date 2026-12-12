@@ -21,6 +21,24 @@ updates:
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
       default-days: 3
+    # Keep windows (0.62.x), windows-core (0.62.x) and windows-sys (0.61.x)
+    # on their current minor series: major/minor bumps carry breaking Win32 API
+    # changes, and #[implement] in crates/remora/src/clipboard/remote.rs
+    # expands against windows-core which must stay aligned with windows.
+    # Patch updates and all other crates still update normally.
+    ignore:
+      - dependency-name: "windows"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "windows-core"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "windows-sys"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
 
   - package-ecosystem: "github-actions"
     directory: "/"

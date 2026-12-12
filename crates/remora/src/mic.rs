@@ -1,26 +1,24 @@
 //! Local microphone for the `AUDIO_INPUT` channel: [`WaveIn`] captures PCM
-//! through the Windows waveIn API (winmm), and [`input_devices`] lists the
-//! capture devices by name.
+//! through the Windows Audio Session API (WASAPI) in shared mode, and
+//! [`input_devices`] lists the active capture endpoints by full friendly name.
 //!
-//! The backend runs on the session worker thread and never blocks it:
-//! [`SLOTS`] buffers are queued with the driver; each session tick collects
-//! the filled ones in order and queues them again. Nothing is opened until
+//! The backend runs on the session worker thread and never blocks it: each
+//! session tick drains any queued WASAPI capture packets via
+//! `IAudioCaptureClient` without waiting for more. Nothing is opened until
 //! the server starts recording and the user has switched the microphone on.
 
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use rdp::audin::CaptureBackend;
 use rdp::rdpsnd::{CLIENT_FORMATS, PcmFormat};
 
-/// Capture buffers queued with the driver.
-pub const SLOTS: usize = 8;
-
-/// The capture device a session uses: a waveIn device index, or None for
-/// the system default (WAVE_MAPPER). Read when capture starts, so a change
-/// applies from the next start.
+/// The capture device a session uses: an index into [`input_devices`], or
+/// None for the system default. Read when capture starts and checked on read.
 pub type DeviceChoice = Arc<Mutex<Option<u32>>>;
 
-/// Names of the waveIn capture devices; the position is the device index.
+/// Full friendly names of the active WASAPI capture endpoints.
 #[cfg(windows)]
 pub fn input_devices() -> Vec<String> {
     win::devices()
@@ -31,11 +29,17 @@ pub fn input_devices() -> Vec<String> {
     Vec::new()
 }
 
-/// Capture backend on a waveIn device.
+/// Capture backend on a WASAPI shared-mode capture endpoint.
 pub struct WaveIn {
     device: DeviceChoice,
     #[cfg(windows)]
     capture: Option<win::Capture>,
+    #[cfg(windows)]
+    active_format: Option<(PcmFormat, u32)>,
+    #[cfg(windows)]
+    opened_device: Option<u32>,
+    #[cfg(windows)]
+    last_reopen: Option<Instant>,
 }
 
 impl WaveIn {
@@ -44,40 +48,70 @@ impl WaveIn {
             device,
             #[cfg(windows)]
             capture: None,
+            #[cfg(windows)]
+            active_format: None,
+            #[cfg(windows)]
+            opened_device: None,
+            #[cfg(windows)]
+            last_reopen: None,
         }
     }
 
     fn chosen_device(&self) -> Option<u32> {
         *self.device.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    #[cfg(windows)]
+    fn reopen(&mut self, format: &PcmFormat, frames_per_packet: u32, want: Option<u32>) -> bool {
+        self.capture = None;
+        let buffer_hns = buffer_duration_hns(format, frames_per_packet);
+        match win::Capture::open(want, format, buffer_hns) {
+            Ok(cap) => {
+                self.capture = Some(cap);
+                self.opened_device = want;
+                self.last_reopen = None;
+                true
+            }
+            Err(e) => {
+                rdp::trace!("mic: WASAPI reopen failed: {e}");
+                self.last_reopen = Some(Instant::now());
+                false
+            }
+        }
+    }
 }
 
-/// Bytes per capture buffer: one server packet, kept between 10 and 200 ms
-/// so tiny packets do not flood the driver and huge ones do not add latency.
-fn buffer_bytes(format: &PcmFormat, frames_per_packet: u32) -> usize {
-    let min = format.sample_rate / 100;
-    let max = format.sample_rate / 5;
-    frames_per_packet.clamp(min, max) as usize * usize::from(format.block_align())
+/// WASAPI shared-mode buffer duration in 100 ns units (4x server packet,
+/// clamped to 200..=1000 ms) so brief scheduler pauses do not drop packets.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn buffer_duration_hns(format: &PcmFormat, frames_per_packet: u32) -> i64 {
+    let rate = u64::from(format.sample_rate.max(1));
+    let hns = u64::from(frames_per_packet) * 4 * 10_000_000 / rate;
+    hns.clamp(2_000_000, 10_000_000) as i64
 }
 
-/// A device name from a fixed-size, NUL-terminated UTF-16 field.
-fn wide_name(w: &[u16]) -> String {
-    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-    String::from_utf16_lossy(&w[..end])
+/// PCM silence byte when WASAPI marks a captured packet `AUDCLNT_BUFFERFLAGS_SILENT`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn silence_byte(bits: u16) -> u8 {
+    if bits == 8 { 0x80 } else { 0x00 }
 }
 
 impl CaptureBackend for WaveIn {
     fn formats(&self) -> Vec<PcmFormat> {
-        // The wave mapper converts from the device's native format, so every
-        // PCM format the client knows can be captured.
+        // WASAPI auto-conversion (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) converts
+        // from the endpoint's mix format to every PCM format the client knows.
         CLIENT_FORMATS.to_vec()
     }
 
     #[cfg(windows)]
     fn start(&mut self, format: &PcmFormat, frames_per_packet: u32) -> Result<(), String> {
         self.stop();
-        let bytes = buffer_bytes(format, frames_per_packet);
-        self.capture = Some(win::Capture::open(self.chosen_device(), format, bytes)?);
+        let want = self.chosen_device();
+        let buffer_hns = buffer_duration_hns(format, frames_per_packet);
+        self.capture = Some(win::Capture::open(want, format, buffer_hns)?);
+        self.active_format = Some((*format, frames_per_packet));
+        self.opened_device = want;
+        self.last_reopen = None;
         Ok(())
     }
 
@@ -89,7 +123,39 @@ impl CaptureBackend for WaveIn {
 
     #[cfg(windows)]
     fn read(&mut self) -> Option<Vec<u8>> {
-        self.capture.as_mut()?.read()
+        let (format, frames_per_packet) = self.active_format?;
+        let want = self.chosen_device();
+        let default_changed = want.is_none()
+            && self
+                .capture
+                .as_ref()
+                .is_some_and(win::Capture::default_changed);
+        if want != self.opened_device
+            || default_changed
+            || (self.capture.is_none()
+                && self
+                    .last_reopen
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1)))
+        {
+            self.reopen(&format, frames_per_packet, want);
+        }
+
+        let res = self.capture.as_mut()?.read();
+        match res {
+            Ok(pkt) => pkt,
+            Err(win::ReadError::DeviceInvalidated) => {
+                rdp::trace!("mic: WASAPI capture device invalidated, reopening");
+                if self.reopen(&format, frames_per_packet, want) {
+                    self.capture.as_mut()?.read().ok().flatten()
+                } else {
+                    None
+                }
+            }
+            Err(win::ReadError::Other(e)) => {
+                rdp::trace!("mic: WASAPI read failed: {e}");
+                None
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -98,202 +164,340 @@ impl CaptureBackend for WaveIn {
     }
 
     fn stop(&mut self) {
-        // Capture::drop stops recording and releases the buffers.
+        // Capture::drop stops recording and releases the COM interfaces.
         #[cfg(windows)]
         {
             self.capture = None;
+            self.active_format = None;
+            self.last_reopen = None;
         }
     }
 }
 
 #[cfg(windows)]
 mod win {
-    use std::ptr::{addr_of, null_mut};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use rdp::rdpsnd::PcmFormat;
-    use windows_sys::Win32::Media::Audio::{
-        CALLBACK_NULL, HWAVEIN, WAVE_MAPPED, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW,
-        WHDR_DONE, waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs, waveInOpen,
-        waveInPrepareHeader, waveInReset, waveInStart, waveInUnprepareHeader,
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow,
+        ERole, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+        IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, WAVE_FORMAT_PCM,
+        WAVEFORMATEX, eCapture, eCommunications, eConsole,
     };
-    use windows_sys::Win32::Media::MMSYSERR_NOERROR;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        STGM_READ,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::core::{PCWSTR, implement};
 
-    use super::{SLOTS, wide_name};
+    use super::silence_byte;
 
-    const HDR_SIZE: u32 = std::mem::size_of::<WAVEHDR>() as u32;
-
-    pub fn devices() -> Vec<String> {
-        // SAFETY: plain query calls with a correctly sized out structure.
-        let count = unsafe { waveInGetNumDevs() };
-        (0..count)
-            .map(|i| {
-                let mut caps = WAVEINCAPSW::default();
-                let size = std::mem::size_of::<WAVEINCAPSW>() as u32;
-                let rc = unsafe { waveInGetDevCapsW(i as usize, &mut caps, size) };
-                if rc == MMSYSERR_NOERROR {
-                    let name = caps.szPname;
-                    wide_name(&name)
-                } else {
-                    format!("Microphone {}", i + 1)
-                }
-            })
-            .collect()
+    #[derive(Debug)]
+    pub enum ReadError {
+        DeviceInvalidated,
+        Other(String),
     }
 
-    /// One capture buffer. The header is boxed so its address stays fixed
-    /// while the driver owns it; `data` is never resized while queued.
-    struct Slot {
-        hdr: Box<WAVEHDR>,
-        data: Vec<u8>,
-        queued: bool,
+    fn is_invalidated(e: &windows::core::Error) -> bool {
+        e.code() == AUDCLNT_E_DEVICE_INVALIDATED || e.code() == AUDCLNT_E_SERVICE_NOT_RUNNING
     }
 
-    /// An open, recording waveIn handle with its buffer ring.
-    pub struct Capture {
-        handle: HWAVEIN,
-        slots: Vec<Slot>,
-        /// The slot the driver fills next (buffers complete in queue order).
-        next: usize,
+    fn map_err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
+        move |e| format!("WASAPI {what} failed: {e}")
     }
 
-    // SAFETY: a waveIn handle and its headers may be used from any thread;
-    // the Capture is owned by one thread at a time (the session worker) and
-    // the driver touches only the queued headers and buffers, which stay
-    // alive and unmoved until they are unprepared.
-    unsafe impl Send for Capture {}
-
-    impl Capture {
-        pub fn open(device: Option<u32>, format: &PcmFormat, bytes: usize) -> Result<Self, String> {
-            let wfx = WAVEFORMATEX {
-                wFormatTag: 1, // WAVE_FORMAT_PCM
-                nChannels: format.channels,
-                nSamplesPerSec: format.sample_rate,
-                nAvgBytesPerSec: format.avg_bytes_per_sec(),
-                nBlockAlign: format.block_align(),
-                wBitsPerSample: format.bits,
-                cbSize: 0,
-            };
-            // A chosen device goes through the mapper too (WAVE_MAPPED), so
-            // it records in any PCM format.
-            let (id, flags) = match device {
-                Some(i) => (i, CALLBACK_NULL | WAVE_MAPPED),
-                None => (WAVE_MAPPER, CALLBACK_NULL),
-            };
-            let mut handle: HWAVEIN = null_mut();
-            // SAFETY: valid out pointer and format; no callback, so filled
-            // buffers are found by polling WHDR_DONE.
-            let rc = unsafe { waveInOpen(&mut handle, id, &wfx, 0, 0, flags) };
-            if rc != MMSYSERR_NOERROR {
-                return Err(format!("waveInOpen failed ({rc})"));
+    fn map_read_err(what: &str) -> impl FnOnce(windows::core::Error) -> ReadError + '_ {
+        move |e| {
+            if is_invalidated(&e) {
+                ReadError::DeviceInvalidated
+            } else {
+                ReadError::Other(format!("WASAPI {what} failed: {e}"))
             }
-            let mut capture = Self {
-                handle,
-                slots: (0..SLOTS)
-                    .map(|_| Slot {
-                        hdr: Box::default(),
-                        data: vec![0; bytes],
-                        queued: false,
-                    })
-                    .collect(),
-                next: 0,
-            };
-            for i in 0..SLOTS {
-                capture.queue(i)?;
-            }
-            // SAFETY: open handle with buffers queued.
-            let rc = unsafe { waveInStart(handle) };
-            if rc != MMSYSERR_NOERROR {
-                return Err(format!("waveInStart failed ({rc})"));
-            }
-            Ok(capture)
         }
+    }
 
-        /// Hands slot `i` to the driver.
-        fn queue(&mut self, i: usize) -> Result<(), String> {
-            let handle = self.handle;
-            let slot = &mut self.slots[i];
-            *slot.hdr = WAVEHDR {
-                lpData: slot.data.as_mut_ptr(),
-                dwBufferLength: slot.data.len() as u32,
-                ..Default::default()
-            };
-            let hdr: *mut WAVEHDR = &mut *slot.hdr;
-            // SAFETY: the header and its buffer live in the slot, which is
-            // neither moved nor modified until reclaimed or the capture drops.
-            unsafe {
-                let rc = waveInPrepareHeader(handle, hdr, HDR_SIZE);
-                if rc != MMSYSERR_NOERROR {
-                    return Err(format!("waveInPrepareHeader failed ({rc})"));
-                }
-                let rc = waveInAddBuffer(handle, hdr, HDR_SIZE);
-                if rc != MMSYSERR_NOERROR {
-                    waveInUnprepareHeader(handle, hdr, HDR_SIZE);
-                    return Err(format!("waveInAddBuffer failed ({rc})"));
-                }
+    /// Balances `CoInitializeEx(COINIT_MULTITHREADED)` when this thread owns
+    /// the initialization. Must be the last field of [`Capture`] so COM
+    /// interfaces drop before `CoUninitialize`.
+    struct ComGuard(bool);
+
+    impl ComGuard {
+        fn init() -> Self {
+            // SAFETY: balanced in Drop only when CoInitializeEx succeeded.
+            let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            Self(ok)
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches the successful CoInitializeEx in init.
+                unsafe { CoUninitialize() };
             }
-            slot.queued = true;
+        }
+    }
+
+    #[implement(IMMNotificationClient)]
+    struct DefaultCaptureWatcher {
+        changed: Arc<AtomicBool>,
+    }
+
+    impl IMMNotificationClient_Impl for DefaultCaptureWatcher_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _dwnewstate: DEVICE_STATE,
+        ) -> windows::core::Result<()> {
             Ok(())
         }
 
-        /// The next filled buffer's audio, or None if the driver is still
-        /// filling it. The buffer goes straight back to the driver.
-        pub fn read(&mut self) -> Option<Vec<u8>> {
-            // Skip slots that could not be queued again; the rest keep going.
-            for _ in 0..SLOTS {
-                if self.slots[self.next].queued {
-                    break;
+        fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            _pwstrdefaultdeviceid: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            if flow == eCapture && (role == eConsole || role == eCommunications) {
+                self.changed.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _key: &PROPERTYKEY,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn friendly_name(device: &IMMDevice) -> Option<String> {
+        // SAFETY: read-only property store query; PROPVARIANT clears on Drop.
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+            let s = if prop.vt() == VT_LPWSTR {
+                let p = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+                if p.is_null() {
+                    return None;
                 }
-                self.next = (self.next + 1) % SLOTS;
-            }
-            let i = self.next;
-            let slot = &mut self.slots[i];
-            if !slot.queued {
-                return None;
-            }
-            let hdr: *mut WAVEHDR = &mut *slot.hdr;
-            // SAFETY: the driver writes these fields of a queued header;
-            // WAVEHDR is packed, so they are read unaligned.
-            let (flags, recorded) = unsafe {
-                (
-                    addr_of!((*hdr).dwFlags).read_unaligned(),
-                    addr_of!((*hdr).dwBytesRecorded).read_unaligned(),
-                )
+                p.to_string().ok()
+            } else {
+                let s = prop.to_string();
+                (!s.is_empty()).then_some(s)
             };
-            if flags & WHDR_DONE == 0 {
-                return None;
+            s.filter(|name| !name.is_empty())
+        }
+    }
+
+    pub fn devices() -> Vec<String> {
+        let _com = ComGuard::init();
+        // SAFETY: COM is initialized on this thread; valid CLSID and flags.
+        unsafe {
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return Vec::new();
+            };
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            else {
+                return Vec::new();
+            };
+            let count = collection.GetCount().unwrap_or(0);
+            (0..count)
+                .map(|i| {
+                    collection
+                        .Item(i)
+                        .ok()
+                        .and_then(|dev| friendly_name(&dev))
+                        .unwrap_or_else(|| format!("Microphone {}", i + 1))
+                })
+                .collect()
+        }
+    }
+
+    /// An open, recording WASAPI shared-mode capture stream.
+    pub struct Capture {
+        capture: IAudioCaptureClient,
+        client: IAudioClient,
+        watcher: Option<IMMNotificationClient>,
+        enumerator: IMMDeviceEnumerator,
+        default_changed: Arc<AtomicBool>,
+        block_align: u16,
+        bits: u16,
+        _com: ComGuard,
+    }
+
+    // SAFETY: WASAPI COM interfaces are created in the multithreaded apartment
+    // (or live on the owning session worker thread); Capture is owned by one
+    // thread at a time (`CaptureBackend: Send`).
+    unsafe impl Send for Capture {}
+
+    impl Capture {
+        pub fn open(
+            device: Option<u32>,
+            format: &PcmFormat,
+            buffer_hns: i64,
+        ) -> Result<Self, String> {
+            let com = ComGuard::init();
+            let align = format.block_align();
+            if align == 0 {
+                return Err("capture format has zero block align".into());
             }
-            // SAFETY: the header was prepared on this handle and is done.
-            unsafe { waveInUnprepareHeader(self.handle, hdr, HDR_SIZE) };
-            slot.queued = false;
-            let n = (recorded as usize).min(slot.data.len());
-            let audio = slot.data[..n].to_vec();
-            self.next = (i + 1) % SLOTS;
-            // On failure the ring shrinks by one; the others keep recording.
-            let _ = self.queue(i);
-            Some(audio)
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: format.channels,
+                nSamplesPerSec: format.sample_rate,
+                nAvgBytesPerSec: format.avg_bytes_per_sec(),
+                nBlockAlign: align,
+                wBitsPerSample: format.bits,
+                cbSize: 0,
+            };
+
+            // SAFETY: COM interfaces created and checked via Result; `wfx` lives
+            // across `IAudioClient::Initialize`.
+            unsafe {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(map_err("device enumerator"))?;
+
+                let endpoint = match device {
+                    Some(idx) => {
+                        let collection = enumerator
+                            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+                            .map_err(map_err("enumerate capture devices"))?;
+                        let count = collection.GetCount().map_err(map_err("device count"))?;
+                        if idx >= count {
+                            return Err(format!("capture device {idx} not found"));
+                        }
+                        collection.Item(idx).map_err(map_err("capture device"))?
+                    }
+                    None => enumerator
+                        .GetDefaultAudioEndpoint(eCapture, eConsole)
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
+                        .map_err(map_err("default capture device"))?,
+                };
+
+                let client: IAudioClient = endpoint
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(map_err("activate capture client"))?;
+
+                let flags =
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, &wfx, None)
+                    .map_err(map_err("initialize shared capture"))?;
+
+                let capture: IAudioCaptureClient = client
+                    .GetService()
+                    .map_err(map_err("capture client service"))?;
+
+                let default_changed = Arc::new(AtomicBool::new(false));
+                let watcher = if device.is_none() {
+                    let client_cb: IMMNotificationClient = DefaultCaptureWatcher {
+                        changed: default_changed.clone(),
+                    }
+                    .into();
+                    match enumerator.RegisterEndpointNotificationCallback(&client_cb) {
+                        Ok(()) => Some(client_cb),
+                        Err(e) => {
+                            rdp::trace!("mic: default-device notification unavailable: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                client.Start().map_err(map_err("start capture stream"))?;
+
+                Ok(Self {
+                    capture,
+                    client,
+                    watcher,
+                    enumerator,
+                    default_changed,
+                    block_align: align,
+                    bits: format.bits,
+                    _com: com,
+                })
+            }
+        }
+
+        pub fn default_changed(&self) -> bool {
+            self.default_changed.swap(false, Ordering::AcqRel)
+        }
+
+        /// Reads the next captured packet without blocking, or `Ok(None)` when
+        /// none is ready yet.
+        pub fn read(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
+            // SAFETY: valid owned WASAPI interfaces; packet bytes are copied
+            // before `ReleaseBuffer`.
+            unsafe {
+                let next = self
+                    .capture
+                    .GetNextPacketSize()
+                    .map_err(map_read_err("next packet size"))?;
+                if next == 0 {
+                    return Ok(None);
+                }
+                let mut ptr = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                self.capture
+                    .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
+                    .map_err(map_read_err("get capture buffer"))?;
+                if frames == 0 {
+                    let _ = self.capture.ReleaseBuffer(0);
+                    return Ok(None);
+                }
+                let byte_len = frames as usize * usize::from(self.block_align);
+                let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
+                let audio = if silent {
+                    vec![silence_byte(self.bits); byte_len]
+                } else {
+                    std::slice::from_raw_parts(ptr, byte_len).to_vec()
+                };
+                self.capture
+                    .ReleaseBuffer(frames)
+                    .map_err(map_read_err("release capture buffer"))?;
+                Ok(Some(audio))
+            }
         }
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
-            // SAFETY: waveInReset stops recording and returns every queued
-            // buffer marked done, so each can be unprepared before the
-            // handle closes and the slots are freed.
+            // SAFETY: valid owned COM interfaces dropped before `_com`.
             unsafe {
-                waveInReset(self.handle);
-                for slot in &mut self.slots {
-                    if slot.queued {
-                        waveInUnprepareHeader(self.handle, &mut *slot.hdr, HDR_SIZE);
-                        slot.queued = false;
-                    }
+                let _ = self.client.Stop();
+                if let Some(w) = self.watcher.take() {
+                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(&w);
                 }
-                waveInClose(self.handle);
             }
         }
     }
 }
 
-/// The waveIn index of a microphone saved by name; None: the default (or gone).
+/// The capture endpoint index of a microphone saved by name; None: the
+/// default (or gone).
 pub fn device_index(name: Option<&str>) -> Option<u32> {
     let name = name?;
     input_devices()
@@ -316,22 +520,19 @@ mod tests {
     };
 
     #[test]
-    fn buffer_is_one_packet_within_10_to_200_ms() {
-        assert_eq!(buffer_bytes(&STEREO_48, 960), 960 * 4);
-        assert_eq!(buffer_bytes(&STEREO_48, 1), 480 * 4);
-        assert_eq!(buffer_bytes(&STEREO_48, 100_000), 9600 * 4);
+    fn buffer_duration_hns_is_clamped_to_200_to_1000_ms() {
+        // 960 frames @ 48 kHz = 20 ms -> 4x = 80 ms -> clamped to 200 ms.
+        assert_eq!(buffer_duration_hns(&STEREO_48, 960), 2_000_000);
+        // 4800 frames @ 48 kHz = 100 ms -> 4x = 400 ms.
+        assert_eq!(buffer_duration_hns(&STEREO_48, 4_800), 4_000_000);
+        // Huge packet -> clamped to 1000 ms.
+        assert_eq!(buffer_duration_hns(&STEREO_48, 100_000), 10_000_000);
     }
 
     #[test]
-    fn wide_name_stops_at_nul() {
-        let mut w = [0u16; 32];
-        for (i, c) in "Mic (USB)".encode_utf16().enumerate() {
-            w[i] = c;
-        }
-        w[10] = u16::from(b'x');
-        assert_eq!(wide_name(&w), "Mic (USB)");
-        let full = [u16::from(b'a'); 32];
-        assert_eq!(wide_name(&full).len(), 32);
+    fn silence_byte_matches_pcm_bit_depth() {
+        assert_eq!(silence_byte(8), 0x80);
+        assert_eq!(silence_byte(16), 0x00);
     }
 
     #[test]

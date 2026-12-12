@@ -8,9 +8,9 @@
 //!   a key in `%USERPROFILE%\.ssh\known_hosts` (OpenSSH's file) or one the
 //!   user trusted in Remora connects silently; a new or changed key asks.
 //!   Nothing is sent to the jump host before its key is trusted.
-//! - Sign-in: the connection's key file (unencrypted), then the keys of the
-//!   OpenSSH agent and Pageant. No passwords: the RDP password is never
-//!   sent to the jump host.
+//! - Sign-in: the connection's key file (prompting for a passphrase if
+//!   encrypted and a callback is given), then the keys of the OpenSSH agent
+//!   and Pageant. No passwords: the RDP password is never sent to the jump host.
 //! - One SSH connection per RDP connection, on a thread of its own with a
 //!   small tokio runtime; it ends with the RDP connection.
 
@@ -31,6 +31,9 @@ pub const PORT: u16 = 22;
 
 /// Agent keys tried at most (servers allow 6 attempts by default).
 const MAX_AGENT_KEYS: usize = 4;
+
+/// Passphrase attempts allowed for an encrypted SSH private key file.
+const MAX_PASSPHRASE_ATTEMPTS: usize = 3;
 
 /// Where to jump through: `user@host:port`, and an optional key file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +118,21 @@ pub struct HostKeyPrompt {
 /// Asks the user about a key (may block until they answer); true trusts.
 pub type HostKeyCheck = Arc<dyn Fn(&HostKeyPrompt) -> bool + Send + Sync>;
 
+/// A prompt for the passphrase of an encrypted SSH private key file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassphrasePrompt {
+    pub host: String,
+    pub port: u16,
+    pub key_file: PathBuf,
+    pub retry: bool,
+}
+
+/// Asks the user for an encrypted key file's passphrase (may block until
+/// they answer); `None` cancels sign-in.
+pub type PassphraseCheck = Arc<dyn Fn(&PassphrasePrompt) -> Option<String> + Send + Sync>;
+
 /// What a host key's records say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
     /// Remora or OpenSSH trusts this key.
     Trusted,
@@ -124,18 +140,22 @@ enum Known {
     New,
     /// A record of another key.
     Changed,
+    /// Remora's `known_hosts.json` could not be read or parsed; fail closed.
+    StoreError(String),
 }
 
-/// `pinned`: Remora's fingerprint for the host; `openssh`: what OpenSSH's
-/// known_hosts says (Some(true) a match, Some(false) another key, None no
-/// entry or no file).
-fn known(pinned: Option<&str>, openssh: Option<bool>, fingerprint: &str) -> Known {
-    if pinned == Some(fingerprint) || openssh == Some(true) {
-        Known::Trusted
-    } else if pinned.is_some() || openssh == Some(false) {
-        Known::Changed
-    } else {
-        Known::New
+/// Combines Remora's `known_hosts.json` lookup with OpenSSH's `known_hosts`
+/// (`Some(true)` a match, `Some(false)` another key, `None` no entry or no
+/// file). A store error always fails closed.
+fn known(remora: &crate::known_hosts::Lookup, openssh: Option<bool>) -> Known {
+    use crate::known_hosts::Lookup;
+    match remora {
+        Lookup::StoreError(e) => Known::StoreError(e.clone()),
+        Lookup::Trusted => Known::Trusted,
+        _ if openssh == Some(true) => Known::Trusted,
+        Lookup::Changed(_) => Known::Changed,
+        Lookup::New if openssh == Some(false) => Known::Changed,
+        Lookup::New => Known::New,
     }
 }
 
@@ -159,12 +179,45 @@ fn openssh_known_hosts() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".ssh").join("known_hosts"))
 }
 
-/// Time the user spent on a host key prompt: it does not count against
-/// the connection's deadline.
+/// Time the user spent on a host key or passphrase prompt: it does not count
+/// against the connection's deadline.
 #[derive(Default)]
 struct Paused {
     asking: AtomicBool,
     millis: AtomicU64,
+}
+
+struct PauseGuard<'a> {
+    paused: &'a Paused,
+    started: Instant,
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        self.paused
+            .millis
+            .fetch_add(self.started.elapsed().as_millis() as u64, Ordering::SeqCst);
+        self.paused.asking.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Paused {
+    async fn run_blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        self.asking.store(true, Ordering::SeqCst);
+        let _guard = PauseGuard {
+            paused: self,
+            started: Instant::now(),
+        };
+        tokio::task::spawn_blocking(f).await
+    }
+}
+
+enum Refused {
+    Untrusted(String),
+    StoreError(String),
 }
 
 /// The SSH client handler: checks the jump host's key.
@@ -174,7 +227,7 @@ struct Handler {
     check: HostKeyCheck,
     paused: Arc<Paused>,
     /// Set when the user (or the records) refused the key, for the error.
-    refused: Arc<Mutex<Option<String>>>,
+    refused: Arc<Mutex<Option<Refused>>>,
     /// Where Remora keeps trusted fingerprints; None: the default file.
     pins: Option<PathBuf>,
     openssh: Option<PathBuf>,
@@ -199,24 +252,47 @@ impl client::Handler for Handler {
                 return Ok(true);
             }
             rdp::trace!("ssh: the jump host's key is {fingerprint}, not the pinned one");
-            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::Untrusted(fingerprint));
             return Ok(false);
         }
-        let pinned = match &self.pins {
-            Some(p) => crate::known_hosts::lookup_ssh_in(p, &self.host, self.port),
-            None => crate::known_hosts::lookup_ssh(&self.host, self.port),
+        let remora = match &self.pins {
+            Some(p) => crate::known_hosts::check_ssh_in(p, &self.host, self.port, &fingerprint),
+            None => crate::known_hosts::check_ssh(&self.host, self.port, &fingerprint),
         };
+        if let crate::known_hosts::Lookup::StoreError(err) = remora {
+            rdp::trace!(
+                "ssh: known_hosts store error for {}:{}: {err}",
+                self.host,
+                self.port
+            );
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::StoreError(err));
+            return Ok(false);
+        }
+        if let crate::known_hosts::Lookup::Changed(ref prev) = remora {
+            rdp::trace!(
+                "ssh: {}:{} host key changed (previously {prev})",
+                self.host,
+                self.port
+            );
+        }
         let openssh = self
             .openssh
             .as_deref()
             .and_then(|f| openssh_known(f, &self.host, self.port, &key));
-        let changed = match known(pinned.as_deref(), openssh, &fingerprint) {
+        let changed = match known(&remora, openssh) {
             Known::Trusted => {
                 rdp::trace!("ssh: {}:{} host key known", self.host, self.port);
                 return Ok(true);
             }
             Known::New => false,
             Known::Changed => true,
+            Known::StoreError(err) => {
+                *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Refused::StoreError(err));
+                return Ok(false);
+            }
         };
         let prompt = HostKeyPrompt {
             host: self.host.clone(),
@@ -225,17 +301,14 @@ impl client::Handler for Handler {
             changed,
         };
         let check = self.check.clone();
-        self.paused.asking.store(true, Ordering::SeqCst);
-        let t0 = Instant::now();
-        let trusted = tokio::task::spawn_blocking(move || check(&prompt))
+        let trusted = self
+            .paused
+            .run_blocking(move || check(&prompt))
             .await
             .unwrap_or(false);
-        self.paused
-            .millis
-            .fetch_add(t0.elapsed().as_millis() as u64, Ordering::SeqCst);
-        self.paused.asking.store(false, Ordering::SeqCst);
         if !trusted {
-            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Refused::Untrusted(fingerprint));
             return Ok(false);
         }
         let saved = match &self.pins {
@@ -259,6 +332,8 @@ struct Options {
     /// Only this fingerprint (`SHA256:...`) is trusted; nothing is asked or
     /// remembered (the command line's `--expect-jump-fingerprint`).
     pinned: Option<String>,
+    /// Optional passphrase prompt for encrypted key files.
+    passphrase: Option<PassphraseCheck>,
 }
 
 impl Default for Options {
@@ -268,6 +343,7 @@ impl Default for Options {
             openssh: openssh_known_hosts(),
             agents: true,
             pinned: None,
+            passphrase: None,
         }
     }
 }
@@ -275,6 +351,20 @@ impl Default for Options {
 /// A connector that reaches each RDP host through `jump`.
 pub fn connector(jump: JumpHost, check: HostKeyCheck) -> rdp::Connector {
     connector_with(jump, check, Options::default())
+}
+
+/// A connector that reaches each RDP host through `jump`, asking for a
+/// passphrase if the configured key file is encrypted.
+pub fn connector_with_passphrase(
+    jump: JumpHost,
+    check: HostKeyCheck,
+    passphrase: PassphraseCheck,
+) -> rdp::Connector {
+    let opts = Options {
+        passphrase: Some(passphrase),
+        ..Options::default()
+    };
+    connector_with(jump, check, opts)
 }
 
 /// A connector that trusts only the jump host key with this fingerprint
@@ -393,7 +483,7 @@ async fn run(
     rdp::trace!("ssh: tunnel through {} closed", jump.label());
 }
 
-/// Runs `fut` until `deadline`, plus the time a host key prompt took.
+/// Runs `fut` until `deadline`, plus the time a host key or passphrase prompt took.
 async fn within<T>(
     fut: impl Future<Output = rdp::Result<T>>,
     deadline: Instant,
@@ -470,7 +560,7 @@ async fn setup(
         host: jump.host.clone(),
         port: jump.port,
         check,
-        paused,
+        paused: paused.clone(),
         refused: refused.clone(),
         pins: opts.pins.clone(),
         openssh: opts.openssh.clone(),
@@ -487,15 +577,29 @@ async fn setup(
     let mut session = match client::connect_stream(config, sock, handler).await {
         Ok(s) => s,
         Err(e) => {
-            if let Some(fp) = refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                return Err(Error::Protocol(format!(
-                    "the jump host's SSH key was not trusted ({fp})"
-                )));
+            if let Some(reason) = refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(Error::Protocol(match reason {
+                    Refused::Untrusted(fp) => {
+                        format!("the jump host's SSH key was not trusted ({fp})")
+                    }
+                    Refused::StoreError(err) => {
+                        format!(
+                            "cannot verify the jump host's SSH key: known_hosts store error: {err}"
+                        )
+                    }
+                }));
             }
             return Err(ssh_error(e));
         }
     };
-    sign_in(&mut session, jump, opts.agents).await?;
+    sign_in(
+        &mut session,
+        jump,
+        opts.agents,
+        opts.passphrase.as_ref(),
+        &paused,
+    )
+    .await?;
     let channel = session
         .channel_open_direct_tcpip(target.0.clone(), u32::from(target.1), "127.0.0.1", 0)
         .await
@@ -522,7 +626,13 @@ fn ssh_error(e: russh::Error) -> Error {
 }
 
 /// The key file, then the agents' keys. Error::Auth when none is accepted.
-async fn sign_in(session: &mut Session, jump: &JumpHost, agents: bool) -> rdp::Result<()> {
+async fn sign_in(
+    session: &mut Session,
+    jump: &JumpHost,
+    agents: bool,
+    passphrase: Option<&PassphraseCheck>,
+    paused: &Paused,
+) -> rdp::Result<()> {
     let user = jump.user.as_str();
     // RSA keys sign with SHA-2 when the server says it takes it.
     let rsa = session
@@ -533,13 +643,7 @@ async fn sign_in(session: &mut Session, jump: &JumpHost, agents: bool) -> rdp::R
         .flatten();
     let mut tried = Vec::new();
     if let Some(path) = &jump.key_file {
-        let key = keys::load_secret_key(path, None).map_err(|e| match e {
-            keys::Error::KeyIsEncrypted => Error::Auth(format!(
-                "the key file {} has a passphrase: add it to the OpenSSH agent (ssh-add) and leave the key file empty",
-                path.display()
-            )),
-            e => Error::Auth(format!("cannot read the key file {}: {e}", path.display())),
-        })?;
+        let key = load_key_file(jump, path, passphrase, paused).await?;
         tried.push("the key file".to_string());
         let r = session
             .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa))
@@ -572,6 +676,85 @@ async fn sign_in(session: &mut Session, jump: &JumpHost, agents: bool) -> rdp::R
             tried.join(" and ")
         )
     }))
+}
+
+async fn load_key_file(
+    jump: &JumpHost,
+    path: &Path,
+    passphrase: Option<&PassphraseCheck>,
+    paused: &Paused,
+) -> rdp::Result<keys::PrivateKey> {
+    match keys::load_secret_key(path, None) {
+        Ok(key) => Ok(key),
+        Err(keys::Error::KeyIsEncrypted)
+        | Err(keys::Error::SshKey(keys::ssh_key::Error::Encrypted)) => {
+            let Some(ask) = passphrase else {
+                return Err(Error::Auth(format!(
+                    "the key file {} has a passphrase: add it to the OpenSSH agent (ssh-add) and leave the key file empty",
+                    path.display()
+                )));
+            };
+            decrypt_key_file(jump, path, ask, paused).await
+        }
+        Err(e) => Err(Error::Auth(format!(
+            "cannot read the key file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+async fn decrypt_key_file(
+    jump: &JumpHost,
+    path: &Path,
+    ask: &PassphraseCheck,
+    paused: &Paused,
+) -> rdp::Result<keys::PrivateKey> {
+    for attempt in 0..MAX_PASSPHRASE_ATTEMPTS {
+        let prompt = PassphrasePrompt {
+            host: jump.host.clone(),
+            port: jump.port,
+            key_file: path.to_path_buf(),
+            retry: attempt > 0,
+        };
+        let ask = Arc::clone(ask);
+        let Some(pass) = paused
+            .run_blocking(move || ask(&prompt).map(zeroize::Zeroizing::new))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Err(Error::Auth(format!(
+                "passphrase entry canceled for the key file {}",
+                path.display()
+            )));
+        };
+        let path_buf = path.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            keys::load_secret_key(&path_buf, Some(pass.as_str()))
+        })
+        .await
+        .map_err(|_| Error::Auth(format!("cannot decrypt the key file {}", path.display())))?;
+        match res {
+            Ok(key) => return Ok(key),
+            Err(keys::Error::IO(io_err)) => {
+                return Err(Error::Auth(format!(
+                    "cannot read the key file {}: {io_err}",
+                    path.display()
+                )));
+            }
+            Err(_) => {
+                rdp::trace!(
+                    "ssh: passphrase attempt {}/{MAX_PASSPHRASE_ATTEMPTS} failed for {}",
+                    attempt + 1,
+                    path.display()
+                );
+            }
+        }
+    }
+    Err(Error::Auth(format!(
+        "could not unlock the key file {} after {MAX_PASSPHRASE_ATTEMPTS} attempts",
+        path.display()
+    )))
 }
 
 /// Tries each key of the OpenSSH agent, then of Pageant: (signed in, keys

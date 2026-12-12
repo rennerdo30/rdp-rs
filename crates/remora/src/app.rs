@@ -26,6 +26,9 @@ use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, CustomCursor, Window, WindowId};
 
 use crate::controls::Controls;
+use crate::scale::{
+    self, DisplayMode, ScrollAxis, ScrollDrag, ScrollState, ScrollbarColors, ScrollbarHit,
+};
 use crate::session::{self, Worker};
 use crate::store::{SessionOptions, Store, WinKeys};
 use crate::theme::{ThemeChoice, Tone};
@@ -58,6 +61,12 @@ pub enum UserEvent {
     Picked(Option<u64>, Option<std::path::PathBuf>),
     /// A session waits for the user to trust its server certificate.
     Certificate(u64, ui::CertPrompt, std::sync::mpsc::Sender<bool>),
+    /// A session waits for the passphrase of an encrypted SSH jump-host key.
+    SshPassphrase(
+        u64,
+        ui::SshPassphrasePrompt,
+        std::sync::mpsc::Sender<Option<zeroize::Zeroizing<String>>>,
+    ),
     /// The update check found a newer release.
     UpdateAvailable(remora_update::Candidate),
     /// "Check now" finished without an update (or failed: the reason).
@@ -76,6 +85,11 @@ pub enum UserEvent {
     /// A shared desktop to open (its name and configuration), from a
     /// shadow request to the server named (Some) or an invitation file.
     SharedDesktop(Option<String>, Result<(String, Box<Config>), String>),
+    /// The recording folder picker closed with a chosen folder.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    PickedRecordingDir(std::path::PathBuf),
+    /// Background notice to display in the status bar.
+    Notice(String, Tone),
 }
 
 /// Automatic reconnect attempts after a network drop, and the wait before each.
@@ -93,6 +107,12 @@ pub enum VaultResult {
 struct Gfx {
     window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
+}
+
+/// Locks a mutex, recovering its inner value if a worker thread panicked while
+/// holding it so one faulted session never panics the UI thread.
+fn lock_recovered<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn to_sb(x: usize, y: usize, w: usize, h: usize) -> Option<softbuffer::Rect> {
@@ -144,6 +164,8 @@ struct Session {
     /// A shared desktop's control handle (MS-RDPEMC), once connected (RDP-77).
     shared: Option<rdp::MultipartyHandle>,
     mouse: (u16, u16),
+    /// Viewport scroll offset in 1:1 Actual mode.
+    scroll: ScrollState,
     /// The size last requested for fit-to-window.
     fit_requested: Option<(u32, u32)>,
     /// The remote cursor to show over this session's picture.
@@ -157,8 +179,12 @@ struct Session {
     retry_pending: bool,
     /// The worker waits for this answer about the server certificate.
     cert_reply: Option<std::sync::mpsc::Sender<bool>>,
+    /// The tunnel thread waits for an SSH jump-host key passphrase.
+    ssh_passphrase_reply: Option<std::sync::mpsc::Sender<Option<zeroize::Zeroizing<String>>>>,
     /// Shown in its own windows on chosen monitors (see `span`).
     spanned: bool,
+    /// Shown in a single detached floating window (`span` with `detached: true`).
+    detached: bool,
     /// RemoteApp: its apps' windows on this PC's desktop (see `remoteapp`).
     rail: Option<crate::remoteapp::RailSession>,
     /// Keyboard layout and typing translation state (see `keyboard`); a
@@ -213,6 +239,15 @@ struct MainWin {
     settle: Option<std::time::Instant>,
     /// The session a mouse button went down in (gets the release too).
     pressed_in: Option<u64>,
+    /// Active 1:1 scrollbar drag: session id and drag state.
+    scroll_drag: Option<(u64, ScrollDrag)>,
+    /// Hovered 1:1 scrollbar hit region.
+    scroll_hover: Option<ScrollbarHit>,
+}
+
+struct PendingSpan {
+    spec: crate::span::SpanSpec,
+    detached: bool,
 }
 
 pub struct App {
@@ -222,7 +257,7 @@ pub struct App {
     win: Option<MainWin>,
     sessions: HashMap<u64, Session>,
     next_id: u64,
-    direct: Option<(String, Config)>,
+    direct: Option<(String, Config, SessionOptions)>,
     mods: ModifiersState,
     /// Set by the drawn close button; the event loop exits after the event.
     quit: bool,
@@ -233,11 +268,13 @@ pub struct App {
     /// Session windows on chosen monitors, and those still to open (the
     /// event loop creates windows), and the session whose window has focus.
     spans: Vec<crate::span::SpanWin>,
-    pending_spans: Vec<crate::span::SpanSpec>,
+    pending_spans: Vec<PendingSpan>,
     span_focus: Option<u64>,
     /// The RemoteApp session whose app window has the keyboard.
     app_focus: Option<u64>,
     settings: crate::settings::AppSettings,
+    /// Live mirror of `settings.verify_os_ca` for session worker threads.
+    verify_os_ca: Arc<std::sync::atomic::AtomicBool>,
     /// The last keyboard or mouse input (idle auto-lock).
     last_input: std::time::Instant,
     /// Server helper progress: the last repaint, and one that waits.
@@ -246,7 +283,7 @@ pub struct App {
     pub exit_code: i32,
 }
 
-pub fn run(direct: Option<(String, Config)>) -> i32 {
+pub fn run(direct: Option<(String, Config, SessionOptions)>) -> i32 {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
@@ -265,6 +302,8 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
         eprintln!("remora: no usable UI font found");
         return 1;
     };
+    let settings = crate::settings::AppSettings::load();
+    let verify_os_ca = Arc::new(std::sync::atomic::AtomicBool::new(settings.verify_os_ca));
     let mut app = App {
         proxy: event_loop.create_proxy(),
         te,
@@ -281,7 +320,8 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
         pending_spans: Vec::new(),
         span_focus: None,
         app_focus: None,
-        settings: crate::settings::AppSettings::load(),
+        settings,
+        verify_os_ca,
         last_input: std::time::Instant::now(),
         helper_drawn: std::time::Instant::now(),
         helper_redraw: None,
@@ -295,8 +335,9 @@ pub fn run(direct: Option<(String, Config)>) -> i32 {
 }
 
 impl App {
-    /// Starts recording a session into `Videos\Remora`, or stops and finishes
-    /// the file (off the UI thread: the encoder drains first).
+    /// Starts recording a session into the configured recording folder (or
+    /// `Videos\Remora`), or stops and finishes the file (off the UI thread:
+    /// the encoder drains first).
     fn toggle_recording(&mut self, id: u64) {
         let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
             return;
@@ -326,11 +367,17 @@ impl App {
             .and_then(|m| m.ui.tabs.iter().find(|t| t.id == id))
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "session".into());
-        let path = recording_path(&name);
+        let path = recording_path(&name, self.settings.recording_dir.as_deref());
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match crate::recorder::Recorder::start(&path, w, h, crate::recorder::DEFAULT_FPS) {
+        match crate::recorder::Recorder::start_with_audio(
+            &path,
+            w,
+            h,
+            self.settings.recording_fps,
+            self.settings.recording_audio,
+        ) {
             Ok(rec) => {
                 worker.set_recorder(Some(rec));
                 if let Some(t) = self.win.as_mut().and_then(|m| m.ui.tab_mut(id)) {
@@ -400,10 +447,16 @@ impl App {
     /// session has the keyboard and its setting asks for it.
     fn update_key_hook(&self) {
         let span = self.span_focus.is_some_and(|id| {
+            let detached = self.spans.iter().any(|s| s.session == id && s.detached);
             self.win.as_ref().is_some_and(|m| {
-                m.ui.tabs
-                    .iter()
-                    .any(|t| t.id == id && t.win_keys != WinKeys::Local)
+                m.ui.tabs.iter().any(|t| {
+                    t.id == id
+                        && if detached {
+                            t.win_keys == WinKeys::Remote
+                        } else {
+                            t.win_keys != WinKeys::Local
+                        }
+                })
             })
         });
         // App windows are never full screen: only "Remote" sends the keys.
@@ -481,12 +534,20 @@ impl App {
     ) {
         // Auto scale follows this PC's Windows scaling.
         cfg.scale = opts.scale.unwrap_or_else(|| self.auto_scale());
-        cfg.verify_certificate = Some(certificate_check(self.proxy.clone(), self.next_id));
+        cfg.verify_certificate = Some(certificate_check(
+            self.proxy.clone(),
+            self.next_id,
+            Arc::clone(&self.verify_os_ca),
+        ));
         // This PC's keyboard layout, type and IME (RDP-32).
         let (klid, keyboard) = crate::keyboard::local();
         cfg.keyboard = keyboard;
         // Picture quality is fixed at logon; reconnects keep this config.
+        let keep_rdp4 = cfg.compression == rdp::Compression::Rdp4;
         opts.quality.apply(&mut cfg);
+        if keep_rdp4 {
+            cfg.compression = rdp::Compression::Rdp4;
+        }
         // RemoteApp: the desktop is all monitors; apps get their own windows.
         let rail = cfg
             .remote_app
@@ -523,13 +584,20 @@ impl App {
                 })
                 .collect(),
         };
-        let fit = fit && span.is_empty();
+        let mode = if rail.is_some()
+            || !span.is_empty()
+            || (!fit && opts.display_mode == DisplayMode::Resize)
+        {
+            DisplayMode::Actual
+        } else {
+            opts.display_mode
+        };
         let id = self.next_id;
         self.next_id += 1;
         let helper = self.new_helper(id);
         let (worker, controls) = self.spawn_worker(id, cfg.clone(), &helper.handle);
         if let Some(w) = &mut self.win {
-            w.ui.open_tab(id, name, cfg.host.clone(), fit);
+            w.ui.open_tab(id, name, cfg.host.clone(), mode == DisplayMode::Resize);
             if let Some(t) = w.ui.tab_mut(id) {
                 t.live = ui::Live::for_config(&cfg);
             }
@@ -544,13 +612,16 @@ impl App {
                 controls,
                 shared: None,
                 mouse: (0, 0),
+                scroll: ScrollState::default(),
                 fit_requested: None,
                 cursor: RemoteCursor::Default,
                 cursors: Vec::new(),
                 retries: 0,
                 retry_pending: false,
                 cert_reply: None,
+                ssh_passphrase_reply: None,
                 spanned: false,
+                detached: false,
                 rail,
                 keys: std::cell::RefCell::new({
                     let mut k = crate::keyboard::Keys::new(klid, sent_layout);
@@ -570,6 +641,9 @@ impl App {
             self.rail_ended(id); // the tab's view, empty until the session is up
         }
         self.apply_options(id, &opts);
+        if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+            t.display_mode = mode;
+        }
         if !span.is_empty() {
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.spanned = true;
@@ -579,7 +653,10 @@ impl App {
             }
             for mut spec in span {
                 spec.session = id;
-                self.pending_spans.push(spec);
+                self.pending_spans.push(PendingSpan {
+                    spec,
+                    detached: false,
+                });
             }
         }
         self.dirty();
@@ -587,12 +664,14 @@ impl App {
 
     fn apply_options(&mut self, id: u64, opts: &SessionOptions) {
         let scale = opts.scale.unwrap_or_else(|| self.auto_scale());
+        let volume = self.win.as_ref().map_or(100, |w| w.ui.tab_volume(id));
         let Some(s) = self.sessions.get(&id) else {
             return;
         };
         let c = &s.controls;
         c.set_scale(scale);
         c.set_speaker(crate::audio::device_index(opts.speaker.as_deref()));
+        c.set_volume(f32::from(volume) / 100.0);
         c.set_microphone_device(crate::mic::device_index(opts.mic.as_deref()));
         let mut warn = Vec::new();
         let mut on = |r: Result<(), String>, what: &str| match r {
@@ -647,6 +726,7 @@ impl App {
             t.camera = camera;
             t.cam = opts.cam.clone();
             t.scale = opts.scale;
+            t.display_mode = opts.display_mode;
             t.clipboard = clipboard;
             t.sound = sound;
             t.printers = printers;
@@ -671,6 +751,7 @@ impl App {
         };
         SessionOptions {
             scale: t.scale,
+            display_mode: t.display_mode,
             clipboard: t.clipboard,
             sound: t.sound,
             printers: t.printers,
@@ -772,6 +853,7 @@ impl App {
         if let Some(s) = self.sessions.get_mut(&id) {
             s.worker = Some(worker);
             s.controls = controls;
+            s.scroll = ScrollState::default();
             s.fit_requested = None;
             s.cursor = RemoteCursor::Default;
             s.cursors.clear();
@@ -906,10 +988,13 @@ impl App {
                 jump,
             } => {
                 if let Some(j) = jump {
-                    // RDP-88: the stream goes through the jump host; a new
-                    // host key asks in the session tab this opens.
+                    // RDP-88: the stream goes through the jump host; new
+                    // host keys and encrypted key passphrases prompt in the session tab.
                     let check = ssh_key_check(self.proxy.clone(), self.next_id);
-                    cfg.connector = Some(crate::ssh_tunnel::connector(*j, check));
+                    let pass = ssh_passphrase_check(self.proxy.clone(), self.next_id);
+                    cfg.connector = Some(crate::ssh_tunnel::connector_with_passphrase(
+                        *j, check, pass,
+                    ));
                 }
                 if fit && let Some(m) = &self.win {
                     let (w, h) = m.ui.session_size_for(m.size.0 as i32, m.size.1 as i32);
@@ -986,6 +1071,17 @@ impl App {
                         .set_speaker(crate::audio::device_index(name.as_deref()));
                 }
             }
+            Action::SetVolume(id, level) => {
+                if let Some(s) = self.sessions.get(&id) {
+                    s.controls.set_volume(level);
+                }
+                let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+                if pct == 0 {
+                    self.message("Session sound muted.", Tone::Muted);
+                } else {
+                    self.message(format!("Session volume {pct} %."), Tone::Muted);
+                }
+            }
             Action::CertAnswer(id, trust) => {
                 if let Some(tx) = self.sessions.get_mut(&id).and_then(|s| s.cert_reply.take()) {
                     let _ = tx.send(trust);
@@ -1022,6 +1118,9 @@ impl App {
                     if let Some(tx) = s.cert_reply.take() {
                         let _ = tx.send(false);
                     }
+                    if let Some(tx) = s.ssh_passphrase_reply.take() {
+                        let _ = tx.send(None);
+                    }
                     if s.retry_pending {
                         s.retry_pending = false;
                         s.last_fb = None;
@@ -1035,6 +1134,10 @@ impl App {
                         w.close();
                     }
                 }
+                if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                    t.cert = None;
+                    t.ssh_passphrase = None;
+                }
             }
             Action::Reconnect(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
@@ -1046,12 +1149,28 @@ impl App {
             }
             Action::CloseTab(id) => {
                 self.helper_closed(id);
-                if let Some(mut s) = self.sessions.remove(&id)
-                    && let Some(w) = s.worker.as_mut()
-                {
-                    w.close();
+                self.spans.retain(|sp| sp.session != id);
+                self.pending_spans.retain(|p| p.spec.session != id);
+                if self.span_focus == Some(id) {
+                    self.span_focus = None;
+                }
+                if let Some(mut s) = self.sessions.remove(&id) {
+                    if let Some(tx) = s.cert_reply.take() {
+                        let _ = tx.send(false);
+                    }
+                    if let Some(tx) = s.ssh_passphrase_reply.take() {
+                        let _ = tx.send(None);
+                    }
+                    if let Some(w) = s.worker.as_mut() {
+                        w.close();
+                    }
                 }
                 if let Some(w) = &mut self.win {
+                    if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                        w.scroll_drag = None;
+                    }
+                    w.scroll_hover = None;
+                    w.ui.remove_tab_volume(id);
                     w.ui.close_tab(id);
                 }
                 self.dirty();
@@ -1110,17 +1229,26 @@ impl App {
                 }
                 self.message(format!("Remote desktop scale {pct} %."), Tone::Muted);
             }
-            Action::SetFit(id, on) => {
+            Action::SetDisplayMode(id, mode) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     s.fit_requested = None;
+                    if mode != DisplayMode::Actual {
+                        s.scroll = ScrollState::default();
+                    }
                 }
-                if !on {
-                    self.message(
-                        "Fit to window off: the desktop keeps its size.",
-                        Tone::Muted,
-                    );
+                if let Some(m) = &mut self.win {
+                    if m.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                        m.scroll_drag = None;
+                    }
+                    m.scroll_hover = None;
+                    m.shown.clear();
                 }
-                self.dirty();
+                let msg = match mode {
+                    DisplayMode::Resize => "Display mode: resize to window.",
+                    DisplayMode::SmartSize => "Display mode: scale to fit window.",
+                    DisplayMode::Actual => "Display mode: actual size (1:1).",
+                };
+                self.message(msg, Tone::Muted);
             }
             Action::AddDrive(id, path) => {
                 let name = drive_name(&path);
@@ -1155,6 +1283,7 @@ impl App {
                 }
             }
             Action::CtrlAltDel(id) => self.send(id, session::ctrl_alt_del()),
+            Action::CtrlAltEnd(id) => self.send(id, session::ctrl_alt_end()),
             Action::WinMinimize => {
                 if let Some(m) = &self.win {
                     m.gfx.window.set_minimized(true);
@@ -1164,7 +1293,8 @@ impl App {
             Action::Quit => self.quit = true,
             Action::ToggleRecording(id) => self.toggle_recording(id),
             Action::ShareControl(id) => self.request_shared_control(id),
-            Action::Unspan(id) => self.unspan(id),
+            Action::Unspan(id) | Action::Reattach(id) => self.unspan(id),
+            Action::Detach(id) => self.detach(id),
             Action::Relayout => {
                 if let Some(m) = &mut self.win {
                     m.shown.clear();
@@ -1271,6 +1401,89 @@ impl App {
                 }
                 self.dirty();
             }
+            Action::RefreshKnownHosts => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
+                self.dirty();
+            }
+            Action::SetVerifyOsCa(on) => {
+                self.settings.verify_os_ca = on;
+                self.verify_os_ca.store(on, Ordering::Relaxed);
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.verify_os_ca = on;
+                }
+                self.dirty();
+            }
+            Action::ForgetKnownHost(key) => {
+                let res = crate::known_hosts::forget(&key);
+                let list = crate::known_hosts::list();
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = list;
+                    match res {
+                        Ok(()) => m.ui.settings_done(true, format!("Forgot {key}.")),
+                        Err(e) => {
+                            m.ui.settings_done(false, format!("Could not forget {key}: {e}"))
+                        }
+                    }
+                }
+                self.dirty();
+            }
+            Action::PickRecordingDir => {
+                #[cfg(windows)]
+                {
+                    let proxy = std::sync::Mutex::new(self.proxy.clone());
+                    let initial = self
+                        .settings
+                        .recording_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_dir())
+                        .or_else(|| {
+                            let d = crate::settings::default_recording_dir();
+                            d.is_dir().then_some(d)
+                        });
+                    std::thread::spawn(move || {
+                        let mut dialog =
+                            rfd::FileDialog::new().set_title("Choose recording folder");
+                        if let Some(dir) = initial {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(path) = dialog.pick_folder()
+                            && let Ok(p) = proxy.lock()
+                        {
+                            let _ = p.send_event(UserEvent::PickedRecordingDir(path));
+                        }
+                    });
+                }
+            }
+            Action::ResetRecordingDir => {
+                self.settings.recording_dir = None;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_dir = None;
+                }
+                self.dirty();
+            }
+            Action::SetRecordingFps(fps) => {
+                self.settings.recording_fps = fps;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_fps = fps;
+                }
+                self.dirty();
+            }
+            Action::SetRecordingAudio(on) => {
+                self.settings.recording_audio = on;
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_audio = on;
+                }
+                self.dirty();
+            }
             Action::SetRemember(on) => {
                 if let Some(m) = &mut self.win {
                     let path = m.ui.store_mut().remembered_key_path();
@@ -1335,6 +1548,9 @@ impl App {
                 );
             }
             Action::PickImport => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
                 let proxy = std::sync::Mutex::new(self.proxy.clone());
                 crate::picker::pick_with(
                     crate::picker::Pick::OpenBackup,
@@ -1351,6 +1567,9 @@ impl App {
                 );
             }
             Action::ImportPath(path) => {
+                if let Some(m) = &mut self.win {
+                    m.ui.known_hosts = crate::known_hosts::list();
+                }
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let probe = crate::import::read_file(&path)
@@ -1398,6 +1617,76 @@ impl App {
                         }
                     },
                 );
+            }
+            Action::ExportRdp(conn) => {
+                let stem = if conn.name.trim().is_empty() {
+                    conn.host.clone()
+                } else {
+                    conn.name.clone()
+                };
+                let content = crate::import::rdpfile::export_rdp(&conn);
+                let proxy = std::sync::Mutex::new(self.proxy.clone());
+                crate::picker::pick_with(
+                    crate::picker::Pick::SaveRdp(stem),
+                    self.hwnd(),
+                    move |path| {
+                        let (Some(path), Ok(p)) = (path, proxy.lock()) else {
+                            return;
+                        };
+                        let note = match std::fs::write(&path, content.as_bytes()) {
+                            Ok(()) => (format!("Exported to {}.", path.display()), Tone::Success),
+                            Err(e) => (format!("Export failed: {e}"), Tone::Danger),
+                        };
+                        let _ = p.send_event(UserEvent::Notice(note.0, note.1));
+                    },
+                );
+            }
+            Action::CopyScreenshot(id) => {
+                let Some(fb) = self.snapshot_framebuffer(id) else {
+                    self.message("No frame captured yet.", Tone::Muted);
+                    return;
+                };
+                match crate::screenshot::copy_to_clipboard(&fb) {
+                    Ok(()) => self.message("Copied screenshot to clipboard.", Tone::Success),
+                    Err(e) => self.message(format!("Screenshot failed: {e}"), Tone::Danger),
+                }
+            }
+            Action::SaveScreenshot { id, stem } => {
+                let Some(fb) = self.snapshot_framebuffer(id) else {
+                    self.message("No frame captured yet.", Tone::Muted);
+                    return;
+                };
+                let proxy = std::sync::Mutex::new(self.proxy.clone());
+                crate::picker::pick_with(
+                    crate::picker::Pick::SaveScreenshot(stem),
+                    self.hwnd(),
+                    move |path| {
+                        let (Some(path), Ok(p)) = (path, proxy.lock()) else {
+                            return;
+                        };
+                        let note = match crate::screenshot::save_png(&fb, &path) {
+                            Ok(()) => (
+                                format!("Screenshot saved to {}.", path.display()),
+                                Tone::Success,
+                            ),
+                            Err(e) => (format!("Screenshot failed: {e}"), Tone::Danger),
+                        };
+                        let _ = p.send_event(UserEvent::Notice(note.0, note.1));
+                    },
+                );
+            }
+            Action::SshPassphraseAnswer { id, passphrase } => {
+                if let Some(tx) = self
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.ssh_passphrase_reply.take())
+                {
+                    let _ = tx.send(passphrase);
+                }
+                if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                    t.ssh_passphrase = None;
+                }
+                self.dirty();
             }
             Action::Import { path, password } => {
                 let proxy = self.proxy.clone();
@@ -1481,19 +1770,59 @@ impl App {
                 &self.fonts,
             );
         }
+        let active_mode =
+            m.ui.active_tab()
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let scroll_hover = m.scroll_hover;
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
         if let Some((id, area)) = m.ui.session_area
             && m.ui.session_backdrop()
-            && let Some(fb) = self.sessions.get(&id).and_then(|s| s.last_fb.as_ref())
+            && let Some(s) = self.sessions.get_mut(&id)
+            && let Some(fb) = s.last_fb.as_ref()
         {
             // Reconnecting: the last picture, dimmed by the overlay.
-            blit(fb, &mut m.scratch, w, area, area, None);
+            blit_session(
+                fb,
+                &mut m.scratch,
+                w,
+                area,
+                area,
+                None,
+                active_mode,
+                &mut s.scroll,
+                bar_px,
+                None,
+                None,
+                colors,
+                letterbox,
+            );
         } else if let Some((id, area)) = m.ui.session_area
-            && let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref())
+            && let Some(s) = self.sessions.get_mut(&id)
+            && let Some(worker) = s.worker.as_ref()
         {
-            let mut sh = worker.shared.lock().unwrap();
+            let mut sh = lock_recovered(&worker.shared);
             worker.notified.store(false, Ordering::Release);
             let clip = m.ui.session_clip.unwrap_or(area);
-            blit(&sh.fb, &mut m.scratch, w, area, clip, None);
+            let active = m
+                .scroll_drag
+                .and_then(|(sid, d)| (sid == id).then_some(d.axis));
+            blit_session(
+                &sh.fb,
+                &mut m.scratch,
+                w,
+                area,
+                clip,
+                None,
+                active_mode,
+                &mut s.scroll,
+                bar_px,
+                scroll_hover,
+                active,
+                colors,
+                letterbox,
+            );
             sh.damage.clear();
             sh.full = false;
             m.painting = sh.ready.take();
@@ -1556,12 +1885,7 @@ impl App {
             return; // a full repaint is coming anyway
         }
         let (w, h) = m.size;
-        let area = m.ui.session_area.map(|(_, a)| a);
-        let worker =
-            m.ui.session_area
-                .and_then(|(id, _)| self.sessions.get(&id))
-                .and_then(|s| s.worker.as_ref());
-        let (Some(area), Some(worker), true) = (area, worker, m.shown.len() == w * h) else {
+        let (Some((id, area)), true) = (m.ui.session_area, m.shown.len() == w * h) else {
             // No live picture under it (RemoteApp, spanned): repaint it all.
             return self.dirty();
         };
@@ -1570,11 +1894,42 @@ impl App {
         if r.is_empty() {
             return;
         }
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let hover = m.scroll_hover;
+        let active = m
+            .scroll_drag
+            .and_then(|(sid, d)| (sid == id).then_some(d.axis));
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return self.dirty();
+        };
+        let Some(worker) = s.worker.as_ref() else {
+            return self.dirty();
+        };
         {
             let mut cv = Canvas::new(&mut m.shown, w, h);
-            cv.fill(r, crate::theme::pal().bg_sidebar);
-            let sh = worker.shared.lock().unwrap();
-            blit(&sh.fb, &mut m.shown, w, area, r, None);
+            cv.fill(r, letterbox);
+            let sh = lock_recovered(&worker.shared);
+            blit_session(
+                &sh.fb,
+                &mut m.shown,
+                w,
+                area,
+                r,
+                None,
+                mode,
+                &mut s.scroll,
+                bar_px,
+                hover,
+                active,
+                colors,
+                letterbox,
+            );
         }
         let mut cv = Canvas::new(&mut m.shown, w, h);
         cv.set_clip(r);
@@ -1608,15 +1963,26 @@ impl App {
         if m.ui.session_backdrop() {
             return; // the dimmed last picture does not change
         }
-        let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
-            return;
-        };
         let (w, h) = m.size;
         if m.shown.len() != w * h {
             m.chrome_dirty = true;
             return self.render_chrome();
         }
-        let mut sh = worker.shared.lock().unwrap();
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
+        let bar_px = scrollbar_px(m.ui.scale);
+        let colors = scrollbar_colors();
+        let letterbox = crate::theme::pal().bg_sidebar;
+        let clip = m.ui.session_clip.unwrap_or(area);
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(worker) = s.worker.as_ref() else {
+            return;
+        };
+        let mut sh = lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         if sh.full {
             drop(sh);
@@ -1625,10 +1991,23 @@ impl App {
         }
         let damage = std::mem::take(&mut sh.damage);
         m.painting = sh.ready.take();
-        let clip = m.ui.session_clip.unwrap_or(area);
         let mut rects = Vec::new();
         for d in &damage {
-            if let Some(r) = blit(&sh.fb, &mut m.shown, w, area, clip, Some(*d)) {
+            if let Some(r) = blit_session(
+                &sh.fb,
+                &mut m.shown,
+                w,
+                area,
+                clip,
+                Some(*d),
+                mode,
+                &mut s.scroll,
+                bar_px,
+                None,
+                None,
+                colors,
+                letterbox,
+            ) {
                 rects.extend(to_sb(
                     r.x as usize,
                     r.y as usize,
@@ -1692,12 +2071,14 @@ impl App {
         if m.ui.resizing() {
             return;
         }
-        let fit = m.ui.active_tab().is_some_and(|t| t.fit);
+        let resize =
+            m.ui.active_tab()
+                .is_some_and(|t| t.display_mode == DisplayMode::Resize);
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
         let want = (area.w.max(0) as u32, area.h.max(0) as u32);
-        if fit && s.fit_requested != Some(want) && s.controls.request_resize(want.0, want.1) {
+        if resize && s.fit_requested != Some(want) && s.controls.request_resize(want.0, want.1) {
             s.fit_requested = Some(want);
         }
     }
@@ -1712,6 +2093,11 @@ impl App {
                 NamedKey::Tab if ctrl && self.mods.shift_key() => Key::PrevTab,
                 NamedKey::Tab if ctrl => Key::NextTab,
                 NamedKey::Backspace => Key::Backspace,
+                // The Windows edit-control shortcuts beside Ctrl+C/V.
+                NamedKey::Insert if ctrl => Key::Copy,
+                NamedKey::Insert if self.mods.shift_key() => {
+                    Key::Paste(crate::clipboard::read_text()?)
+                }
                 NamedKey::Delete => Key::Delete,
                 NamedKey::ArrowLeft => Key::Left,
                 NamedKey::ArrowRight => Key::Right,
@@ -1730,6 +2116,8 @@ impl App {
             },
             WKey::Character(s) if ctrl => match s.to_lowercase().as_str() {
                 "a" => Key::SelectAll,
+                "c" => Key::Copy,
+                "x" => Key::Cut,
                 "v" => Key::Paste(crate::clipboard::read_text()?),
                 "n" => Key::New,
                 "f" => Key::Find,
@@ -2020,15 +2408,29 @@ impl App {
 
     fn ended(&mut self, id: u64, state: TabState) {
         self.helper_connection_ended(id);
-        // Its monitor windows close; the tab tells what happened.
+        // Its monitor or detached windows close; the tab tells what happened.
+        self.pending_spans.retain(|p| p.spec.session != id);
         if self.spans.iter().any(|s| s.session == id) {
             self.spans.retain(|s| s.session != id);
-            if let Some(s) = self.sessions.get_mut(&id) {
-                s.spanned = false;
+            if self.span_focus == Some(id) {
+                self.span_focus = None;
             }
-            if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
-                t.spanned = false;
+        }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.spanned = false;
+            s.detached = false;
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
             }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
+        }
+        if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+            t.spanned = false;
+            t.detached = false;
+            t.cert = None;
+            t.ssh_passphrase = None;
         }
         self.rail_ended(id);
         // The worker's recorder finishes its file when the worker goes.
@@ -2087,14 +2489,74 @@ impl App {
         make_thumbs(&mut m.ui, &self.sessions, &[id]);
     }
 
+    fn active_session_fb_size(&self, id: u64) -> Option<(usize, usize)> {
+        let s = self.sessions.get(&id)?;
+        let sh = s.worker.as_ref()?.shared.lock().ok()?;
+        (sh.fb.width > 0 && sh.fb.height > 0).then_some((sh.fb.width, sh.fb.height))
+    }
+
+    fn scrollbar_at(&self, x: i32, y: i32) -> Option<(u64, scale::Scrollbars, ScrollbarHit)> {
+        let m = self.win.as_ref()?;
+        let (id, area) = m.ui.session_area?;
+        if m.ui.session_backdrop()
+            || m.ui.over_overlay(x, y)
+            || m.ui.over_divider(x, y)
+            || m.ui.resizing()
+            || m.ui.session_input_blocked()
+        {
+            return None;
+        }
+        let visible = m.ui.session_clip.unwrap_or(area);
+        if !visible.contains(x, y) {
+            return None;
+        }
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
+        if mode != DisplayMode::Actual {
+            return None;
+        }
+        let (fb_w, fb_h) = self.active_session_fb_size(id)?;
+        let s = self.sessions.get(&id)?;
+        let bars = s.scroll.layout(area, fb_w, fb_h, scrollbar_px(m.ui.scale));
+        let hit = bars.hit(x, y)?;
+        Some((id, bars, hit))
+    }
+
     /// Shows the remote cursor while the pointer is over a session picture,
     /// otherwise the app's own (I-beam over fields, arrow elsewhere).
     fn apply_cursor(&mut self) {
         let Some(m) = &self.win else { return };
         let (x, y) = m.cursor;
+        let over_bar_or_letterbox = m.scroll_drag.is_some()
+            || m.scroll_hover.is_some()
+            || match m.ui.session_area {
+                Some((id, area)) if area.contains(x, y) => {
+                    let mode =
+                        m.ui.active_tab()
+                            .filter(|t| t.id == id)
+                            .map_or(DisplayMode::Resize, |t| t.display_mode);
+                    match mode {
+                        DisplayMode::Resize => false,
+                        DisplayMode::SmartSize => self
+                            .active_session_fb_size(id)
+                            .is_some_and(|(fw, fh)| !scale::fit_rect(area, fw, fh).contains(x, y)),
+                        DisplayMode::Actual => self
+                            .active_session_fb_size(id)
+                            .zip(self.sessions.get(&id))
+                            .is_some_and(|((fw, fh), s)| {
+                                let bars = s.scroll.layout(area, fw, fh, scrollbar_px(m.ui.scale));
+                                !bars.view.contains(x, y)
+                            }),
+                    }
+                }
+                _ => false,
+            };
         let want = match m.ui.session_area {
             // A divider's grip, or one being dragged (over the picture too).
             _ if m.ui.cursor_is_resize() => Shown::Icon(CursorIcon::ColResize),
+            _ if over_bar_or_letterbox => Shown::Icon(CursorIcon::Default),
             Some((id, area))
                 if area.contains(x, y)
                     && !m.ui.over_overlay(x, y)
@@ -2135,6 +2597,9 @@ impl App {
 
     fn mouse_to_session(&self, x: i32, y: i32) -> Option<(u64, u16, u16)> {
         let m = self.win.as_ref()?;
+        if m.scroll_drag.is_some() {
+            return None;
+        }
         let (id, area) = m.ui.session_area?;
         // The toolbar over the picture takes its own clicks.
         if m.ui.session_backdrop() || m.pressed_in != Some(id) && m.ui.over_overlay(x, y) {
@@ -2149,22 +2614,29 @@ impl App {
         if m.ui.session_input_blocked() {
             return None;
         }
+        let (fb_w, fb_h) = self.active_session_fb_size(id)?;
         let s = self.sessions.get(&id)?;
-        let fb = s
-            .worker
-            .as_ref()?
-            .shared
-            .lock()
-            .ok()
-            .map(|sh| (sh.fb.width, sh.fb.height))?;
         let visible = m.ui.session_clip.unwrap_or(area);
-        let in_area = visible.contains(x, y) || m.pressed_in == Some(id);
-        if !in_area || fb.0 == 0 {
+        let dragging = m.pressed_in == Some(id);
+        if !dragging && !visible.contains(x, y) {
             return None;
         }
-        let fx = (x - area.x).clamp(0, fb.0 as i32 - 1) as u16;
-        let fy = (y - area.y).clamp(0, fb.1 as i32 - 1) as u16;
-        Some((id, fx, fy))
+        let mode =
+            m.ui.active_tab()
+                .filter(|t| t.id == id)
+                .map_or(DisplayMode::Resize, |t| t.display_mode);
+        scale::window_to_session(
+            mode,
+            area,
+            fb_w,
+            fb_h,
+            s.scroll,
+            scrollbar_px(m.ui.scale),
+            x,
+            y,
+            dragging,
+        )
+        .map(|(fx, fy)| (id, fx, fy))
     }
 }
 
@@ -2178,52 +2650,115 @@ fn make_thumbs(ui: &mut Ui, sessions: &HashMap<u64, Session>, ids: &[u64]) {
             continue;
         };
         let pic = {
-            let sh = worker.shared.lock().unwrap();
+            let sh = lock_recovered(&worker.shared);
             crate::thumb::of_framebuffer(&sh.fb, tw, th)
         };
         ui.set_thumb(id, pic);
     }
 }
 
-/// Copies the session framebuffer (or one damaged rectangle of it) into the
-/// window frame at `area`, clipped. Returns the window rectangle written.
+fn scrollbar_px(scale: f32) -> i32 {
+    (scale::SCROLLBAR_SIZE * scale).round().max(8.0) as i32
+}
+
+fn scrollbar_colors() -> ScrollbarColors {
+    let c = crate::theme::pal();
+    ScrollbarColors {
+        track: c.surface,
+        thumb: c.scrollbar,
+        thumb_hover: c.text_muted,
+        thumb_active: c.accent,
+        border: c.divider,
+    }
+}
+
 /// Copies the session picture (all of it, or one damaged rectangle) into
-/// `frame` at `area`, drawing only inside `clip` (chrome may cover part of it).
-fn blit(
+/// `frame` at `area` according to `mode`, clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+fn blit_session(
     fb: &rdp::Framebuffer,
     frame: &mut [u32],
     frame_w: usize,
     area: Rect,
     clip: Rect,
     only: Option<rdp::Damage>,
+    mode: DisplayMode,
+    scroll: &mut ScrollState,
+    bar_px: i32,
+    hover: Option<ScrollbarHit>,
+    active: Option<ScrollAxis>,
+    colors: ScrollbarColors,
+    letterbox: u32,
 ) -> Option<Rect> {
-    let (sx, sy, sw, sh) = match only {
-        Some(d) => (d.x as i32, d.y as i32, d.w as i32, d.h as i32),
-        None => (0, 0, fb.width as i32, fb.height as i32),
-    };
-    let dst = Rect::new(area.x + sx, area.y + sy, sw, sh)
-        .intersect(area)
-        .intersect(clip);
-    if dst.is_empty() {
-        return None;
+    match mode {
+        DisplayMode::Resize => {
+            *scroll = ScrollState::default();
+            scale::blit_1to1(fb, frame, frame_w, area, clip, ScrollState::default(), only)
+        }
+        DisplayMode::SmartSize => {
+            *scroll = ScrollState::default();
+            scale::blit_scaled(fb, frame, frame_w, area, clip, only, letterbox)
+        }
+        DisplayMode::Actual => {
+            let bars = scroll.layout(area, fb.width, fb.height, bar_px);
+            scroll.clamp(bars.max_x, bars.max_y);
+            let out = scale::blit_1to1(fb, frame, frame_w, bars.view, clip, *scroll, only);
+            if only.is_none() && bars.has_bars() {
+                scale::paint_scrollbars(frame, frame_w, clip, &bars, hover, active, colors);
+            }
+            match only {
+                None => {
+                    let full = area.intersect(clip);
+                    (!full.is_empty()).then_some(full).or(out)
+                }
+                Some(_) => out,
+            }
+        }
     }
-    for row in 0..dst.h {
-        let fy = (dst.y - area.y + row) as usize;
-        let fx = (dst.x - area.x) as usize;
-        let src = &fb.pixels[fy * fb.width + fx..fy * fb.width + fx + dst.w as usize];
-        let o = (dst.y + row) as usize * frame_w + dst.x as usize;
-        frame[o..o + dst.w as usize].copy_from_slice(src);
-    }
-    Some(dst)
 }
 
 impl ApplicationHandler<UserEvent> for App {
     /// After a resize or move settles, present the whole window once more.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        for spec in std::mem::take(&mut self.pending_spans) {
-            self.open_span(el, spec);
+        for pending in std::mem::take(&mut self.pending_spans) {
+            self.open_span(el, pending);
         }
+        let suppress_main_touch = self.win.as_ref().is_some_and(|m| {
+            let Some((id, area)) = m.ui.session_area else {
+                return false;
+            };
+            let Some(tab) = m.ui.active_tab().filter(|t| t.id == id) else {
+                return false;
+            };
+            match tab.display_mode {
+                DisplayMode::Resize => false,
+                DisplayMode::SmartSize => true,
+                DisplayMode::Actual => {
+                    let scrolled = self
+                        .sessions
+                        .get(&id)
+                        .is_some_and(|s| s.scroll != ScrollState::default());
+                    let has_bars = self
+                        .active_session_fb_size(id)
+                        .zip(self.sessions.get(&id))
+                        .is_some_and(|((fw, fh), s)| {
+                            s.scroll
+                                .layout(area, fw, fh, scrollbar_px(m.ui.scale))
+                                .has_bars()
+                        });
+                    scrolled || has_bars
+                }
+            }
+        });
+        let saved_session_area = if suppress_main_touch {
+            self.win.as_mut().and_then(|m| m.ui.session_area.take())
+        } else {
+            None
+        };
         self.sync_touch();
+        if let (Some(sa), Some(m)) = (saved_session_area, self.win.as_mut()) {
+            m.ui.session_area = Some(sa);
+        }
         self.helper_tick();
         let latency_at = self.latency_tick();
         // Idle auto-lock of the vault.
@@ -2335,6 +2870,11 @@ impl ApplicationHandler<UserEvent> for App {
                             ui.diagnostic_log = rdp::log::verbose();
                             ui.remembered = remembered_exists(&mut ui);
                             ui.update_channel = self.settings.update_channel.clone();
+                            ui.verify_os_ca = self.settings.verify_os_ca;
+                            ui.recording_dir = self.settings.recording_dir.clone();
+                            ui.recording_fps = self.settings.recording_fps;
+                            ui.recording_audio = self.settings.recording_audio;
+                            ui.known_hosts = crate::known_hosts::list();
                             ui.theme = self.settings.theme;
                             ui.set_layout(
                                 self.settings.sidebar_collapsed,
@@ -2367,6 +2907,8 @@ impl ApplicationHandler<UserEvent> for App {
                         to_screen: Default::default(),
                         settle: None,
                         pressed_in: None,
+                        scroll_drag: None,
+                        scroll_hover: None,
                     });
                 }
                 Err(e) => {
@@ -2377,8 +2919,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if let Some((name, cfg)) = self.direct.take() {
-            self.start_session(name, cfg, false, SessionOptions::default(), Vec::new());
+        if let Some((name, cfg, opts)) = self.direct.take() {
+            self.start_session(name, cfg, false, opts, Vec::new());
         }
     }
 
@@ -2502,6 +3044,19 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.dirty();
             }
             UserEvent::Picked(_, None) => return,
+            UserEvent::PickedRecordingDir(dir) => {
+                let path = dir.to_string_lossy().into_owned();
+                self.settings.recording_dir = Some(path.clone());
+                let _ = self.settings.save();
+                if let Some(m) = &mut self.win {
+                    m.ui.recording_dir = Some(path);
+                }
+                return self.dirty();
+            }
+            UserEvent::Notice(text, tone) => {
+                self.message(text, tone);
+                return;
+            }
             UserEvent::Recorded(r) => {
                 match r {
                     Ok(info) => {
@@ -2559,7 +3114,10 @@ impl ApplicationHandler<UserEvent> for App {
                             name,
                             *cfg,
                             false,
-                            SessionOptions::default(),
+                            SessionOptions {
+                                display_mode: DisplayMode::Actual,
+                                ..Default::default()
+                            },
                             Vec::new(),
                         );
                     }
@@ -2602,6 +3160,23 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
                     t.cert = Some(prompt);
+                }
+                return self.dirty();
+            }
+            UserEvent::SshPassphrase(id, prompt, reply) => {
+                match self.sessions.get_mut(&id) {
+                    Some(s) => {
+                        if let Some(old) = s.ssh_passphrase_reply.replace(reply) {
+                            let _ = old.send(None);
+                        }
+                    }
+                    None => {
+                        let _ = reply.send(None);
+                        return;
+                    }
+                }
+                if let Some(m) = &mut self.win {
+                    m.ui.open_ssh_passphrase(id, prompt);
                 }
                 return self.dirty();
             }
@@ -2740,7 +3315,12 @@ impl ApplicationHandler<UserEvent> for App {
             session::Event::Frame if self.sessions.get(&id).is_some_and(|s| s.rail.is_some()) => {
                 self.render_rail(id);
             }
-            session::Event::Frame if self.sessions.get(&id).is_some_and(|s| s.spanned) => {
+            session::Event::Frame
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.spanned || s.detached) =>
+            {
                 self.render_spans(id);
             }
             session::Event::Frame => {
@@ -2751,7 +3331,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref())
                 {
                     // Hidden tab: drop the damage; switching to it blits the whole picture.
-                    let mut sh = worker.shared.lock().unwrap();
+                    let mut sh = lock_recovered(&worker.shared);
                     sh.damage.clear();
                     sh.ready = None;
                     drop(sh);
@@ -2849,7 +3429,15 @@ impl ApplicationHandler<UserEvent> for App {
 impl App {
     /// Disconnects every session and ends the event loop.
     fn close_all(&mut self, el: &ActiveEventLoop) {
+        self.spans.clear();
+        self.pending_spans.clear();
         for s in self.sessions.values_mut() {
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
+            }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
             if let Some(w) = s.worker.as_mut() {
                 w.close();
             }
@@ -2925,7 +3513,7 @@ impl App {
                 self.dirty();
             }
             WindowEvent::Resized(sz) => {
-                let m = self.win.as_mut().unwrap();
+                let Some(m) = self.win.as_mut() else { return };
                 m.size = (sz.width as usize, sz.height as usize);
                 m.ui.maximized = m.gfx.window.is_maximized();
                 if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height))
@@ -2942,18 +3530,15 @@ impl App {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.settle();
-                self.win.as_mut().unwrap().ui.scale = scale_factor as f32;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.scale = scale_factor as f32;
                 // Tabs on Auto follow the monitor the window moved to.
-                let auto: Vec<u64> = self
-                    .win
-                    .as_ref()
-                    .unwrap()
-                    .ui
-                    .tabs
-                    .iter()
-                    .filter(|t| t.scale.is_none())
-                    .map(|t| t.id)
-                    .collect();
+                let auto: Vec<u64> =
+                    m.ui.tabs
+                        .iter()
+                        .filter(|t| t.scale.is_none())
+                        .map(|t| t.id)
+                        .collect();
                 let pct = self.auto_scale();
                 for id in auto {
                     if let Some(s) = self.sessions.get(&id) {
@@ -2963,7 +3548,8 @@ impl App {
                 self.dirty();
             }
             WindowEvent::RedrawRequested => {
-                if self.win.as_ref().unwrap().chrome_dirty {
+                let Some(m) = self.win.as_ref() else { return };
+                if m.chrome_dirty {
                     self.render_chrome();
                     self.send_caption();
                     self.fit_active();
@@ -2974,10 +3560,11 @@ impl App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.win.as_mut().unwrap().ui.window_active = focused;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.window_active = focused;
                 // Alt+Tab away leaves no Alt release behind.
-                self.win.as_mut().unwrap().ui.alt_key(false);
-                if let Some((id, _)) = self.win.as_ref().unwrap().ui.session_area {
+                m.ui.alt_key(false);
+                if let Some((id, _)) = m.ui.session_area {
                     // Away: let go of the modifiers. Back: the remote lock
                     // keys take this PC's (Caps Lock pressed meanwhile).
                     self.send(
@@ -2993,9 +3580,39 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as i32, position.y as i32);
-                let m = self.win.as_mut().unwrap();
-                m.cursor = (x, y);
-                if m.ui.mouse_move(x, y) {
+                let drag_info = match self.win.as_mut() {
+                    Some(m) => {
+                        m.cursor = (x, y);
+                        m.scroll_drag.and_then(|(id, drag)| {
+                            let area =
+                                m.ui.session_area
+                                    .and_then(|(sid, a)| (sid == id).then_some(a))?;
+                            Some((id, drag, area, scrollbar_px(m.ui.scale)))
+                        })
+                    }
+                    None => return,
+                };
+                if let Some((id, drag, area, bar_px)) = drag_info {
+                    let fb = self.active_session_fb_size(id);
+                    if let (Some((fb_w, fb_h)), Some(s)) = (fb, self.sessions.get_mut(&id)) {
+                        let bars = s.scroll.layout(area, fb_w, fb_h, bar_px);
+                        if s.scroll.drag_to(drag, (x, y), &bars) {
+                            self.dirty();
+                        }
+                    }
+                    self.apply_cursor();
+                    return;
+                }
+                let pressed_in = self.win.as_ref().and_then(|m| m.pressed_in);
+                let next_hover = if pressed_in.is_some() {
+                    None
+                } else {
+                    self.scrollbar_at(x, y).map(|(_, _, h)| h)
+                };
+                let Some(m) = self.win.as_mut() else { return };
+                let bar_hover_changed = m.scroll_hover != next_hover;
+                m.scroll_hover = next_hover;
+                if m.ui.mouse_move(x, y) || bar_hover_changed {
                     self.dirty();
                 } else {
                     // Only the toolbar over the picture changed.
@@ -3011,14 +3628,62 @@ impl App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if self.win.as_mut().unwrap().ui.mouse_move(-1, -1) {
+                let Some(m) = self.win.as_mut() else { return };
+                let bar_changed = m.scroll_hover.take().is_some();
+                if m.ui.mouse_move(-1, -1) || bar_changed {
                     self.dirty();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.last_input = std::time::Instant::now();
-                let (x, y) = self.win.as_ref().unwrap().cursor;
+                let Some((x, y)) = self.win.as_ref().map(|m| m.cursor) else {
+                    return;
+                };
                 let down = state == ElementState::Pressed;
+                if button == MouseButton::Left {
+                    if down {
+                        if let Some((id, bars, hit)) = self.scrollbar_at(x, y) {
+                            let drag = match hit {
+                                ScrollbarHit::HThumb => bars.h_thumb.map(|r| ScrollDrag {
+                                    axis: ScrollAxis::Horizontal,
+                                    grab: x - r.x,
+                                }),
+                                ScrollbarHit::VThumb => bars.v_thumb.map(|r| ScrollDrag {
+                                    axis: ScrollAxis::Vertical,
+                                    grab: y - r.y,
+                                }),
+                                ScrollbarHit::HTrack => self.sessions.get_mut(&id).and_then(|s| {
+                                    s.scroll.press_track(ScrollAxis::Horizontal, (x, y), &bars)
+                                }),
+                                ScrollbarHit::VTrack => self.sessions.get_mut(&id).and_then(|s| {
+                                    s.scroll.press_track(ScrollAxis::Vertical, (x, y), &bars)
+                                }),
+                                ScrollbarHit::Corner => None,
+                            };
+                            if let Some(m) = self.win.as_mut() {
+                                m.scroll_drag = drag.map(|d| (id, d));
+                                m.scroll_hover = Some(hit);
+                                m.pressed_in = None;
+                                m.ui.session_focus = true;
+                            }
+                            self.apply_cursor();
+                            self.dirty();
+                            return;
+                        }
+                    } else if self
+                        .win
+                        .as_mut()
+                        .is_some_and(|m| m.scroll_drag.take().is_some())
+                    {
+                        let next_hover = self.scrollbar_at(x, y).map(|(_, _, h)| h);
+                        if let Some(m) = self.win.as_mut() {
+                            m.scroll_hover = next_hover;
+                        }
+                        self.apply_cursor();
+                        self.dirty();
+                        return;
+                    }
+                }
                 let target = self.mouse_to_session(x, y);
                 if let Some((id, fx, fy)) = target {
                     self.send(
@@ -3028,7 +3693,7 @@ impl App {
                             .collect(),
                     );
                 }
-                let m = self.win.as_mut().unwrap();
+                let Some(m) = self.win.as_mut() else { return };
                 if button == MouseButton::Left {
                     let action = if down {
                         let was = m.ui.session_focus;
@@ -3053,15 +3718,52 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.last_input = std::time::Instant::now();
-                let (x, y) = self.win.as_ref().unwrap().cursor;
-                if let Some((id, fx, fy)) = self.mouse_to_session(x, y) {
+                let Some((x, y, scale)) = self
+                    .win
+                    .as_ref()
+                    .map(|m| (m.cursor.0, m.cursor.1, m.ui.scale))
+                else {
+                    return;
+                };
+                if let Some((id, bars, hit)) = self.scrollbar_at(x, y) {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(lx, ly) => {
+                            let step = 48.0 * scale;
+                            let mut px = (-lx * step).round() as i32;
+                            let mut py = (-ly * step).round() as i32;
+                            if matches!(hit, ScrollbarHit::HThumb | ScrollbarHit::HTrack) && px == 0
+                            {
+                                px = py;
+                                py = 0;
+                            }
+                            (px, py)
+                        }
+                        MouseScrollDelta::PixelDelta(p) => {
+                            let mut px = (-p.x).round() as i32;
+                            let mut py = (-p.y).round() as i32;
+                            if matches!(hit, ScrollbarHit::HThumb | ScrollbarHit::HTrack) && px == 0
+                            {
+                                px = py;
+                                py = 0;
+                            }
+                            (px, py)
+                        }
+                    };
+                    if self
+                        .sessions
+                        .get_mut(&id)
+                        .is_some_and(|s| s.scroll.pan(dx, dy, bars.max_x, bars.max_y))
+                    {
+                        self.dirty();
+                    }
+                } else if let Some((id, fx, fy)) = self.mouse_to_session(x, y) {
                     self.send(id, session::wheel(delta, (fx, fy)).into_iter().collect());
                 } else {
                     let lines = match delta {
                         MouseScrollDelta::LineDelta(_, l) => l,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
-                    if self.win.as_mut().unwrap().ui.scroll(x, y, lines) {
+                    if self.win.as_mut().is_some_and(|m| m.ui.scroll(x, y, lines)) {
                         self.dirty();
                     }
                 }
@@ -3069,11 +3771,13 @@ impl App {
             // Files dragged over the window: the drop target shows over a
             // session whose helper takes files (or says why it cannot).
             WindowEvent::HoveredFile(_) => {
-                self.win.as_mut().unwrap().ui.dropping += 1;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.dropping += 1;
                 self.dirty();
             }
             WindowEvent::HoveredFileCancelled => {
-                self.win.as_mut().unwrap().ui.dropping = 0;
+                let Some(m) = self.win.as_mut() else { return };
+                m.ui.dropping = 0;
                 self.dirty();
             }
             WindowEvent::DroppedFile(path) => self.dropped_file(path),
@@ -3203,33 +3907,116 @@ fn text_key(s: &str) -> Option<Key> {
     })
 }
 
-/// Trust on first use: a known, unchanged certificate connects; a new or
-/// changed one asks the user in the session tab (the worker waits).
-fn certificate_check(proxy: EventLoopProxy<UserEvent>, id: u64) -> rdp::CertificateCheck {
+/// Evaluates an RDP server certificate against optional Windows Root CA trust
+/// and fail-closed `known_hosts.json` TOFU verification.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_certificate_check(
+    cert: &rdp::ServerCertificate,
+    fp: &str,
+    verify_os_ca: bool,
+    verify_os: impl FnOnce(&[u8], &str) -> Result<(), String>,
+    check_known: impl FnOnce(&str, u16, &str) -> crate::known_hosts::Lookup,
+    prompt_user: impl FnOnce(ui::CertPrompt) -> bool,
+    remember: impl FnOnce(&str, u16, &str) -> Result<(), String>,
+    mut notify: impl FnMut(String, Tone),
+) -> bool {
+    if verify_os_ca {
+        match verify_os(&cert.der, &cert.host) {
+            Ok(()) => {
+                rdp::trace!(
+                    "ui: {}:{} certificate trusted by Windows root store",
+                    cert.host,
+                    cert.port
+                );
+                return true;
+            }
+            Err(reason) => {
+                rdp::trace!(
+                    "ui: {}:{} Windows root store verification failed ({reason}); falling back to known_hosts",
+                    cert.host,
+                    cert.port
+                );
+            }
+        }
+    }
+    let changed = match check_known(&cert.host, cert.port, fp) {
+        crate::known_hosts::Lookup::Trusted => {
+            rdp::trace!("ui: {}:{} certificate known", cert.host, cert.port);
+            return true;
+        }
+        crate::known_hosts::Lookup::New => false,
+        crate::known_hosts::Lookup::Changed(previous) => {
+            rdp::trace!(
+                "ui: {}:{} certificate changed (previously {previous})",
+                cert.host,
+                cert.port
+            );
+            true
+        }
+        crate::known_hosts::Lookup::StoreError(err) => {
+            rdp::trace!(
+                "ui: {}:{} known_hosts store error ({err}); refusing connection",
+                cert.host,
+                cert.port
+            );
+            notify(
+                format!("Connection refused: cannot read or parse known_hosts.json ({err})."),
+                Tone::Danger,
+            );
+            return false;
+        }
+    };
+    let prompt = ui::CertPrompt {
+        fingerprint: cert.fingerprint(),
+        changed,
+        host: cert.host.clone(),
+        ssh: false,
+    };
+    let trusted = prompt_user(prompt);
+    if trusted && let Err(e) = remember(&cert.host, cert.port, fp) {
+        rdp::trace!("ui: cannot remember the certificate: {e}");
+        notify(
+            format!(
+                "Certificate trusted for this session, but could not update known_hosts.json: {e}"
+            ),
+            Tone::Warning,
+        );
+    }
+    trusted
+}
+
+/// Trust on first use (with optional Windows root CA pre-check): a trusted
+/// CA or known certificate connects silently; `known_hosts.json` errors fail
+/// closed; a new or changed certificate asks in the session tab.
+fn certificate_check(
+    proxy: EventLoopProxy<UserEvent>,
+    id: u64,
+    verify_os_ca: Arc<std::sync::atomic::AtomicBool>,
+) -> rdp::CertificateCheck {
     let proxy = std::sync::Mutex::new(proxy);
     rdp::CertificateCheck(Arc::new(move |c: &rdp::ServerCertificate| {
         let fp = crate::known_hosts::hex(&c.sha256);
-        let known = crate::known_hosts::lookup(&c.host, c.port);
-        if known.as_deref() == Some(fp.as_str()) {
-            rdp::trace!("ui: {}:{} certificate known", c.host, c.port);
-            return true;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let prompt = ui::CertPrompt {
-            fingerprint: c.fingerprint(),
-            changed: known.is_some(),
-            host: c.host.clone(),
-            ssh: false,
-        };
-        let sent = proxy
-            .lock()
-            .map(|p| p.send_event(UserEvent::Certificate(id, prompt, tx)).is_ok())
-            .unwrap_or(false);
-        let trusted = sent && rx.recv().unwrap_or(false);
-        if trusted && let Err(e) = crate::known_hosts::remember(&c.host, c.port, &fp) {
-            rdp::trace!("ui: cannot remember the certificate: {e}");
-        }
-        trusted
+        evaluate_certificate_check(
+            c,
+            &fp,
+            verify_os_ca.load(Ordering::Relaxed),
+            crate::known_hosts::verify_os_certificate,
+            crate::known_hosts::check,
+            |prompt| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sent = proxy
+                    .lock()
+                    .map(|p| p.send_event(UserEvent::Certificate(id, prompt, tx)).is_ok())
+                    .unwrap_or(false);
+                sent && rx.recv().unwrap_or(false)
+            },
+            crate::known_hosts::remember,
+            |text, tone| {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(UserEvent::Notice(text, tone));
+                }
+            },
+        )
     }))
 }
 
@@ -3255,6 +4042,37 @@ fn ssh_key_check(proxy: EventLoopProxy<UserEvent>, id: u64) -> crate::ssh_tunnel
             .map(|p| p.send_event(UserEvent::Certificate(id, prompt, tx)).is_ok())
             .unwrap_or(false);
         sent && rx.recv().unwrap_or(false)
+    })
+}
+
+/// Asks the user in the session tab for an encrypted SSH jump-host key passphrase.
+fn ssh_passphrase_check(
+    proxy: EventLoopProxy<UserEvent>,
+    id: u64,
+) -> crate::ssh_tunnel::PassphraseCheck {
+    let proxy = std::sync::Mutex::new(proxy);
+    Arc::new(move |p: &crate::ssh_tunnel::PassphrasePrompt| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = ui::SshPassphrasePrompt {
+            host: p.host.clone(),
+            port: p.port,
+            key_file: p.key_file.clone(),
+            retry: p.retry,
+        };
+        let sent = proxy
+            .lock()
+            .map(|ev| {
+                ev.send_event(UserEvent::SshPassphrase(id, prompt, tx))
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !sent {
+            return None;
+        }
+        rx.recv()
+            .ok()
+            .flatten()
+            .map(|mut z| std::mem::take(&mut *z))
     })
 }
 
@@ -3286,12 +4104,13 @@ fn clean_clipboard_files(root: &std::path::Path) {
     }
 }
 
-/// `Videos\Remora\<name> <date> <time>.mp4` in the user's profile.
-fn recording_path(name: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .map(|p| std::path::PathBuf::from(p).join("Videos"))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Remora");
+/// `<custom_dir or Videos\Remora>\<name> <date> <time>.mp4`.
+fn recording_path(name: &str, custom_dir: Option<&str>) -> std::path::PathBuf {
+    let base = custom_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::settings::default_recording_dir);
     let clean: String = name
         .chars()
         .map(|c| {
@@ -3302,7 +4121,9 @@ fn recording_path(name: &str) -> std::path::PathBuf {
             }
         })
         .collect();
-    base.join(format!("{} {}.mp4", clean.trim(), local_stamp()))
+    let stem = clean.trim();
+    let stem = if stem.is_empty() { "session" } else { stem };
+    base.join(format!("{stem} {}.mp4", local_stamp()))
 }
 
 /// The local date and time as "2026-11-14 09-30-05".
@@ -3329,43 +4150,129 @@ fn local_stamp() -> String {
 }
 
 impl App {
-    /// Opens one monitor window of a session spread over several monitors.
-    fn open_span(&mut self, el: &ActiveEventLoop, spec: crate::span::SpanSpec) {
+    fn snapshot_framebuffer(&self, id: u64) -> Option<rdp::Framebuffer> {
+        let worker = self.sessions.get(&id)?.worker.as_ref()?;
+        let sh = lock_recovered(&worker.shared);
+        if sh.fb.width == 0 || sh.fb.height == 0 {
+            return None;
+        }
+        let mut fb = rdp::Framebuffer::new(sh.fb.width, sh.fb.height);
+        fb.pixels.copy_from_slice(&sh.fb.pixels);
+        Some(fb)
+    }
+
+    fn detach(&mut self, id: u64) {
+        let title = {
+            let Some(s) = self.sessions.get(&id) else {
+                return;
+            };
+            if s.worker.is_none() || s.spanned || s.detached || s.rail.is_some() {
+                return;
+            }
+            self.win
+                .as_ref()
+                .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| s.cfg.host.clone())
+        };
+        let (fw, fh) = self.snapshot_framebuffer(id).map_or((1280, 800), |fb| {
+            (
+                (fb.width as i32).clamp(400, 3840),
+                (fb.height as i32).clamp(300, 2160),
+            )
+        });
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.detached = true;
+            s.fit_requested = None;
+        }
+        if let Some(m) = &mut self.win {
+            m.ui.session_focus = false;
+            if let Some(t) = m.ui.tab_mut(id) {
+                t.detached = true;
+            }
+        }
+        self.pending_spans.push(PendingSpan {
+            spec: crate::span::SpanSpec {
+                session: id,
+                rect: (0, 0, fw, fh),
+                fb: (0, 0),
+                first: true,
+                title,
+            },
+            detached: true,
+        });
+        self.dirty();
+    }
+
+    /// Opens one monitor or detached window of a session.
+    fn open_span(&mut self, el: &ActiveEventLoop, pending: PendingSpan) {
+        let spec = pending.spec;
+        let id = spec.session;
         let (x, y, w, h) = spec.rect;
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(format!("{} - Remora", spec.title))
-            .with_decorations(false)
-            .with_position(winit::dpi::PhysicalPosition::new(x, y))
             .with_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32))
             .with_window_icon(crate::icon::window_icon(64));
-        let made = el
-            .create_window(attrs)
-            .map_err(|e| e.to_string())
-            .and_then(|win| crate::span::SpanWin::new(Rc::new(win), spec));
+        let made = if pending.detached {
+            attrs = attrs.with_decorations(true).with_resizable(true);
+            el.create_window(attrs)
+                .map_err(|e| e.to_string())
+                .and_then(|win| crate::span::SpanWin::new_detached(Rc::new(win), spec))
+        } else {
+            attrs = attrs
+                .with_decorations(false)
+                .with_position(winit::dpi::PhysicalPosition::new(x, y));
+            el.create_window(attrs)
+                .map_err(|e| e.to_string())
+                .and_then(|win| crate::span::SpanWin::new(Rc::new(win), spec))
+        };
         match made {
             Ok(sw) => {
                 sw.window.request_redraw();
                 sw.window.focus_window();
                 self.spans.push(sw);
             }
-            Err(e) => self.message(format!("Cannot open the monitor window: {e}"), Tone::Danger),
+            Err(e) => {
+                if pending.detached {
+                    if let Some(s) = self.sessions.get_mut(&id) {
+                        s.detached = false;
+                    }
+                    if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                        t.detached = false;
+                    }
+                    self.dirty();
+                    self.message(format!("Cannot detach window: {e}"), Tone::Danger);
+                } else {
+                    self.message(format!("Cannot open the monitor window: {e}"), Tone::Danger);
+                }
+            }
         }
     }
 
-    /// Back from the monitors into the window's tab (the desktop then
-    /// follows the tab's size).
+    /// Back from monitor or detached windows into the window's tab.
     fn unspan(&mut self, id: u64) {
         self.spans.retain(|s| s.session != id);
+        self.pending_spans.retain(|p| p.spec.session != id);
         if self.span_focus == Some(id) {
             self.span_focus = None;
         }
+        let was_spanned = self.sessions.get(&id).is_some_and(|s| s.spanned)
+            || self
+                .win
+                .as_ref()
+                .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                .is_some_and(|t| t.spanned);
         if let Some(s) = self.sessions.get_mut(&id) {
             s.spanned = false;
+            s.detached = false;
             s.fit_requested = None;
         }
         if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
             t.spanned = false;
-            t.fit = true;
+            t.detached = false;
+            if was_spanned {
+                t.display_mode = DisplayMode::Resize;
+            }
         }
         if let Some(m) = &self.win {
             m.gfx.window.focus_window();
@@ -3379,7 +4286,7 @@ impl App {
         let Some(worker) = self.sessions.get(&id).and_then(|s| s.worker.as_ref()) else {
             return;
         };
-        let mut sh = worker.shared.lock().unwrap();
+        let mut sh = lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         let damage = std::mem::take(&mut sh.damage);
         let full = std::mem::take(&mut sh.full);
@@ -3428,17 +4335,39 @@ impl App {
         match event {
             WindowEvent::CloseRequested => self.unspan(id),
             WindowEvent::Resized(sz) => {
+                let detached = self.spans[i].detached;
                 self.spans[i].resized(sz.width, sz.height);
+                if detached {
+                    let resize = self
+                        .win
+                        .as_ref()
+                        .and_then(|w| w.ui.tabs.iter().find(|t| t.id == id))
+                        .is_some_and(|t| t.display_mode == DisplayMode::Resize);
+                    if resize
+                        && sz.width >= 200
+                        && sz.height >= 200
+                        && let Some(s) = self.sessions.get_mut(&id)
+                    {
+                        let want = (sz.width.min(8192) & !1, sz.height.min(8192));
+                        if s.fit_requested != Some(want)
+                            && s.controls.request_resize(want.0, want.1)
+                        {
+                            s.fit_requested = Some(want);
+                        }
+                    }
+                }
                 self.spans[i].window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged {
                 mut inner_size_writer,
                 ..
             } => {
-                // The window keeps its monitor's size in physical pixels.
-                let (w, h) = self.spans[i].size;
-                let _ = inner_size_writer
-                    .request_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32));
+                if !self.spans[i].detached {
+                    // The window keeps its monitor's size in physical pixels.
+                    let (w, h) = self.spans[i].size;
+                    let _ = inner_size_writer
+                        .request_inner_size(winit::dpi::PhysicalSize::new(w as u32, h as u32));
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.spans[i].needs_full = true;
@@ -3608,5 +4537,282 @@ fn account(domain: &str, user: &str) -> String {
         u.to_string()
     } else {
         format!("{d}\\{u}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_recovered_reads_and_updates_unpoisoned_mutex() {
+        let m = std::sync::Mutex::new(10u32);
+        *lock_recovered(&m) = 42;
+        assert_eq!(*lock_recovered(&m), 42);
+    }
+
+    #[test]
+    fn lock_recovered_recovers_poisoned_mutex_after_worker_panic() {
+        let shared = Arc::new(std::sync::Mutex::new(1u32));
+        let worker = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let mut guard = lock_recovered(&worker);
+            *guard = 77;
+            panic!("simulated session worker panic");
+        });
+        assert!(handle.join().is_err());
+        assert!(shared.is_poisoned());
+
+        {
+            let mut guard = lock_recovered(&shared);
+            assert_eq!(*guard, 77);
+            *guard = 88;
+        }
+        assert_eq!(*lock_recovered(&shared), 88);
+    }
+
+    #[test]
+    fn account_combines_domain_and_plain_user() {
+        assert_eq!(account("CORP", "alice"), r"CORP\alice");
+        assert_eq!(account("CORP", r"OTHER\alice"), r"OTHER\alice");
+        assert_eq!(account("CORP", "alice@corp.local"), "alice@corp.local");
+        assert_eq!(account("", "alice"), "alice");
+        assert_eq!(account("CORP", "  "), "");
+    }
+
+    #[test]
+    fn blit_session_handles_resize_smart_size_and_actual_modes() {
+        let mut fb = rdp::Framebuffer::new(40, 20);
+        for y in 0..20 {
+            for x in 0..40 {
+                fb.pixels[y * 40 + x] = ((x as u32 * 5) << 16) | ((y as u32 * 10) << 8) | 0x40;
+            }
+        }
+        let area = Rect::new(10, 10, 80, 60);
+        let colors = ScrollbarColors {
+            track: 0x151920,
+            thumb: 0x343c48,
+            thumb_hover: 0x454f5e,
+            thumb_active: 0x2ec4b6,
+            border: 0x1e232b,
+        };
+
+        // 1. Resize mode blits 1:1 and clears scroll offset
+        let mut frame = vec![0x010203u32; 120 * 100];
+        let mut scroll = ScrollState { x: 15, y: 8 };
+        let written = blit_session(
+            &fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Resize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(Rect::new(10, 10, 40, 20)));
+        assert_eq!(scroll, ScrollState::default());
+        assert_eq!(frame[10 * 120 + 10], fb.pixels[0]);
+
+        // 2. SmartSize fills letterbox bars and scales to fit 80x40 centered vertically
+        let mut frame = vec![0x111111u32; 120 * 100];
+        let written = blit_session(
+            &fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::SmartSize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(frame[10 * 120 + 10], 0x0a0c10, "top letterbox bar");
+        assert_eq!(frame[69 * 120 + 10], 0x0a0c10, "bottom letterbox bar");
+
+        // 3. Actual mode on oversized desktop clamps scroll and paints scrollbars
+        let big = rdp::Framebuffer::new(200, 120);
+        let mut frame = vec![0u32; 120 * 100];
+        let mut scroll = ScrollState { x: 9999, y: 9999 };
+        let written = blit_session(
+            &big,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Actual,
+            &mut scroll,
+            12,
+            Some(ScrollbarHit::VThumb),
+            Some(ScrollAxis::Horizontal),
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(scroll, ScrollState { x: 132, y: 72 });
+        assert_eq!(frame[69 * 120 + 89], colors.track);
+    }
+
+    #[test]
+    fn certificate_check_handles_ca_trust_fallback_and_store_errors() {
+        let cert = rdp::ServerCertificate {
+            host: "pc.example".into(),
+            port: 3389,
+            der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
+            sha256: [0xAB; 32],
+        };
+        let fp = crate::known_hosts::hex(&cert.sha256);
+
+        // 1. verify_os_ca enabled and OS CA trusts: silent trust without TOFU or prompt.
+        let mut checked_known = false;
+        let mut prompted = false;
+        let mut remembered = false;
+        let mut notices = Vec::new();
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            true,
+            |_, _| Ok(()),
+            |_, _, _| {
+                checked_known = true;
+                crate::known_hosts::Lookup::New
+            },
+            |_| {
+                prompted = true;
+                false
+            },
+            |_, _, _| {
+                remembered = true;
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(!checked_known && !prompted && !remembered && notices.is_empty());
+
+        // 2. verify_os_ca enabled and OS CA fails: falls back to known_hosts TOFU.
+        let mut prompt_seen = None;
+        let mut saved = None;
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            true,
+            |_, _| Err("not trusted by root store".into()),
+            |_, _, _| crate::known_hosts::Lookup::Changed("00".repeat(32)),
+            |p| {
+                prompt_seen = Some(p);
+                true
+            },
+            |h, port, f| {
+                saved = Some((h.to_string(), port, f.to_string()));
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(prompt_seen.as_ref().is_some_and(|p| p.changed && !p.ssh));
+        assert_eq!(saved, Some(("pc.example".into(), 3389, fp.clone())));
+        assert!(notices.is_empty());
+
+        // 3. StoreError fails closed immediately without prompting or remembering.
+        let mut prompted = false;
+        let mut remembered = false;
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            false,
+            |_, _| unreachable!("OS CA disabled"),
+            |_, _, _| crate::known_hosts::Lookup::StoreError("corrupted json".into()),
+            |_| {
+                prompted = true;
+                true
+            },
+            |_, _, _| {
+                remembered = true;
+                Ok(())
+            },
+            |m, t| notices.push((m, t)),
+        );
+        assert!(!ok);
+        assert!(!prompted && !remembered);
+        assert!(
+            notices
+                .iter()
+                .any(|(m, t)| *t == Tone::Danger && m.contains("known_hosts.json"))
+        );
+
+        // 4. remember() failure on user trust surfaces a warning but keeps session trusted.
+        notices.clear();
+        let ok = evaluate_certificate_check(
+            &cert,
+            &fp,
+            false,
+            |_, _| Ok(()),
+            |_, _, _| crate::known_hosts::Lookup::New,
+            |p| !p.changed,
+            |_, _, _| Err("disk full".into()),
+            |m, t| notices.push((m, t)),
+        );
+        assert!(ok);
+        assert!(
+            notices
+                .iter()
+                .any(|(m, t)| *t == Tone::Warning && m.contains("disk full"))
+        );
+    }
+
+    #[test]
+    fn recording_path_respects_custom_dir_and_sanitizes_name() {
+        let custom = recording_path("Prod: App/01", Some(r"E:\Captures\Remora"));
+        assert_eq!(
+            custom.parent(),
+            Some(std::path::Path::new(r"E:\Captures\Remora"))
+        );
+        let name = custom.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(name.starts_with("Prod_ App_01 "));
+        assert!(name.ends_with(".mp4"));
+
+        let default = recording_path("   ", None);
+        assert_eq!(
+            default.parent(),
+            Some(crate::settings::default_recording_dir().as_path())
+        );
+        let def_name = default.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(def_name.starts_with("session "));
+    }
+
+    #[test]
+    fn importable_file_extensions_match_supported_imports() {
+        use std::path::Path;
+        for ok in [
+            "corp.rdp",
+            "CORP.RDP",
+            "remora.rdpbackup",
+            "legacy.bin",
+            "confCons.xml",
+            "team.RDG",
+            "work.mxtsessions",
+            "home.mobaconf",
+            "MobaXterm.ini",
+        ] {
+            assert!(helpers::is_importable_file(Path::new(ok)), "expected {ok}");
+        }
+        for bad in ["notes.txt", "shot.png", "setup.exe", "README", "folder/"] {
+            assert!(
+                !helpers::is_importable_file(Path::new(bad)),
+                "unexpected {bad}"
+            );
+        }
     }
 }

@@ -15,10 +15,10 @@ each session in its own tab. Website: [remora.renner.dev](https://remora.renner.
 
 ![Remora with a session open: the connections sidebar, the remote desktop in a tab and the floating session toolbar (sample data)](docs/images/session.webp)
 
-> **Status: beta ([0.1.0-beta.1](https://github.com/rennerdo30/rdp-rs/releases)).**
-> It connects to Windows with NLA and is usable day to day through the bitmap
-> path and the graphics pipeline (GFX, H.264, the default). Expect rough edges
-> and please report them.
+> **Status: stable ([v1.0.1](https://github.com/rennerdo30/rdp-rs/releases)).**
+> Connects to Windows with NLA for everyday use through the graphics pipeline
+> (GFX, H.264, the default) and classic bitmap codecs. Please report any
+> server quirks or bugs you run into.
 
 ## What Remora does
 
@@ -30,10 +30,11 @@ each session in its own tab. Website: [remora.renner.dev](https://remora.renner.
 | **Connecting** shows each step; a failure says why, where it stopped and what to try. | **Sharing** (clipboard with files, folders, printers, smart cards, sound, microphone) is off until you switch it on, live. |
 
 Also: any subset of your monitors with one window each, RemoteApp programs in
-their own windows, H.264 (AVC420 and AVC444, experimental), automatic
-keyboard layout handling, Kerberos single sign-on, an encrypted password vault,
-trust-on-first-use certificates, dark and light themes, and recording to MP4.
-No account and no telemetry.
+their own windows, Smart Sizing (scale to fit and 1:1 scrollbars), H.264
+(AVC420 and AVC444), keyboard layout handling, Kerberos single sign-on, an
+encrypted password vault, trust-on-first-use certificates, SSH connections and
+jump hosts, an optional server helper, dark and light themes, and MP4 recording
+with optional audio. No account and no telemetry.
 
 **Documentation:** [Getting started](docs/GETTING-STARTED.md) ·
 [User guide](docs/USER-GUIDE.md) · [Keyboard shortcuts](docs/SHORTCUTS.md) ·
@@ -50,7 +51,7 @@ Of the 38 features a full RDP client offers (below), 33 are done and 3 partly (9
 | Area | Feature | | Spec |
 |---|---|---|---|
 | Connection and security | Connection sequence (X.224, MCS, GCC, capabilities, finalization) | ✅ | MS-RDPBCGR |
-|  | TLS and NLA (CredSSP with NTLMv2) | ✅ | MS-CSSP, MS-NLMP |
+|  | TLS and NLA (CredSSP with NTLMv2) | ✅ | MS-CSSP, MS-NLMP (with RFC 5929 channel bindings) |
 |  | Kerberos authentication | ✅ | MS-KILE via Windows SSPI Negotiate; single sign-on |
 |  | Legacy RDP security (RC4, no TLS) | ✅ | MS-RDPBCGR 5.3: opt-in per connection; 40/56/128-bit RC4, salted MAC, key updates; FIPS level (Triple DES, HMAC-SHA-1) |
 |  | Licensing | ✅ | MS-RDPELE: 'valid client', new and upgraded licenses with platform challenge; licenses kept in `%LOCALAPPDATA%\rdp-rs\licenses` |
@@ -69,12 +70,12 @@ Of the 38 features a full RDP client offers (below), 33 are done and 3 partly (9
 |  | H.264 AVC444 | ✅ | MS-RDPEGFX 2.2.4.5, 2.2.4.6 (AVC444v2) |
 |  | RemoteFX surface bits (RDP 7) | ✅ | MS-RDPRFX, MS-RDPNSC: Set/Stream Surface Bits with RemoteFX and NSCodec, frame acknowledgement |
 |  | Pointer shapes | ✅ | MS-RDPBCGR 2.2.9.1.1.4 |
-|  | Display Control (resize, scaling) | ✅ | MS-RDPEDISP |
+|  | Display Control (resize, scaling) | ✅ | MS-RDPEDISP; plus client-side Smart Sizing (scale to fit) and 1:1 scrollbars |
 |  | Multiple monitors | ✅ | MS-RDPBCGR 2.2.1.3.6: any chosen monitors, one window each |
 | Input | Keyboard and mouse (fast-path) | ✅ | MS-RDPBCGR 2.2.8.1.2 |
 |  | Unicode keyboard input | ✅ | touch keyboard, emoji panel, injected text |
 |  | Touch and pen | ✅ | MS-RDPEI: multi-touch and pen (pressure, tilt) from the session windows |
-| Device redirection | Clipboard: text and files | ✅ | MS-RDPECLIP |
+| Device redirection | Clipboard: text, images, files and folders | ✅ | MS-RDPECLIP |
 |  | Drives | ✅ | MS-RDPEFS |
 |  | Printers (Easy Print) | ✅ | MS-RDPEPC |
 |  | Smart cards | ✅ | MS-RDPESC |
@@ -82,8 +83,8 @@ Of the 38 features a full RDP client offers (below), 33 are done and 3 partly (9
 |  | USB devices | — | MS-RDPEUSB |
 |  | Cameras | ✅ | MS-RDPECAM: Media Foundation capture; opt-in per connection |
 |  | Plug and play devices | — | MS-RDPEPNP |
-| Audio and video | Audio playback | ✅ | MS-RDPEA: PCM, ADPCM, AAC, MP3 |
-|  | Microphone | ✅ | MS-RDPEAI |
+| Audio and video | Audio playback | ✅ | MS-RDPEA: PCM, ADPCM, AAC, MP3 (WASAPI) |
+|  | Microphone | ✅ | MS-RDPEAI (WASAPI) |
 |  | Video redirection | ◐ | MS-RDPEVOR with MS-RDPEGT: opt-in; no MS-RDPEV (TSMF) |
 | Remote apps and collaboration | RemoteApp (seamless windows) | ✅ | MS-RDPERP: apps per connection, one window each, taskbar |
 |  | Multiparty and shadowing | ✅ | MS-TSTS RpcShadow2, MS-RA, MS-RDPEMC, MS-RDPEPS: the Sessions dialog and `--shadow`, invitation files, control requests |
@@ -97,19 +98,19 @@ Windows: download the setup or the portable zip from
 [docs/INSTALL.md](docs/INSTALL.md). Releases are prepared as described in
 [docs/RELEASING.md](docs/RELEASING.md).
 
-With Rust: `cargo install remora-client --version 0.1.0-beta.11 --locked` builds Remora from
+With Rust: `cargo install remora-client --locked` builds Remora from
 [crates.io](https://crates.io/crates/remora-client) and installs `remora`. The protocol
 library is [`rdp-proto`](https://crates.io/crates/rdp-proto) (`use rdp::...`).
 
 ## Features
 
-- **Connection:** X.224 negotiation (TLS, NLA, NLA with early user authorization), TLS upgrade, CredSSP v6 with NTLMv2 (MIC, key exchange, sealing, public key binding), MCS/GCC, licensing ("valid client"), capability exchange, finalization, reactivation.
-- **Display:** fast-path and slow-path bitmap updates; planar (32 bpp) and interleaved RLE (15/16/24 bpp) codecs; live resize to the window via Display Control over dynamic virtual channels.
-- **Input:** fast-path keyboard (scancodes) and mouse (buttons, wheel); Ctrl+Alt+Del button.
-- **Sharing, switchable live without reconnecting:** clipboard (Unicode text, both ways), shared folders (drive redirection, confined to the shared folder), printers (Easy Print / XPS, no drivers on the server), smart cards (MS-RDPESC, forwarded to the local WinSCard), sound (MS-RDPEA, PCM).
+- **Connection:** X.224 negotiation (TLS, NLA, NLA with early user authorization), TLS upgrade, CredSSP v6 with NTLMv2 (RFC 5929 channel bindings, MIC, key exchange, sealing, public key binding) or Kerberos via Windows SSPI, MCS/GCC, licensing (MS-RDPELE), capability exchange, finalization, reactivation, session broker redirection, RD Gateway (HTTP/WebSocket and RPC over HTTP), opt-in reliable UDP transport, opt-in legacy RDP security (RC4/FIPS), and auto-reconnect with heartbeat.
+- **Display:** graphics pipeline (MS-RDPEGFX: ZGFX, ClearCodec, Progressive, H.264 AVC420/AVC444, the default); fast-path and slow-path bitmap updates (planar 32 bpp and interleaved RLE 15/16/24 bpp), drawing orders, persistent bitmap cache, live resize (MS-RDPEDISP), Smart Sizing (scale to fit and 1:1 scrollbars), multi-monitor, RemoteApp, and MP4 recording (with optional AAC audio).
+- **Input:** fast-path keyboard (scancodes, Remote/Automatic/Translate modes, Unicode text), mouse (buttons, wheel), multi-touch and pen (MS-RDPEI), configurable Windows key forwarding, and Ctrl+Alt+Del button.
+- **Sharing, switchable live without reconnecting:** clipboard (text, images, files and folders, both ways), shared folders (drive redirection, confined to the shared folder), printers (Easy Print / XPS, no drivers on the server), smart cards (MS-RDPESC, forwarded to the local WinSCard), serial/parallel ports (COM/LPT), cameras (MS-RDPECAM), sound playback (MS-RDPEA over WASAPI: PCM, ADPCM, AAC, MP3), microphone (MS-RDPEAI over WASAPI), and the optional server helper (`remora-agent`) for end-to-end encrypted file/folder transfer, link opening and server graphics tuning.
 - **Cursor:** the remote pointer shapes (32/24/16/8/1 bpp, large pointers) as native cursors.
-- **SSH:** SSH hosts sit in the connection manager next to RDP ones and open Windows' own OpenSSH client in a terminal (a Windows Terminal tab when installed). An RDP connection can go through an SSH jump host (a `direct-tcpip` tunnel, signed in with a key file or the OpenSSH agent).
-- **Client UI:** one window with a connections sidebar, a tab per session and a control panel per session. Saved connections live in `%APPDATA%\rdp-rs`; passwords are saved only in the encrypted vault, after you set a master password ([docs/SECURITY.md](docs/SECURITY.md)).
+- **SSH:** SSH hosts sit in the connection manager next to RDP ones and open Windows' own OpenSSH client in a terminal (a Windows Terminal tab when installed). An RDP connection can go through an SSH jump host (a `direct-tcpip` tunnel, signed in with a key file—including passphrase-protected keys—the OpenSSH agent or Pageant).
+- **Client UI:** one window with a collapsible connections sidebar, Home view with live thumbnails, `Ctrl+K` command palette, a tab per session and a floating or docked control panel per session. Saved connections live in `%APPDATA%\rdp-rs`; passwords are saved only in the encrypted vault, after you set a master password ([docs/SECURITY.md](docs/SECURITY.md)).
 
 ## Not yet
 
@@ -125,9 +126,12 @@ opens its channels but did not redirect a video in tests). The user guide and
 
 | Crate | What |
 |---|---|
-| [`crates/rdp`](crates/rdp) | Protocol library: connection sequence, session loop, codecs, virtual channels (`cliprdr`, `rdpdr`, `drdynvc`, Display Control). No UI. |
-| [`crates/remora`](crates/remora) | Remora, the Windows client: connection manager and session tabs, headless PNG screenshot. |
+| [`crates/rdp`](crates/rdp) | Protocol library (`rdp-proto`): connection sequence, session loop, codecs, graphics pipeline, gateway, virtual channels (`cliprdr`, `rdpdr`, `drdynvc`, Display Control, audio, camera, RemoteApp, shadowing) and server module. No UI. |
+| [`crates/remora`](crates/remora) | Remora (`remora-client`), the Windows client: connection manager, session tabs, Smart Sizing, MP4 recording, SSH jump tunnel, headless PNG screenshot. |
+| [`crates/remora-link`](crates/remora-link) | End-to-end encrypted helper protocol (Noise XX + ChaCha20-Poly1305) shared by Remora and `remora-agent`. |
+| [`crates/remora-agent`](crates/remora-agent) | Optional per-user server helper for Windows hosts: encrypted file/folder transfer, link opening, session status and graphics tuning. |
 | [`crates/remora-update`](crates/remora-update) | Remora's update checks: GitHub release discovery, version order, checksums, bounded HTTPS downloads. |
+| [`crates/remora-host`](crates/remora-host) | Experimental RDP server preview (`remora-host`), not included in release packages. |
 
 ## Build and run
 

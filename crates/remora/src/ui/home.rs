@@ -491,6 +491,7 @@ struct LiveCard {
     host: String,
     connecting: bool,
     spanned: bool,
+    detached: bool,
     /// RemoteApp: its window count and the titles of the first ones.
     apps: Option<(usize, Vec<String>)>,
 }
@@ -1035,7 +1036,7 @@ impl Ui {
             }
             // Ctrl+S would save the hidden editor form.
             Key::Save => Ok(None),
-            Key::Char(_) | Key::Paste(_) | Key::Backspace | Key::Delete if quick => {
+            Key::Char(_) | Key::Paste(_) | Key::Cut | Key::Backspace | Key::Delete if quick => {
                 self.home.pick = 0;
                 Err(k)
             }
@@ -1660,6 +1661,7 @@ impl Ui {
                 host: t.redirected_to.clone().unwrap_or_else(|| t.host.clone()),
                 connecting: t.state == TabState::Connecting,
                 spanned: t.spanned,
+                detached: t.detached,
                 apps: t.remote_app.as_ref().map(|v| {
                     (
                         v.windows.len(),
@@ -1755,22 +1757,21 @@ impl Ui {
                             ph,
                         );
                         k.cv.draw_rgba_scaled(pr, t.w, t.h, &t.rgba);
-                        if card.spanned {
+                        if card.spanned || card.detached {
                             let band =
                                 Rect::new(thumb.x, thumb.bottom() - p(30.0), thumb.w, p(30.0));
                             k.cv.fill_alpha(band, 0x000000, 150);
-                            k.icon(
-                                Icon::Monitors,
-                                band.x + p(10.0),
-                                band.y + p(8.0),
-                                14.0,
-                                0xffffff,
-                            );
+                            let (icon, label) = if card.spanned {
+                                (Icon::Monitors, "Shown on its monitors")
+                            } else {
+                                (Icon::Window, "Shown in a separate window")
+                            };
+                            k.icon(icon, band.x + p(10.0), band.y + p(8.0), 14.0, 0xffffff);
                             k.text_in(
                                 Font::Regular,
                                 size::SMALL,
                                 Rect::new(band.x + p(30.0), band.y, band.w - p(40.0), band.h),
-                                "Shown on its monitors",
+                                label,
                                 0xffffff,
                             );
                         }
@@ -1780,6 +1781,8 @@ impl Ui {
                         k.cv.fill_round(thumb, 8.0 * s, c.surface_hover);
                         let (icon, text) = if card.connecting {
                             (Icon::Refresh, "Connecting…")
+                        } else if card.detached {
+                            (Icon::Window, "Shown in a separate window")
                         } else {
                             (Icon::Monitor, "Picture shows here")
                         };

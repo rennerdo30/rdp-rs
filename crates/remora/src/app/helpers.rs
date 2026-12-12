@@ -440,7 +440,7 @@ impl App {
     }
 
     /// Files dropped on the window (folders too): sent when the active session's helper
-    /// takes them, otherwise nothing (the drop target said why).
+    /// takes them, otherwise imports supported connection files.
     pub(super) fn dropped_file(&mut self, path: PathBuf) {
         let target = self.win.as_mut().and_then(|m| {
             m.ui.dropping = 0;
@@ -452,6 +452,20 @@ impl App {
         });
         match target {
             Some(id) => self.send_files(id, vec![path]),
+            None if is_importable_file(&path) => {
+                if self.win.as_ref().is_some_and(|m| m.ui.store_is_locked()) {
+                    self.message(
+                        "Unlock the vault before importing a connection file.",
+                        Tone::Warning,
+                    );
+                } else {
+                    if let Some(m) = self.win.as_mut() {
+                        m.ui.open_import_settings();
+                    }
+                    self.handle_action(Action::ImportPath(path));
+                }
+                self.dirty();
+            }
             None => self.dirty(),
         }
     }
@@ -709,4 +723,15 @@ impl crate::latency::Link for AppLink<'_> {
             f(&mut g.latency);
         }
     }
+}
+
+/// True when `path` has a connection or backup extension supported by Settings import.
+pub(super) fn is_importable_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rdp" | "rdpbackup" | "bin" | "xml" | "rdg" | "mxtsessions" | "mobaconf" | "ini"
+    )
 }

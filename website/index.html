@@ -43,7 +43,7 @@
   <main id="main">
     <section class="hero" id="top" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="kicker"><span class="pill">Beta</span> Free and open source, for Windows</p>
+        <p class="kicker"><span class="pill">1.0</span> Free and open source, for Windows</p>
         <h1 id="hero-title">Every remote PC. <em>One calm window.</em></h1>
         <p class="lede">Remora is a Remote Desktop client written from scratch in Rust. Your connections sit in one window, each session in its own tab, and whatever you need is one search away.</p>
         <div class="cta">
@@ -166,7 +166,7 @@
           <p class="eyebrow"><span class="dot dot-orange"></span>Picture and keyboard</p>
           <h2 id="quality-title">Sharp on a LAN, light on a slow link</h2>
           <p>Pick a speed preset, or let the server measure the link. The graphics pipeline with H.264, including AVC444 for crisp text, is the default; classic bitmap updates are there for servers where it misbehaves.</p>
-          <p>Remora sends what you type as the characters your keyboard makes, so they come out right even when the remote session uses another layout. Windows keys such as <kbd>Win</kbd>+<kbd>R</kbd> and <kbd>Alt</kbd>+<kbd>Tab</kbd> go to the session while it has the keyboard, only in full screen, or never, as you choose.</p>
+          <p>Keys go straight to the session by default so every program reads them, or switch to Automatic or Translate when the remote session uses another keyboard layout. Windows keys such as <kbd>Win</kbd>+<kbd>R</kbd> and <kbd>Alt</kbd>+<kbd>Tab</kbd> go to the session while it has the keyboard, only in full screen, or stay on this PC, as you choose.</p>
         </div>
       </div>
     </section>
@@ -255,7 +255,7 @@
     <section class="band download" id="download" aria-labelledby="download-title">
       <div class="band-head">
         <h2 id="download-title">Get Remora</h2>
-        <p class="intro">Remora is in beta. It connects to Windows with NLA and works for everyday use, and not every kind of server has been tried yet. Expect rough edges, and please <a href="https://github.com/rennerdo30/rdp-rs/issues">report them</a>. <span data-release="found" hidden>The newest release is <strong data-release="version"></strong>, from <span data-release="date"></span>.</span></p>
+        <p class="intro">Remora connects to Windows with NLA for everyday use. If you run into a server quirk or a bug, please <a href="https://github.com/rennerdo30/rdp-rs/issues">report it</a>. <span data-release="found" hidden>The newest release is <strong data-release="version"></strong>, from <span data-release="date"></span>.</span></p>
       </div>
       <div class="dl-grid">
         <div class="dl">
@@ -271,7 +271,7 @@
         <div class="dl">
           <h3>With Cargo</h3>
           <p>For Rust developers: builds Remora from <a href="https://crates.io/crates/remora-client">crates.io</a> with Rust 1.100 or newer. Like the zip, it does not check for updates.</p>
-          <p class="cmd"><code><span>cargo install remora-client</span> <span>--version 0.1.0-beta.11</span> <span>--locked</span></code></p>
+          <p class="cmd"><code><span>cargo install remora-client</span> <span>--locked</span></code></p>
         </div>
       </div>
       <p class="fine">For 64-bit Windows. The setup is not code-signed yet, so Windows may warn on the first run: choose <em>More info</em>, then <em>Run anyway</em>. Every file is listed with its SHA-256 in <a href="https://github.com/rennerdo30/rdp-rs/releases" data-release="sums">SHA256SUMS.txt</a>; the <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/INSTALL.md">install guide</a> shows how to check it. New here? Start with <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/GETTING-STARTED.md">Getting started</a>.</p>

@@ -201,6 +201,49 @@ fn config_defaults_to_a_fresh_logon() {
     assert_eq!(cfg.compression, Compression::Off);
 }
 
+#[test]
+fn config_debug_redacts_passwords() {
+    let mut cfg = Config::new("rdp.example", "alice", "super-secret-rdp");
+    cfg.gateway = Some(crate::GatewayConfig::new(
+        "gw.example",
+        "alice",
+        "super-secret-gw",
+    ));
+    cfg.assistance = Some(crate::AssistanceLogon {
+        auth_id: "id".into(),
+        password: Some("super-secret-ra".into()),
+        preconnection_id: None,
+        key_hash: None,
+        key_hash2: None,
+    });
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("rdp.example") && dbg.contains("alice"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-rdp"), "{dbg}");
+    assert!(!dbg.contains("super-secret-gw"), "{dbg}");
+    assert!(!dbg.contains("super-secret-ra"), "{dbg}");
+}
+
+#[test]
+fn config_zeroize_clears_passwords() {
+    let mut cfg = Config::new("rdp.example", "alice", "super-secret-rdp");
+    cfg.assistance = Some(crate::AssistanceLogon {
+        auth_id: "id".into(),
+        password: Some("super-secret-ra".into()),
+        preconnection_id: None,
+        key_hash: None,
+        key_hash2: None,
+    });
+    cfg.zeroize_secrets();
+    assert!(cfg.password.is_empty());
+    assert!(
+        cfg.assistance
+            .as_ref()
+            .and_then(|a| a.password.as_ref())
+            .is_none_or(String::is_empty)
+    );
+}
+
 /// A slow-path Set Error Info PDU whose payload is bulk-compressed
 /// (TS_SHAREDATAHEADER compressedType = PACKET_COMPRESSED | 64K).
 #[test]
@@ -1252,4 +1295,72 @@ fn a_connector_and_a_gateway_are_refused_together() {
         .unwrap();
     assert!(e.to_string().contains("cannot be combined"), "{e}");
     assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn open_honors_expired_deadline() {
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = Config::new("127.0.0.1", "u", "p");
+    cfg.port = live.local_addr().unwrap().port();
+    let res = open(&cfg, Instant::now() - Duration::from_millis(1));
+    assert!(matches!(res, Err(Error::Timeout)));
+}
+
+#[test]
+fn config_enterprise_defaults_and_debug_with_separate_gateway_creds() {
+    let mut cfg = Config::new("rdp.example", "target-alice", "super-secret-target-only");
+    assert!(!cfg.admin_console);
+    assert!(cfg.alternate_shell.is_none());
+    assert!(cfg.working_dir.is_none());
+
+    cfg.domain = "TARGETDOM".into();
+    cfg.admin_console = true;
+    cfg.alternate_shell = Some(r"C:\Windows\System32\cmd.exe".into());
+    cfg.working_dir = Some(r"C:\Admin".into());
+    let mut gw = crate::GatewayConfig::new("gw.example", "gw-alice", "super-secret-gw-only");
+    gw.domain = "GWDOM".into();
+    cfg.gateway = Some(gw);
+
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("admin_console: true"), "{dbg}");
+    assert!(dbg.contains("cmd.exe"), "{dbg}");
+    assert!(dbg.contains(r"C:\\Admin"), "{dbg}");
+    assert!(
+        dbg.contains("target-alice") && dbg.contains("TARGETDOM"),
+        "{dbg}"
+    );
+    assert!(dbg.contains("gw-alice") && dbg.contains("GWDOM"), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+    assert!(!dbg.contains("super-secret-target-only"), "{dbg}");
+    assert!(!dbg.contains("super-secret-gw-only"), "{dbg}");
+
+    cfg.zeroize_secrets();
+    assert!(cfg.password.is_empty());
+    assert!(cfg.gateway.as_ref().unwrap().password.is_empty());
+}
+
+#[test]
+fn admin_console_bypasses_redirection_targets_creds_and_follow() {
+    let (c, _listener, asked) = loopback_connector(&["a.lan"]);
+    let mut cfg = Config::new("server.lan", "admin", "pw");
+    cfg.domain = "CORP".into();
+    cfg.admin_console = true;
+    cfg.connector = Some(c);
+    cfg.redirection = Some(Redirection {
+        target_net_addresses: vec!["a.lan".into(), "b.lan".into()],
+        username: Some("redir-user".into()),
+        domain: Some("REDIR".into()),
+        ..Redirection::default()
+    });
+
+    assert_eq!(split_user(&cfg), ("admin".into(), "CORP".into()));
+
+    let (_, _, host) = open(&cfg, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(host, "server.lan");
+    assert_eq!(*asked.lock().unwrap(), ["server.lan:3389"]);
+
+    let (mut client, _server) = session();
+    let mut out = PollOutcome::default();
+    client.handle_share(&redirection_pdu(0), &mut out).unwrap();
+    assert!(client.follow_redirection(&cfg).is_none());
 }

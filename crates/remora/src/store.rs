@@ -13,7 +13,9 @@ use zeroize::Zeroize;
 
 use crate::vault::{self, VaultKey};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub use crate::scale::DisplayMode;
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
     pub name: String,
     pub host: String,
@@ -40,6 +42,25 @@ pub struct Connection {
     /// and RPC over HTTP when the gateway lacks it. Part of Credentials.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gateway_rpc: bool,
+    /// Separate RD Gateway user name (`user`, `DOMAIN\user` or `user@domain`);
+    /// empty: use the connection's own credentials. Part of Credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_user: String,
+    /// Separate RD Gateway password; only ever written into the encrypted vault.
+    /// Part of Credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_password: Option<String>,
+    /// Connect to the server's administrative/console session (`/admin`).
+    /// Per connection, never inherited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_console: bool,
+    /// Initial alternate shell program instead of the default desktop shell.
+    /// Per connection, never inherited.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alternate_shell: String,
+    /// Working directory for `alternate_shell`. Per connection, never inherited.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub working_dir: String,
     /// Sign in with Windows (Kerberos, NTLM fallback) instead of Remora's own
     /// NTLM. Part of Credentials.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -80,6 +101,114 @@ pub struct Connection {
     pub last_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_duration: Option<u64>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            host,
+            port,
+            user,
+            width,
+            height,
+            options,
+            password,
+            group,
+            gateway,
+            gateway_rpc,
+            gateway_user,
+            gateway_password,
+            admin_console,
+            alternate_shell,
+            working_dir,
+            kerberos,
+            legacy_security,
+            inherit,
+            opens,
+            apps,
+            protocol,
+            jump,
+            ssh_key,
+            pinned,
+            last_used,
+            last_duration,
+        } = self;
+        f.debug_struct("Connection")
+            .field("name", name)
+            .field("host", host)
+            .field("port", port)
+            .field("user", user)
+            .field("width", width)
+            .field("height", height)
+            .field("options", options)
+            .field("password", &password.as_ref().map(|_| "<redacted>"))
+            .field("group", group)
+            .field("gateway", gateway)
+            .field("gateway_rpc", gateway_rpc)
+            .field("gateway_user", gateway_user)
+            .field(
+                "gateway_password",
+                &gateway_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_console", admin_console)
+            .field("alternate_shell", alternate_shell)
+            .field("working_dir", working_dir)
+            .field("kerberos", kerberos)
+            .field("legacy_security", legacy_security)
+            .field("inherit", inherit)
+            .field("opens", opens)
+            .field("apps", apps)
+            .field("protocol", protocol)
+            .field("jump", jump)
+            .field("ssh_key", ssh_key)
+            .field("pinned", pinned)
+            .field("last_used", last_used)
+            .field("last_duration", last_duration)
+            .finish()
+    }
+}
+
+impl Connection {
+    /// Returns a clone with a non-colliding copy name (`"<name> (copy)"`,
+    /// `"<name> (copy 2)"`, ...) and cleared usage history.
+    #[allow(
+        dead_code,
+        reason = "used by Wave 2.6 Duplicate connection UI (RDP-106)"
+    )]
+    pub fn duplicate(&self, existing_names: &[&str]) -> Connection {
+        let mut copy = self.clone();
+        let base = if self.name.trim().is_empty() {
+            if !self.host.trim().is_empty() {
+                self.host.trim()
+            } else {
+                "Connection"
+            }
+        } else {
+            self.name.trim()
+        };
+        let taken = |candidate: &str| {
+            existing_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(candidate))
+        };
+        let first = format!("{base} (copy)");
+        copy.name = if !taken(&first) {
+            first
+        } else {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base} (copy {n})");
+                if !taken(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        copy.last_used = None;
+        copy.last_duration = None;
+        copy
+    }
 }
 
 /// What kind of connection it is.
@@ -185,7 +314,7 @@ impl Inherit {
 }
 
 /// A group of connections ("Work/Servers"): settings its members can inherit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Group {
     /// Full path, segments separated by '/'.
@@ -199,6 +328,12 @@ pub struct Group {
     /// Reach the gateway over RPC over HTTP only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gateway_rpc: bool,
+    /// Separate RD Gateway user name; empty: use the group's own credentials.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gateway_user: String,
+    /// Separate RD Gateway password; only ever written into the encrypted vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_password: Option<String>,
     /// SSH jump host and key file, as in [`Connection`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jump: String,
@@ -216,6 +351,48 @@ pub struct Group {
     /// one picked from the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<u8>,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            user,
+            password,
+            gateway,
+            gateway_rpc,
+            gateway_user,
+            gateway_password,
+            jump,
+            ssh_key,
+            kerberos,
+            width,
+            height,
+            options,
+            inherit,
+            color,
+        } = self;
+        f.debug_struct("Group")
+            .field("path", path)
+            .field("user", user)
+            .field("password", &password.as_ref().map(|_| "<redacted>"))
+            .field("gateway", gateway)
+            .field("gateway_rpc", gateway_rpc)
+            .field("gateway_user", gateway_user)
+            .field(
+                "gateway_password",
+                &gateway_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("jump", jump)
+            .field("ssh_key", ssh_key)
+            .field("kerberos", kerberos)
+            .field("width", width)
+            .field("height", height)
+            .field("options", options)
+            .field("inherit", inherit)
+            .field("color", color)
+            .finish()
+    }
 }
 
 impl Group {
@@ -308,11 +485,12 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Connection>), String> {
 /// What a connection shares and how it scales, from the first moment of the
 /// session (sharing is switched on before logon, so shared folders and
 /// printers are already there when the desktop appears).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SessionOptions {
     /// Desktop scale in percent; None follows this PC's Windows scaling.
     pub scale: Option<u32>,
+    /// How the remote desktop fits inside the session tab (Resize, Scale to fit, Actual).
+    pub display_mode: DisplayMode,
     pub clipboard: bool,
     pub sound: bool,
     pub printers: bool,
@@ -354,6 +532,64 @@ pub struct SessionOptions {
     /// inheritance. Missing in older files: session info only.
     #[serde(skip_serializing_if = "HelperOptions::is_default")]
     pub helper: HelperOptions,
+}
+
+impl<'de> Deserialize<'de> for SessionOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct SessionOptionsDe {
+            scale: Option<u32>,
+            display_mode: Option<DisplayMode>,
+            fit_to_window: Option<bool>,
+            clipboard: bool,
+            sound: bool,
+            printers: bool,
+            smart_cards: bool,
+            drives: Vec<String>,
+            ports: Vec<String>,
+            speaker: Option<String>,
+            microphone: bool,
+            mic: Option<String>,
+            camera: bool,
+            cam: Option<String>,
+            quality: Quality,
+            win_keys: WinKeys,
+            keyboard: KeyboardMode,
+            server_layout: Option<u32>,
+            monitors: Vec<String>,
+            helper: HelperOptions,
+        }
+
+        let raw = SessionOptionsDe::deserialize(deserializer)?;
+        let display_mode = match (raw.display_mode, raw.fit_to_window) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) => DisplayMode::Resize,
+            (None, Some(false)) => DisplayMode::Actual,
+            (None, None) => DisplayMode::default(),
+        };
+        Ok(SessionOptions {
+            scale: raw.scale,
+            display_mode,
+            clipboard: raw.clipboard,
+            sound: raw.sound,
+            printers: raw.printers,
+            smart_cards: raw.smart_cards,
+            drives: raw.drives,
+            ports: raw.ports,
+            speaker: raw.speaker,
+            microphone: raw.microphone,
+            mic: raw.mic,
+            camera: raw.camera,
+            cam: raw.cam,
+            quality: raw.quality,
+            win_keys: raw.win_keys,
+            keyboard: raw.keyboard,
+            server_layout: raw.server_layout,
+            monitors: raw.monitors,
+            helper: raw.helper,
+        })
+    }
 }
 
 /// The server helper's switches for a connection (RDP-42/43/44). Session
@@ -648,6 +884,9 @@ fn wipe(connections: &mut Vec<Connection>) {
         if let Some(p) = c.password.as_mut() {
             p.zeroize();
         }
+        if let Some(p) = c.gateway_password.as_mut() {
+            p.zeroize();
+        }
     }
     connections.clear();
 }
@@ -673,9 +912,11 @@ impl Store {
         // A plain file never carries passwords; drop any that slipped in.
         for c in &mut connections {
             c.password = None;
+            c.gateway_password = None;
         }
         for g in &mut groups {
             g.password = None;
+            g.gateway_password = None;
         }
         Store {
             connections,
@@ -870,9 +1111,11 @@ impl Store {
         if !with_passwords {
             for c in &mut file.connections {
                 c.password = None;
+                c.gateway_password = None;
             }
             for g in &mut file.groups {
                 g.password = None;
+                g.gateway_password = None;
             }
         }
         let out = if with_passwords {
@@ -1048,6 +1291,8 @@ impl Store {
             out.password = g.password.clone();
             out.gateway = g.gateway.clone();
             out.gateway_rpc = g.gateway_rpc;
+            out.gateway_user = g.gateway_user.clone();
+            out.gateway_password = g.gateway_password.clone();
             out.jump = g.jump.clone();
             out.ssh_key = g.ssh_key.clone();
             out.kerberos = g.kerberos;
@@ -1056,6 +1301,7 @@ impl Store {
             out.width = g.width;
             out.height = g.height;
             out.options.scale = g.options.scale;
+            out.options.display_mode = g.options.display_mode;
             out.options.quality = g.options.quality;
             out.options.win_keys = g.options.win_keys;
             out.options.keyboard = g.options.keyboard;
@@ -1066,6 +1312,7 @@ impl Store {
             let own = out.options.clone();
             out.options = g.options.clone();
             out.options.scale = own.scale;
+            out.options.display_mode = own.display_mode;
             out.options.quality = own.quality;
             out.options.win_keys = own.win_keys;
             out.options.keyboard = own.keyboard;
@@ -1081,6 +1328,9 @@ impl Store {
 fn wipe_groups(groups: &mut Vec<Group>) {
     for g in groups.iter_mut() {
         if let Some(p) = g.password.as_mut() {
+            p.zeroize();
+        }
+        if let Some(p) = g.gateway_password.as_mut() {
             p.zeroize();
         }
     }
@@ -1932,6 +2182,377 @@ mod tests {
             s.merge(Vec::new(), vec![rdp, ssh]),
             0,
             "duplicates still skip"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_connection_and_group_passwords() {
+        let conn = Connection {
+            name: "prod".into(),
+            host: "rdp.example".into(),
+            user: "alice".into(),
+            password: Some("hunter2-secret-pw".into()),
+            ..Connection::default()
+        };
+        let conn_dbg = format!("{conn:?}");
+        assert!(!conn_dbg.contains("hunter2-secret-pw"), "{conn_dbg}");
+        assert!(conn_dbg.contains("<redacted>"), "{conn_dbg}");
+
+        let group = Group {
+            path: "Work/Prod".into(),
+            user: "alice".into(),
+            password: Some("group-secret-pw".into()),
+            ..Group::default()
+        };
+        let group_dbg = format!("{group:?}");
+        assert!(!group_dbg.contains("group-secret-pw"), "{group_dbg}");
+        assert!(group_dbg.contains("<redacted>"), "{group_dbg}");
+
+        let conn_none = Connection::default();
+        let conn_none_dbg = format!("{conn_none:?}");
+        assert!(!conn_none_dbg.contains("<redacted>"), "{conn_none_dbg}");
+        assert!(conn_none_dbg.contains("password: None"), "{conn_none_dbg}");
+
+        let group_none = Group::default();
+        let group_none_dbg = format!("{group_none:?}");
+        assert!(!group_none_dbg.contains("<redacted>"), "{group_none_dbg}");
+        assert!(
+            group_none_dbg.contains("password: None"),
+            "{group_none_dbg}"
+        );
+    }
+
+    #[test]
+    fn display_mode_round_trips_migrates_fit_to_window_and_inherits_with_display() {
+        // Legacy files without display_mode migrate fit_to_window -> Resize / Actual
+        let legacy_fit: SessionOptions = serde_json::from_str(r#"{"fit_to_window":true}"#).unwrap();
+        assert_eq!(legacy_fit.display_mode, DisplayMode::Resize);
+
+        let legacy_no_fit: SessionOptions =
+            serde_json::from_str(r#"{"fit_to_window":false}"#).unwrap();
+        assert_eq!(legacy_no_fit.display_mode, DisplayMode::Actual);
+
+        // Missing both defaults to Resize
+        let missing: SessionOptions = serde_json::from_str(r#"{"clipboard":true}"#).unwrap();
+        assert_eq!(missing.display_mode, DisplayMode::Resize);
+
+        // Explicit display_mode wins over fit_to_window
+        let explicit: SessionOptions =
+            serde_json::from_str(r#"{"fit_to_window":false,"display_mode":"smart_size"}"#).unwrap();
+        assert_eq!(explicit.display_mode, DisplayMode::SmartSize);
+
+        // Round-trip all three modes
+        for mode in DisplayMode::ALL {
+            let opts = SessionOptions {
+                display_mode: mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&opts).unwrap();
+            let back: SessionOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.display_mode, mode);
+        }
+
+        // Inherits with Display, not with Sharing
+        let g = Group {
+            path: "Work".into(),
+            options: SessionOptions {
+                display_mode: DisplayMode::SmartSize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let own = SessionOptions {
+            display_mode: DisplayMode::Actual,
+            ..Default::default()
+        };
+        let s = store_with(vec![g], vec![]);
+        let display_conn = Connection {
+            group: "Work".into(),
+            inherit: Inherit {
+                display: true,
+                ..Default::default()
+            },
+            options: own.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.resolve(&display_conn).options.display_mode,
+            DisplayMode::SmartSize
+        );
+        let sharing_conn = Connection {
+            group: "Work".into(),
+            inherit: Inherit {
+                sharing: true,
+                ..Default::default()
+            },
+            options: own,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.resolve(&sharing_conn).options.display_mode,
+            DisplayMode::Actual
+        );
+    }
+
+    #[test]
+    fn enterprise_fields_and_gateway_passwords_vault_plain_and_legacy_json() {
+        // Legacy JSON without enterprise/gateway credential fields loads with defaults.
+        let legacy_conn: Connection = serde_json::from_str(
+            r#"{"name":"legacy","host":"10.0.0.5","port":3389,"user":"u","width":0,"height":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_conn.gateway_user, "");
+        assert_eq!(legacy_conn.gateway_password, None);
+        assert!(!legacy_conn.admin_console);
+        assert_eq!(legacy_conn.alternate_shell, "");
+        assert_eq!(legacy_conn.working_dir, "");
+
+        let legacy_group: Group = serde_json::from_str(r#"{"path":"Corp"}"#).unwrap();
+        assert_eq!(legacy_group.gateway_user, "");
+        assert_eq!(legacy_group.gateway_password, None);
+
+        // Default structs omit the new fields from serialized JSON.
+        let plain_conn = serde_json::to_string(&Connection::default()).unwrap();
+        for key in [
+            "gateway_user",
+            "gateway_password",
+            "admin_console",
+            "alternate_shell",
+            "working_dir",
+        ] {
+            assert!(!plain_conn.contains(key), "{plain_conn}");
+        }
+        let plain_group = serde_json::to_string(&Group::default()).unwrap();
+        assert!(
+            !plain_group.contains("gateway_user") && !plain_group.contains("gateway_password"),
+            "{plain_group}"
+        );
+
+        // Plain connections.json strips both password and gateway_password on connections & groups.
+        let dir = temp_dir("gw-vault");
+        let plain = dir.join("connections.json");
+        let mut s = Store {
+            connections: vec![Connection {
+                name: "prod".into(),
+                host: "app.corp".into(),
+                port: 3389,
+                user: r"CORP\alice".into(),
+                password: Some("target-secret-1".into()),
+                gateway: "rdg.corp".into(),
+                gateway_user: r"GW\gw_alice".into(),
+                gateway_password: Some("gw-secret-conn".into()),
+                admin_console: true,
+                alternate_shell: "powershell.exe".into(),
+                working_dir: r"C:\Scripts".into(),
+                ..Default::default()
+            }],
+            groups: vec![Group {
+                path: "Corp".into(),
+                user: r"CORP\grp".into(),
+                password: Some("grp-target-secret".into()),
+                gateway: "gw.corp".into(),
+                gateway_user: r"GW\gw_grp".into(),
+                gateway_password: Some("gw-secret-group".into()),
+                ..Default::default()
+            }],
+            backend: Backend::Plain(plain.clone()),
+        };
+        s.save().unwrap();
+        let plain_text = std::fs::read_to_string(&plain).unwrap();
+        assert!(
+            !plain_text.contains("gw-secret-conn")
+                && !plain_text.contains("gw-secret-group")
+                && !plain_text.contains("gateway_password")
+                && !plain_text.contains("target-secret-1")
+                && !plain_text.contains("grp-target-secret"),
+            "{plain_text}"
+        );
+
+        // Vault encrypts and restores gateway_password on both Connection and Group.
+        let key = derive(
+            "master",
+            KdfParams {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+                salt: [5; 16],
+            },
+        )
+        .unwrap();
+        s.create_vault(key.clone()).unwrap();
+        let vault_bytes = std::fs::read(dir.join("vault.bin")).unwrap();
+        assert!(
+            !vault_bytes.windows(14).any(|w| w == b"gw-secret-conn")
+                && !vault_bytes.windows(15).any(|w| w == b"gw-secret-group"),
+            "gateway_password must be encrypted inside vault.bin"
+        );
+        s.lock();
+        assert!(s.is_locked() && s.connections.is_empty() && s.groups.is_empty());
+        s.unlock(key).unwrap();
+        assert_eq!(
+            s.connections[0].gateway_password.as_deref(),
+            Some("gw-secret-conn")
+        );
+        assert_eq!(s.connections[0].gateway_user, r"GW\gw_alice");
+        assert!(s.connections[0].admin_console);
+        assert_eq!(s.connections[0].alternate_shell, "powershell.exe");
+        assert_eq!(s.connections[0].working_dir, r"C:\Scripts");
+        assert_eq!(
+            s.groups[0].gateway_password.as_deref(),
+            Some("gw-secret-group")
+        );
+        assert_eq!(s.groups[0].gateway_user, r"GW\gw_grp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_redacts_gateway_passwords_on_connection_and_group() {
+        let conn = Connection {
+            name: "prod".into(),
+            gateway: "rdg.example".into(),
+            gateway_user: "gwuser".into(),
+            gateway_password: Some("gw-super-secret".into()),
+            ..Default::default()
+        };
+        let conn_dbg = format!("{conn:?}");
+        assert!(!conn_dbg.contains("gw-super-secret"), "{conn_dbg}");
+        assert!(
+            conn_dbg.contains("gateway_password: Some(\"<redacted>\")"),
+            "{conn_dbg}"
+        );
+
+        let group = Group {
+            path: "Corp".into(),
+            gateway: "rdg.example".into(),
+            gateway_user: "gwgroup".into(),
+            gateway_password: Some("grp-gw-secret".into()),
+            ..Default::default()
+        };
+        let group_dbg = format!("{group:?}");
+        assert!(!group_dbg.contains("grp-gw-secret"), "{group_dbg}");
+        assert!(
+            group_dbg.contains("gateway_password: Some(\"<redacted>\")"),
+            "{group_dbg}"
+        );
+
+        let conn_none_dbg = format!("{:?}", Connection::default());
+        assert!(
+            conn_none_dbg.contains("gateway_password: None"),
+            "{conn_none_dbg}"
+        );
+        let group_none_dbg = format!("{:?}", Group::default());
+        assert!(
+            group_none_dbg.contains("gateway_password: None"),
+            "{group_none_dbg}"
+        );
+    }
+
+    #[test]
+    fn resolve_inherits_gateway_creds_and_keeps_enterprise_session_flags_per_connection() {
+        let root = Group {
+            path: "Corp".into(),
+            user: r"CORP\svc".into(),
+            password: Some("svc-pw".into()),
+            gateway: "rdg.corp".into(),
+            gateway_rpc: true,
+            gateway_user: r"GW\root_gw".into(),
+            gateway_password: Some("root-gw-pw".into()),
+            ..Default::default()
+        };
+        let nested = Group {
+            path: "Corp/Prod".into(),
+            gateway_user: "ignored-gw".into(),
+            gateway_password: Some("ignored-gw-pw".into()),
+            inherit: Inherit::ALL,
+            ..Default::default()
+        };
+        let inheriting = Connection {
+            name: "db1".into(),
+            host: "db1.corp".into(),
+            group: "Corp/Prod".into(),
+            gateway_user: "own-gw".into(),
+            gateway_password: Some("own-gw-pw".into()),
+            admin_console: true,
+            alternate_shell: "cmd.exe".into(),
+            working_dir: r"C:\Ops".into(),
+            inherit: Inherit::ALL,
+            ..Default::default()
+        };
+        let s = store_with(vec![root, nested], vec![inheriting.clone()]);
+        let resolved = s.resolve(&inheriting);
+        assert_eq!(resolved.gateway, "rdg.corp");
+        assert!(resolved.gateway_rpc);
+        assert_eq!(resolved.gateway_user, r"GW\root_gw");
+        assert_eq!(resolved.gateway_password.as_deref(), Some("root-gw-pw"));
+        // Per-connection fields remain untouched even with Inherit::ALL.
+        assert!(resolved.admin_console);
+        assert_eq!(resolved.alternate_shell, "cmd.exe");
+        assert_eq!(resolved.working_dir, r"C:\Ops");
+
+        let own = Connection {
+            inherit: Inherit {
+                credentials: false,
+                ..Inherit::ALL
+            },
+            ..inheriting
+        };
+        let own_resolved = s.resolve(&own);
+        assert_eq!(own_resolved.gateway_user, "own-gw");
+        assert_eq!(own_resolved.gateway_password.as_deref(), Some("own-gw-pw"));
+    }
+
+    #[test]
+    fn connection_duplicate_generates_non_colliding_name_and_clears_history() {
+        let src = Connection {
+            name: "Prod DB".into(),
+            host: "db.corp".into(),
+            port: 3390,
+            user: r"CORP\dba".into(),
+            password: Some("pw".into()),
+            group: "Corp".into(),
+            gateway: "rdg.corp".into(),
+            gateway_user: r"GW\dba".into(),
+            gateway_password: Some("gw-pw".into()),
+            admin_console: true,
+            alternate_shell: "pwsh.exe".into(),
+            working_dir: r"C:\DBA".into(),
+            pinned: true,
+            last_used: Some(1_700_000_000),
+            last_duration: Some(420),
+            ..Default::default()
+        };
+
+        let c1 = src.duplicate(&["Prod DB"]);
+        assert_eq!(c1.name, "Prod DB (copy)");
+        assert_eq!(c1.last_used, None);
+        assert_eq!(c1.last_duration, None);
+        assert!(c1.pinned);
+        assert_eq!(c1.host, "db.corp");
+        assert_eq!(c1.port, 3390);
+        assert_eq!(c1.password.as_deref(), Some("pw"));
+        assert_eq!(c1.gateway_user, r"GW\dba");
+        assert_eq!(c1.gateway_password.as_deref(), Some("gw-pw"));
+        assert!(c1.admin_console);
+        assert_eq!(c1.alternate_shell, "pwsh.exe");
+        assert_eq!(c1.working_dir, r"C:\DBA");
+
+        // Case-insensitive collision skips to "(copy 2)", then "(copy 3)".
+        let c2 = src.duplicate(&["Prod DB", "prod db (COPY)"]);
+        assert_eq!(c2.name, "Prod DB (copy 2)");
+
+        let c3 = src.duplicate(&["Prod DB", "Prod DB (copy)", "Prod DB (copy 2)"]);
+        assert_eq!(c3.name, "Prod DB (copy 3)");
+
+        // Empty name falls back to host, then "Connection".
+        let host_fallback = Connection {
+            name: "  ".into(),
+            host: "app.corp".into(),
+            ..Default::default()
+        };
+        assert_eq!(host_fallback.duplicate(&[]).name, "app.corp (copy)");
+        assert_eq!(
+            Connection::default().duplicate(&[]).name,
+            "Connection (copy)"
         );
     }
 }

@@ -9,11 +9,12 @@ use rdp::{
     StaticChannel, StaticOverDvc,
 };
 
-use crate::audio::{DEFAULT_DEVICE, Speaker, WaveOut};
+use crate::audio::{AudioTap, AudioTapFn, DEFAULT_DEVICE, Speaker, Volume, WaveOut};
 use crate::mic::{DeviceChoice, WaveIn};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::clipboard::WindowsClipboard;
 use crate::printing::WindowsSpooler;
@@ -27,6 +28,8 @@ pub struct Controls {
     /// Sound over `rdpsnd` and over `AUDIO_PLAYBACK_DVC`; the server uses one.
     audio: [AudioHandle; 2],
     speaker: Speaker,
+    volume: Volume,
+    audio_tap: AudioTap,
     /// Microphone over the `AUDIO_INPUT` dynamic channel (MS-RDPEAI).
     microphone: AudioInputHandle,
     /// Capture device for the microphone; read when capture starts.
@@ -65,16 +68,30 @@ impl Controls {
         // falls back to the static rdpsnd channel, which also needs rdpdr
         // declared (MS-RDPEA 2.1). Offer both; whichever opens plays.
         let speaker: Speaker = Arc::new(AtomicU32::new(DEFAULT_DEVICE));
+        let volume = crate::audio::default_volume();
+        let audio_tap = crate::audio::new_audio_tap();
         // Compressed formats: ADPCM in the library, AAC and MP3 on Media
         // Foundation where present; PCM stays the fallback.
         let codecs = || rdp::AudioCodecs {
             adpcm: true,
             decoder: crate::audio_mf::decoder(),
         };
-        let (rdpsnd, audio_static) =
-            rdp::rdpsnd_with(Box::new(WaveOut::new(speaker.clone())), codecs());
-        let (audio_dvc_channel, audio_dvc) =
-            rdp::rdpsnd_with(Box::new(WaveOut::new(speaker.clone())), codecs());
+        let (rdpsnd, audio_static) = rdp::rdpsnd_with(
+            Box::new(WaveOut::with_controls(
+                speaker.clone(),
+                volume.clone(),
+                audio_tap.clone(),
+            )),
+            codecs(),
+        );
+        let (audio_dvc_channel, audio_dvc) = rdp::rdpsnd_with(
+            Box::new(WaveOut::with_controls(
+                speaker.clone(),
+                volume.clone(),
+                audio_tap.clone(),
+            )),
+            codecs(),
+        );
         let mic_device: DeviceChoice = Arc::new(Mutex::new(None));
         let (audin, microphone) = rdp::audin(Box::new(WaveIn::new(mic_device.clone())));
         let mut dynamic: Vec<Box<dyn rdp::DynamicChannel>> = vec![
@@ -109,9 +126,11 @@ impl Controls {
         dynamic.extend(helper.reattach());
         let helper = helper.clone();
         // Same channels and order as mstsc: rdpdr, rdpsnd, cliprdr, drdynvc.
+        let rdpsnd: Box<dyn StaticChannel> = Box::new(rdpsnd);
+        register_channel_audio_tap(&*rdpsnd, &audio_tap);
         let channels: Vec<Box<dyn StaticChannel>> = vec![
             Box::new(rdpdr),
-            Box::new(rdpsnd),
+            rdpsnd,
             Box::new(cliprdr),
             Box::new(Drdynvc::new(dynamic)),
         ];
@@ -122,6 +141,8 @@ impl Controls {
             devices,
             audio,
             speaker,
+            volume,
+            audio_tap,
             microphone,
             mic_device,
             cameras,
@@ -160,6 +181,20 @@ impl Controls {
             a.set_enabled(on);
         }
         Ok(())
+    }
+
+    /// Software playback volume (`0.0..=1.0`, clamped). Applies on the next
+    /// decoded audio wave without renegotiating the channel.
+    #[allow(dead_code, reason = "wired to session volume UI in Wave 2.5")]
+    pub fn set_volume(&self, level: f32) {
+        crate::audio::set_volume(&self.volume, level);
+    }
+
+    /// Attaches or detaches a non-blocking PCM tap receiving `rdpsnd` audio
+    /// waves before software volume scaling.
+    #[allow(dead_code, reason = "called by session recording and UI controls")]
+    pub fn set_audio_tap(&self, tap: Option<AudioTapFn>) {
+        crate::audio::set_audio_tap(&self.audio_tap, tap);
     }
 
     /// Sends this PC's microphone to the session when the server records;
@@ -323,4 +358,72 @@ static CLI_CAMERA: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn enable_camera_for_all(name: Option<String>) {
     let _ = CLI_CAMERA.set(name);
+}
+
+type TapRegistry = Mutex<HashMap<usize, Weak<Mutex<Option<AudioTapFn>>>>>;
+
+fn channel_audio_taps() -> &'static TapRegistry {
+    static TAPS: OnceLock<TapRegistry> = OnceLock::new();
+    TAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn channel_key(ch: &dyn StaticChannel) -> usize {
+    (ch as *const dyn StaticChannel).cast::<()>() as usize
+}
+
+fn register_channel_audio_tap(ch: &dyn StaticChannel, tap: &AudioTap) {
+    let mut map = channel_audio_taps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    map.insert(channel_key(ch), Arc::downgrade(tap));
+}
+
+/// Takes the audio tap slot associated with a [`Controls::build`] channel
+/// list so [`crate::session::Worker`] can attach or detach a recorder's tap.
+pub(crate) fn take_channel_audio_tap(channels: &[Box<dyn StaticChannel>]) -> Option<AudioTap> {
+    let ch = channels.iter().find(|c| c.name() == "rdpsnd")?;
+    let key = channel_key(&**ch);
+    let mut map = channel_audio_taps()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    map.remove(&key).and_then(|w| w.upgrade())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_volume_and_audio_tap_wire_to_rdpsnd_channel() {
+        let helper = crate::helper::HelperHandle::new();
+        let (channels, controls) = Controls::build("test-pc", 0, &helper);
+        assert_eq!(crate::audio::get_volume(&controls.volume), 1.0);
+        controls.set_volume(0.35);
+        assert!((crate::audio::get_volume(&controls.volume) - 0.35).abs() < 1e-6);
+        controls.set_volume(2.5);
+        assert_eq!(crate::audio::get_volume(&controls.volume), 1.0);
+
+        let taken = take_channel_audio_tap(&channels).expect("rdpsnd audio tap registered");
+        assert!(Arc::ptr_eq(&taken, &controls.audio_tap));
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_cb = hits.clone();
+        controls.set_audio_tap(Some(Arc::new(move |_, _| {
+            hits_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+        if let Some(cb) = taken.lock().unwrap().clone() {
+            cb(
+                &rdp::rdpsnd::PcmFormat {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits: 16,
+                },
+                &[0; 4],
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        controls.set_audio_tap(None);
+        assert!(taken.lock().unwrap().is_none());
+    }
 }
