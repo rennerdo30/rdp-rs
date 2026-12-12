@@ -418,7 +418,13 @@ mod os_ca {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod os_ca {
+    pub(super) fn verify(der: &[u8], host: &str) -> Result<(), String> {
+        crate::macos::verify_certificate(der, host)
+    }
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 mod os_ca {
     pub(super) fn verify(_cert_der: &[u8], _host: &str) -> Result<(), String> {
         Err("Windows certificate store verification is only available on Windows".into())
@@ -685,12 +691,12 @@ mod tests {
 
     #[test]
     fn verify_os_certificate_rejects_self_signed_cert() {
-        let err = verify_os_certificate(SELF_SIGNED_TEST_CERT_DER, "test.example.invalid")
+        let _err = verify_os_certificate(SELF_SIGNED_TEST_CERT_DER, "test.example.invalid")
             .expect_err("self-signed test certificate must not pass OS CA trust");
         #[cfg(windows)]
         assert!(
-            err.contains("0x800b0109") || err.contains("trusted"),
-            "unexpected Windows CA failure message: {err}"
+            _err.contains("0x800b0109") || _err.contains("trusted"),
+            "unexpected Windows CA failure message: {_err}"
         );
 
         assert!(verify_os_certificate(SELF_SIGNED_TEST_CERT_DER, "other.example.invalid").is_err());

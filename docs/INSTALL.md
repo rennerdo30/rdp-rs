@@ -23,16 +23,28 @@ The command line modes work from the installed copy too, for example `"%LOCALAPP
 
 ## macOS (preview)
 
-Build on a Mac with the pinned Rust toolchain and Xcode Command Line Tools:
+Build on macOS 14 or newer with the pinned Rust toolchain, Xcode Command Line Tools and MuPDF’s `mutool` (`brew install mupdf-tools`):
 
 ```sh
 python3 scripts/package-macos.py
 cp -R artifacts/Remora.app /Applications/
 ```
 
-The script builds a native app bundle with its icon and an ad-hoc signature for local use. It is not notarized or a published Mac release. The UI uses macOS system fonts, native window decorations and Command shortcuts in manager fields. Text clipboard sharing is available when enabled per connection; it uses the system `pbcopy`/`pbpaste` tools.
+The script builds a native app bundle with its icon, native adapters and an ad-hoc signature for local use. It bundles the standalone MuPDF XPS converter and its license; no Homebrew installation is needed on the destination Mac. This build is not notarized or a published Mac release.
 
-This preview supports the connection manager and software-rendered RDP sessions. H.264 decoding, audio, microphone, camera, printing, smart cards, serial devices, native file pickers, RemoteApp windows, recording and Windows integrated authentication are not implemented on macOS. The graphics pipeline advertises no H.264 decoder and uses its other codecs. Automatic Windows installer updates do not apply. Connections currently live in `~/rdp-rs`.
+The Mac client includes:
+
+- VideoToolbox H.264 decoding for AVC420/AVC444, plus the software graphics codecs and helper picture stream.
+- AudioToolbox sound output, AAC/MP3 decoding, microphone capture and per-session volume/device selection.
+- AVFoundation camera capture (NV12) and H.264/AAC MP4 recording.
+- Native file/folder dialogs, Retina-aware monitor discovery, multi-monitor sessions and RemoteApp ownership/window regions.
+- Native text/image/file clipboard sharing. Remote clipboard data is fetched when you paste, and downloaded files receive the macOS quarantine attribute.
+- CUPS printing, including Easy Print XPS-to-PDF conversion, PC/SC smart-card redirection and `/dev/cu.*` serial devices mapped to COM1, COM2, etc. Unsupported device-specific Windows IOCTLs return an explicit unsupported status; Mac hardware does not expose Windows parallel-port drivers.
+- System certificate trust, Kerberos through GSS (a cached ticket or explicit domain credentials), Keychain protection for remembered vault/link keys and native keyboard-layout/scan-code handling.
+
+Camera and microphone access follow macOS privacy permissions and open only after sharing is enabled and requested by the server. Sending system keyboard shortcuts to a remote session requires Accessibility permission; normal input does not. Kerberos requires the network’s realm/service-principal configuration. Hardware-dependent integrations require a matching device and remote server for live validation.
+
+Connections currently live in `~/rdp-rs`; recordings default to `~/Movies/Remora`. SSH connections open the system SSH client in Terminal. Windows WTS session enumeration/shadow invitation RPC, DPAPI-encrypted imports and Windows-only driver IOCTLs remain Windows-specific; an existing desktop-sharing invitation can still be opened. Automatic Windows installer updates do not apply; rebuild/reinstall this Mac bundle to update. The compositor still uses softbuffer; VideoToolbox handles compressed video decoding.
 
 ## Linux
 

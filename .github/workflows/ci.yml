@@ -55,8 +55,16 @@ jobs:
       - name: macOS client tests and font smoke
         if: runner.os == 'macOS'
         run: |
+          cargo clippy -p remora-client --all-targets --locked -- -D warnings
           cargo test -p remora-client --locked
           cargo run -p remora-client --locked -- --snapshot-ui /tmp/remora.png --only site-home
+      - name: macOS XPS conversion and bundle
+        if: runner.os == 'macOS'
+        run: |
+          brew install mupdf-tools
+          cargo test -p remora-client --locked macos::printing::tests::converts_xps -- --ignored
+          python3 scripts/package-macos.py
+          codesign --verify --strict artifacts/Remora.app
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest

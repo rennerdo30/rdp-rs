@@ -20,9 +20,37 @@
 //! `--gateway-user`) or an interactive prompt.
 
 mod app;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod audio;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod audio_mf;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod camera;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod clipboard;
 mod controls;
 mod failure;
@@ -32,27 +60,71 @@ mod fuzzy;
 #[cfg(windows)]
 mod h264_mf;
 mod helper;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod helper_app;
 mod icon;
 mod icons;
 mod import;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod keyboard;
 mod keyhook;
 mod kit;
 mod known_hosts;
 mod latency;
 mod link_key;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mic;
 mod monitors;
 mod picker;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod printing;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod recorder;
 mod remoteapp;
 mod scale;
 mod screenshot;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod serial;
 mod session;
 mod settings;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod shadow;
 mod smartcard;
 mod span;
@@ -62,11 +134,18 @@ mod ssh_tunnel;
 mod sspi;
 mod stats;
 mod store;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod stream_player;
 mod text_field;
 mod theme;
 mod thumb;
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows adapter helpers are exercised by unit tests"
+    )
+)]
 mod touch;
 mod ui;
 mod vault;
@@ -844,6 +923,10 @@ fn build_connect_config(
         {
             cfg.h264 = Some(h264_mf::factory());
         }
+        #[cfg(target_os = "macos")]
+        {
+            cfg.h264 = Some(macos::h264_factory());
+        }
         cfg.video = args.video;
     } else if args.video && rdp_file.is_some() {
         cfg.video = cfg.graphics == rdp::Graphics::Gfx;
@@ -860,9 +943,13 @@ fn build_connect_config(
         {
             cfg.auth = Some(sspi::factory());
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            return Err("--kerberos needs Windows SSPI".into());
+            cfg.auth = Some(macos::auth_factory());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            return Err("Kerberos is unavailable on this platform".into());
         }
     }
     if args.multimon {

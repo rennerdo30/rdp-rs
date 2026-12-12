@@ -42,6 +42,10 @@ pub enum UserEvent {
     /// A session event: tab id, the serial of the worker that sent it.
     Session(u64, u64, session::Event),
     /// The frame hook saw the maximise button or window state change.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "native Windows frame hook event")
+    )]
     Frame,
     /// Key derivation for the vault finished (unlock or create).
     Vault(VaultResult),
@@ -198,7 +202,7 @@ struct Session {
     /// The latency meter while it measures (RDP-67).
     latency: std::cell::RefCell<Option<crate::latency::Run>>,
     /// The helper's picture stream while it shows (RDP-67).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     stream: std::cell::RefCell<Option<crate::stream_player::Player>>,
 }
 
@@ -633,7 +637,7 @@ impl App {
                 last_fb: None,
                 helper,
                 latency: Default::default(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 stream: Default::default(),
             },
         );
@@ -1453,6 +1457,17 @@ impl App {
                             dialog = dialog.set_directory(dir);
                         }
                         if let Some(path) = dialog.pick_folder()
+                            && let Ok(p) = proxy.lock()
+                        {
+                            let _ = p.send_event(UserEvent::PickedRecordingDir(path));
+                        }
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let proxy = std::sync::Mutex::new(self.proxy.clone());
+                    crate::picker::pick_folder(self.hwnd(), move |path| {
+                        if let Some(path) = path
                             && let Ok(p) = proxy.lock()
                         {
                             let _ = p.send_event(UserEvent::PickedRecordingDir(path));

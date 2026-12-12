@@ -22,6 +22,7 @@ pub struct Launch {
 }
 
 /// What Remora says when there is no `ssh.exe`.
+#[cfg(any(not(target_os = "macos"), test))]
 pub const NO_SSH: &str = "Windows' OpenSSH client is not installed. Add it in Settings → System → Optional features → OpenSSH Client, then open this connection again.";
 
 /// Refuses a host that could be read as an option or break the command:
@@ -126,6 +127,7 @@ fn jump_arg(j: &str) -> Result<String, String> {
 
 /// A tab title Windows Terminal takes as one argument: printable, no `;`,
 /// at most 60 characters.
+#[cfg(any(not(target_os = "macos"), test))]
 fn title(name: &str) -> String {
     let t: String = name
         .chars()
@@ -142,6 +144,7 @@ fn title(name: &str) -> String {
 
 /// The command: Windows Terminal's new tab with ssh.exe in it, or ssh.exe
 /// in a console of its own.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn command(ssh: &Path, wt: Option<&Path>, name: &str, args: Vec<OsString>) -> Launch {
     match wt {
         Some(wt) => {
@@ -163,6 +166,7 @@ pub fn command(ssh: &Path, wt: Option<&Path>, name: &str, args: Vec<OsString>) -
 }
 
 /// The first `file` in the directories of a PATH value.
+#[cfg(any(not(target_os = "macos"), test))]
 fn on_path(path_var: Option<&OsStr>, file: &str) -> Option<PathBuf> {
     std::env::split_paths(path_var?)
         .map(|d| d.join(file))
@@ -170,6 +174,7 @@ fn on_path(path_var: Option<&OsStr>, file: &str) -> Option<PathBuf> {
 }
 
 /// `%SystemRoot%\System32\OpenSSH\ssh.exe`, else `ssh.exe` on PATH.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn find_ssh(system_root: Option<&Path>, path_var: Option<&OsStr>) -> Option<PathBuf> {
     system_root
         .map(|r| r.join("System32").join("OpenSSH").join("ssh.exe"))
@@ -179,6 +184,7 @@ pub fn find_ssh(system_root: Option<&Path>, path_var: Option<&OsStr>) -> Option<
 
 /// Windows Terminal's `wt.exe` (an app alias in
 /// `%LOCALAPPDATA%\Microsoft\WindowsApps`), else on PATH.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn find_wt(local_app_data: Option<&Path>, path_var: Option<&OsStr>) -> Option<PathBuf> {
     local_app_data
         .map(|d| d.join("Microsoft").join("WindowsApps").join("wt.exe"))
@@ -197,11 +203,19 @@ pub fn launch_for(
     jump: Option<&str>,
 ) -> Result<Launch, String> {
     let args = ssh_args(host, port, user, key, jump)?;
-    let env = |k| std::env::var_os(k).map(PathBuf::from);
-    let path = std::env::var_os("PATH");
-    let ssh = find_ssh(env("SystemRoot").as_deref(), path.as_deref()).ok_or(NO_SSH)?;
-    let wt = find_wt(env("LOCALAPPDATA").as_deref(), path.as_deref());
-    Ok(command(&ssh, wt.as_deref(), name, args))
+    #[cfg(target_os = "macos")]
+    {
+        let _ = name;
+        Ok(mac_terminal(args))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let env = |k| std::env::var_os(k).map(PathBuf::from);
+        let path = std::env::var_os("PATH");
+        let ssh = find_ssh(env("SystemRoot").as_deref(), path.as_deref()).ok_or(NO_SSH)?;
+        let wt = find_wt(env("LOCALAPPDATA").as_deref(), path.as_deref());
+        Ok(command(&ssh, wt.as_deref(), name, args))
+    }
 }
 
 /// Starts it; the terminal then runs on its own.
@@ -219,12 +233,51 @@ pub fn start(l: &Launch) -> Result<(), String> {
         .map_err(|e| format!("Cannot start {}: {e}", l.program.display()))
 }
 
+// Both the shell words and the AppleScript string are quoted independently.
+// Key paths may contain spaces, quotes and shell metacharacters.
+#[cfg(target_os = "macos")]
+fn mac_terminal(args: Vec<OsString>) -> Launch {
+    let quote = |word: &OsStr| format!("'{}'", word.to_string_lossy().replace('\'', "'\\''"));
+    let command = std::iter::once(OsString::from("/usr/bin/ssh"))
+        .chain(args)
+        .map(|s| quote(&s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"exec {}\"\nend tell",
+        command.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    Launch {
+        program: PathBuf::from("/usr/bin/osascript"),
+        args: vec!["-e".into(), script.into()],
+        new_console: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn strs(a: &[OsString]) -> Vec<&str> {
         a.iter().map(|s| s.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_terminal_quotes_shell_and_applescript_separately() {
+        let launch = mac_terminal(vec![
+            "-i".into(),
+            "/tmp/key with ' and $() and \".pem".into(),
+            "--".into(),
+            "server.example".into(),
+        ]);
+        assert_eq!(launch.program, PathBuf::from("/usr/bin/osascript"));
+        let script = launch.args[1].to_string_lossy();
+        assert!(script.starts_with("tell application \"Terminal\""));
+        assert!(script.contains("'/usr/bin/ssh' '-i'"));
+        assert!(script.contains("'\\\\''"));
+        assert!(script.contains("'server.example'"));
+        assert!(!launch.new_console);
     }
 
     #[test]

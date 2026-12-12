@@ -148,7 +148,7 @@ impl Ui {
             x,
             y + p(20.0),
             w,
-            "System follows the Windows app theme and switches with it.",
+            "System follows the operating system’s app theme.",
         );
         y += p(32.0) + p(20.0);
 
@@ -166,7 +166,11 @@ impl Ui {
                 cells[0],
                 Some(Icon::Key),
                 "Unlock automatically on this PC",
-                "Windows keeps the key for your user account (DPAPI)",
+                if cfg!(target_os = "macos") {
+                    "Keychain keeps the key for your Mac user account"
+                } else {
+                    "Windows keeps the key for your user account (DPAPI)"
+                },
                 remembered,
                 Hit::RememberKey,
             );
@@ -290,8 +294,8 @@ impl Ui {
                 f,
                 cells[0],
                 Some(Icon::Shield),
-                "Verify certificates with Windows trust store",
-                "Trust servers signed by a Windows root CA; fall back to known hosts",
+                "Verify certificates with system trust store",
+                "Trust servers signed by a system root CA; fall back to known hosts",
                 verify_ca,
                 Hit::VerifyOsCa,
             );

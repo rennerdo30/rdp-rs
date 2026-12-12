@@ -1029,7 +1029,15 @@ impl Ui {
                 pills.push(("Admin", Tone::Info, Lead::Icon(Icon::Shield)));
             }
             if conn.kerberos {
-                pills.push(("Windows sign-in", Tone::Neutral, Lead::Icon(Icon::Shield)));
+                pills.push((
+                    if cfg!(target_os = "macos") {
+                        "Kerberos sign-in"
+                    } else {
+                        "Windows sign-in"
+                    },
+                    Tone::Neutral,
+                    Lead::Icon(Icon::Shield),
+                ));
             }
             if conn.legacy_security {
                 pills.push(("Legacy security", Tone::Warning, Lead::Icon(Icon::Warning)));
@@ -1523,7 +1531,7 @@ impl Ui {
                 x,
                 y - p(10.0),
                 w,
-                "Opens Windows' OpenSSH client in a terminal: a Windows Terminal tab when it is installed.",
+                if cfg!(target_os = "macos") { "Opens the system SSH client in Terminal." } else { "Opens Windows' OpenSSH client in a terminal: a Windows Terminal tab when it is installed." },
             );
             y += p(18.0);
         } else if !group_mode {
@@ -1558,7 +1566,7 @@ impl Ui {
                 "User",
                 Some(Icon::User),
                 Field::User,
-                "Defaults to your Windows user name",
+                "Defaults to your local user name",
             );
             self.field_row_i(
                 cv,
@@ -1678,7 +1686,11 @@ impl Ui {
             f,
             cells[3],
             Some(Icon::Shield),
-            "Sign in with Windows",
+            if cfg!(target_os = "macos") {
+                "Sign in with Kerberos"
+            } else {
+                "Sign in with Windows"
+            },
             "Kerberos for domain servers, NTLM as a fallback; no user: you",
             kerberos,
             Hit::FormKerberos,

@@ -56,7 +56,13 @@ pub const RECORDING_FPS: [u32; 4] = [10, 15, 24, 30];
 pub fn default_recording_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|p| std::path::PathBuf::from(p).join("Videos"))
+        .map(|p| {
+            std::path::PathBuf::from(p).join(if cfg!(target_os = "macos") {
+                "Movies"
+            } else {
+                "Videos"
+            })
+        })
         .unwrap_or_else(std::env::temp_dir)
         .join("Remora")
 }

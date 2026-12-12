@@ -376,7 +376,7 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
     use rdp::SmartCardBackend;
     use rdp::rdpdr::smartcard::{
@@ -499,7 +499,7 @@ mod tests {
         let _dev = rdp::smart_card_device(std::sync::Arc::new(WinSCard));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn stub_returns_no_service() {
         use rdp::SmartCardBackend;

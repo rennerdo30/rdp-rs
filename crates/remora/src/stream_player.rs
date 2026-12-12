@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rdp::{Damage, H264Decoder, Yuv420Frame};
+#[cfg(windows)]
+use rdp::H264Decoder;
+use rdp::{Damage, Yuv420Frame};
 
 use crate::helper::{HelperHandle, StreamPiece};
 use crate::session::Shared;
@@ -263,12 +265,17 @@ fn run(
     stop: &AtomicBool,
     times: &Mutex<StageTimes>,
 ) {
+    #[cfg(windows)]
     let mut decoder = match crate::h264_mf::MfH264::new() {
         Ok(d) => d,
         Err(e) => {
             rdp::trace!("stream: no H.264 decoder: {e}");
             return;
         }
+    };
+    #[cfg(target_os = "macos")]
+    let Some(mut decoder) = (crate::macos::h264_factory())() else {
+        return;
     };
     let mut asm = Assembler::default();
     let mut shown = 0u64;

@@ -2910,6 +2910,10 @@ fn session_action(r: &Connection, password: &str, app: Option<&AppEntry>) -> Act
     if r.kerberos {
         cfg.auth = Some(crate::sspi::factory());
     }
+    #[cfg(target_os = "macos")]
+    if r.kerberos {
+        cfg.auth = Some(crate::macos::auth_factory());
+    }
     if let Some(gw) = parse_gateway(&r.gateway) {
         let gw_user = {
             let u = r.gateway_user.trim();
@@ -3559,7 +3563,13 @@ mod tests {
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
+                #[cfg(not(target_os = "macos"))]
                 assert!(args.ends_with(&["-l", "ops", "--", "web1.lab"].map(String::from)));
+                #[cfg(target_os = "macos")]
+                {
+                    assert_eq!(l.program, std::path::PathBuf::from("/usr/bin/osascript"));
+                    assert!(args[1].contains("'-l' 'ops' '--' 'web1.lab'"));
+                }
             }
             None => assert_eq!(m.message.clone().unwrap().0, crate::ssh_launch::NO_SSH),
             _ => panic!("expected OpenSsh"),

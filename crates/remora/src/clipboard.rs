@@ -32,14 +32,7 @@ pub fn read_text() -> Option<String> {
 /// Read the native pasteboard for pasting into connection fields.
 #[cfg(target_os = "macos")]
 pub fn read_text() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/pbpaste")
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
+    crate::macos::clipboard_text()
 }
 
 /// Clipboard backend for the `cliprdr` channel on Windows. Runs on the
@@ -228,31 +221,63 @@ impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
 #[cfg(target_os = "macos")]
 impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     fn sequence(&mut self) -> u32 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        read_text().hash(&mut hash);
-        hash.finish() as u32
+        crate::macos::clipboard_sequence()
     }
     fn read_text(&mut self) -> Option<String> {
-        read_text()
+        if self.owns_clipboard() {
+            None
+        } else {
+            read_text()
+        }
     }
     fn write_text(&mut self, text: &str) -> bool {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let Ok(mut child) = Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-        else {
-            return false;
-        };
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
-        child.wait().is_ok_and(|status| status.success()) && wrote
+        crate::macos::clipboard_write(text)
     }
     fn read_files(&mut self) -> Option<Vec<PathBuf>> {
-        None
+        if self.owns_clipboard() {
+            return None;
+        }
+        let files = crate::macos::clipboard_files();
+        (!files.is_empty()).then_some(files)
+    }
+    fn supports_files(&self) -> bool {
+        true
+    }
+    fn write_files(&mut self, paths: &[PathBuf]) -> bool {
+        crate::macos::clipboard_write_files(paths)
+    }
+    fn read_png(&mut self) -> Option<Vec<u8>> {
+        if self.owns_clipboard() {
+            None
+        } else {
+            crate::macos::clipboard_png()
+        }
+    }
+    fn available(&mut self) -> rdp::cliprdr::LocalFormats {
+        if self.owns_clipboard() {
+            return Default::default();
+        }
+        rdp::cliprdr::LocalFormats {
+            text: read_text().is_some(),
+            files: !crate::macos::clipboard_files().is_empty(),
+            png: crate::macos::clipboard_png().is_some(),
+            ..Default::default()
+        }
+    }
+
+    fn lazy_remote(&self) -> bool {
+        true
+    }
+    fn remote_offer(&mut self, offer: Option<rdp::cliprdr::RemoteOffer>) {
+        if let Some(offer) = offer {
+            self.offered = Some(offer.id);
+            crate::macos::clipboard::offer(offer);
+        } else if let Some(id) = self.offered.take() {
+            crate::macos::clipboard::withdraw(id);
+        }
+    }
+    fn owns_clipboard(&mut self) -> bool {
+        crate::macos::clipboard::owns(self.offered)
     }
 }
 

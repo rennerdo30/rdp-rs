@@ -40,7 +40,11 @@ fn protector() -> &'static dyn Protector {
     {
         &Dpapi
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        &Keychain
+    }
+    #[cfg(any(all(test, target_os = "macos"), not(any(windows, target_os = "macos"))))]
     {
         &keyfile::Plain
     }
@@ -103,5 +107,19 @@ mod tests {
             "DPAPI-protected"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+struct Keychain;
+#[cfg(all(target_os = "macos", not(test)))]
+impl Protector for Keychain {
+    fn protect(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        crate::macos::protect(plain).ok_or_else(|| io::Error::other("Keychain refused"))
+    }
+    fn unprotect(&self, blob: &[u8]) -> io::Result<Vec<u8>> {
+        crate::macos::unprotect(blob)
+            .map(|b| b.to_vec())
+            .ok_or_else(|| io::Error::other("Keychain could not read key"))
     }
 }

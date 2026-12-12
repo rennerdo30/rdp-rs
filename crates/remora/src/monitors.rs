@@ -105,7 +105,20 @@ pub fn list() -> Vec<LocalMonitor> {
     list
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn list() -> Vec<LocalMonitor> {
+    crate::macos::monitors()
+        .into_iter()
+        .map(|m| LocalMonitor {
+            name: m.name,
+            monitor: rdp::Monitor {
+                scale: m.scale,
+                ..rdp::Monitor::new(m.left, m.top, m.width, m.height, m.primary)
+            },
+        })
+        .collect()
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn list() -> Vec<LocalMonitor> {
     Vec::new()
 }
