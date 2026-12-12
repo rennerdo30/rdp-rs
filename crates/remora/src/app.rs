@@ -2087,7 +2087,7 @@ impl App {
         if ev.state != ElementState::Pressed {
             return None;
         }
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         Some(match &ev.logical_key {
             WKey::Named(n) => match n {
                 NamedKey::Tab if ctrl && self.mods.shift_key() => Key::PrevTab,
@@ -4490,6 +4490,7 @@ fn show_in_explorer(file: &std::path::Path) {
         return;
     };
     let _ = std::fs::create_dir_all(dir);
+    #[cfg(windows)]
     let args = if file.exists() {
         format!("/select,\"{}\"", file.display())
     } else {
@@ -4520,7 +4521,15 @@ fn show_in_explorer(file: &std::path::Path) {
             rdp::trace!("ui: Explorer did not start for {args}: code {}", r as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(if file.exists() {
+            vec![std::ffi::OsStr::new("-R"), file.as_os_str()]
+        } else {
+            vec![dir.as_os_str()]
+        })
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open")
         .arg(dir)
         .stdin(std::process::Stdio::null())

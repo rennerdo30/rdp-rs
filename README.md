@@ -20,6 +20,8 @@ each session in its own tab. Website: [remora.renner.dev](https://remora.renner.
 > (GFX, H.264, the default) and classic bitmap codecs. Please report any
 > server quirks or bugs you run into.
 
+A native macOS preview can be built and installed locally; see [macOS installation and feature limits](docs/INSTALL.md#macos-preview).
+
 ## What Remora does
 
 | | |

@@ -21,9 +21,22 @@ Builds are not signed yet, so SmartScreen warns on the first run (More info → 
 
 The command line modes work from the installed copy too, for example `"%LOCALAPPDATA%\Programs\Remora\remora.exe" 192.168.1.20 -u DOMAIN\user` (see the [README](../README.md#build-and-run)).
 
-## macOS and Linux
+## macOS (preview)
 
-There are no packages yet: Remora, the client, is a Windows program today. The `rdp` protocol library builds on macOS and Linux from source (`cargo build -p rdp-proto`).
+Build on a Mac with the pinned Rust toolchain and Xcode Command Line Tools:
+
+```sh
+python3 scripts/package-macos.py
+cp -R artifacts/Remora.app /Applications/
+```
+
+The script builds a native app bundle with its icon and an ad-hoc signature for local use. It is not notarized or a published Mac release. The UI uses macOS system fonts, native window decorations and Command shortcuts in manager fields. Text clipboard sharing is available when enabled per connection; it uses the system `pbcopy`/`pbpaste` tools.
+
+This preview supports the connection manager and software-rendered RDP sessions. H.264 decoding, audio, microphone, camera, printing, smart cards, serial devices, native file pickers, RemoteApp windows, recording and Windows integrated authentication are not implemented on macOS. The graphics pipeline advertises no H.264 decoder and uses its other codecs. Automatic Windows installer updates do not apply. Connections currently live in `~/rdp-rs`.
+
+## Linux
+
+There are no packages yet. The `rdp` protocol library builds from source (`cargo build -p rdp-proto`).
 
 ## Verifying a download
 

@@ -7,7 +7,8 @@ Every release needs the owner's yes. CI builds and tests the packages and prepar
 - **Remora for Windows (x64):** a per-user setup and a portable zip.
 - **The server helper (x64):** `remora-agent-<version>-windows-x64.exe`, to copy onto a server as `remora-agent.exe` (also in the portable zip, and offered in the setup as the optional **Server helper** component `SecHelper`, preselected on Windows Server or inside a remote session, `/COMPONENTS=helper` or `/COMPONENTS=app,helper`). Listed in `SHA256SUMS.txt` and downloaded by Remora's in-app helper updater (`crates/remora-update`), so keep the asset name.
 - **crates.io:** `rdp-proto` (the protocol library), `remora-link`, `remora-update` and `remora-client` (the app; `cargo install remora-client` installs `remora`). A separate manual step; see [crates.io](#cratesio).
-- **Not packaged:** macOS and Linux. The `rdp` protocol library builds and is tested there in CI, but Remora, the client, is a Windows program today (window chrome, clipboard, printers, smart cards and sound use Windows APIs) and is neither built nor tested there, so the release has no archives for them.
+- **macOS preview:** `python3 scripts/package-macos.py` builds a native, ad-hoc signed local app bundle. Client tests and offscreen rendering run on macOS in CI. It is not notarized or included in published releases yet; see `INSTALL.md` for feature limits.
+- **Linux:** protocol library tests and client compilation only; no packaged client.
 
 ## Versions
 

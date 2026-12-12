@@ -52,6 +52,11 @@ jobs:
       - run: cargo test -p rdp-proto -p remora-update -p remora-host --locked
       # remora-client: keep non-Windows builds compiling (RDP-93).
       - run: cargo check -p remora-client --locked
+      - name: macOS client tests and font smoke
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p remora-client --locked
+          cargo run -p remora-client --locked -- --snapshot-ui /tmp/remora.png --only site-home
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest

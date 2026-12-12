@@ -24,9 +24,22 @@ pub fn read_text() -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read_text() -> Option<String> {
     None
+}
+
+/// Read the native pasteboard for pasting into connection fields.
+#[cfg(target_os = "macos")]
+pub fn read_text() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
 }
 
 /// Clipboard backend for the `cliprdr` channel on Windows. Runs on the
@@ -195,7 +208,7 @@ impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     fn sequence(&mut self) -> u32 {
         0
@@ -205,6 +218,38 @@ impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     }
     fn write_text(&mut self, _text: &str) -> bool {
         false
+    }
+    fn read_files(&mut self) -> Option<Vec<PathBuf>> {
+        None
+    }
+}
+
+// Text-only pasteboard sharing. File and image sharing remain Windows-only.
+#[cfg(target_os = "macos")]
+impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
+    fn sequence(&mut self) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        read_text().hash(&mut hash);
+        hash.finish() as u32
+    }
+    fn read_text(&mut self) -> Option<String> {
+        read_text()
+    }
+    fn write_text(&mut self, text: &str) -> bool {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+        else {
+            return false;
+        };
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+        child.wait().is_ok_and(|status| status.success()) && wrote
     }
     fn read_files(&mut self) -> Option<Vec<PathBuf>> {
         None

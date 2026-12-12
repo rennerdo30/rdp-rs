@@ -77,7 +77,12 @@ pub fn load_fonts(te: &mut TextEngine) -> Option<Fonts> {
             r"C:\Windows\Fonts\segoeuib.ttf",
         ],
     );
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (ui, semi): (P, P) = (
+        &["/System/Library/Fonts/Supplemental/Arial.ttf"],
+        &["/System/Library/Fonts/Supplemental/Arial Bold.ttf"],
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (ui, semi): (P, P) = (
         &[
             "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",

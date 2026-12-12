@@ -798,7 +798,8 @@ fn build_connect_config(
     {
         title.to_string()
     } else if let Some((path, parsed)) = rdp_file {
-        std::path::Path::new(path)
+        // Imported .rdp paths may use Windows separators on any host.
+        std::path::Path::new(path.rsplit(['/', '\\']).next().unwrap_or(path))
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::trim)
