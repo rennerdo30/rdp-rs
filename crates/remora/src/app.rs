@@ -777,10 +777,52 @@ impl App {
         }
     }
 
+    fn close_tab(&mut self, id: u64) {
+        self.helper_closed(id);
+        self.spans.retain(|sp| sp.session != id);
+        self.pending_spans.retain(|p| p.spec.session != id);
+        if self.span_focus == Some(id) {
+            self.span_focus = None;
+        }
+        if let Some(mut s) = self.sessions.remove(&id) {
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
+            }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
+            if let Some(w) = s.worker.as_mut() {
+                w.close();
+            }
+        }
+        if let Some(w) = &mut self.win {
+            if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                w.scroll_drag = None;
+            }
+            w.scroll_hover = None;
+            w.ui.remove_tab_volume(id);
+            w.ui.close_tab(id);
+        }
+        self.dirty();
+    }
+
     fn reconnect(&mut self, id: u64) {
-        let Some(cfg) = self.sessions.get(&id).map(|s| s.cfg.clone()) else {
+        let saved = self
+            .win
+            .as_ref()
+            .and_then(|w| w.ui.resolved_connection_for_tab(id));
+        let Some(mut cfg) = self.sessions.get(&id).map(|s| s.cfg.clone()) else {
             return;
         };
+        if let Some(r) = saved {
+            refresh_reconnect_cfg(&mut cfg, &r);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.cfg = cfg.clone();
+            }
+            if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                t.live = ui::Live::for_config(&cfg);
+            }
+        }
         self.reconnect_with(id, cfg);
         if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
             t.redirected_to = None;
@@ -991,6 +1033,17 @@ impl App {
                 apps,
                 jump,
             } => {
+                // Close any stale failed tab for the same connection so fixing
+                // credentials via "Edit connection" -> "Connect" replaces it
+                // instead of leaving an outdated failed tab behind.
+                let stale_failed: Vec<u64> = self
+                    .win
+                    .as_ref()
+                    .map(|w| w.ui.failed_tabs_for(&name, &cfg.host))
+                    .unwrap_or_default();
+                for old_id in stale_failed {
+                    self.close_tab(old_id);
+                }
                 if let Some(j) = jump {
                     // RDP-88: the stream goes through the jump host; new
                     // host keys and encrypted key passphrases prompt in the session tab.
@@ -1151,34 +1204,7 @@ impl App {
                 }
                 self.reconnect(id)
             }
-            Action::CloseTab(id) => {
-                self.helper_closed(id);
-                self.spans.retain(|sp| sp.session != id);
-                self.pending_spans.retain(|p| p.spec.session != id);
-                if self.span_focus == Some(id) {
-                    self.span_focus = None;
-                }
-                if let Some(mut s) = self.sessions.remove(&id) {
-                    if let Some(tx) = s.cert_reply.take() {
-                        let _ = tx.send(false);
-                    }
-                    if let Some(tx) = s.ssh_passphrase_reply.take() {
-                        let _ = tx.send(None);
-                    }
-                    if let Some(w) = s.worker.as_mut() {
-                        w.close();
-                    }
-                }
-                if let Some(w) = &mut self.win {
-                    if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
-                        w.scroll_drag = None;
-                    }
-                    w.scroll_hover = None;
-                    w.ui.remove_tab_volume(id);
-                    w.ui.close_tab(id);
-                }
-                self.dirty();
-            }
+            Action::CloseTab(id) => self.close_tab(id),
             Action::SetSound(id, on) => {
                 let r = self.sessions.get(&id).map(|s| s.controls.set_sound(on));
                 self.toggle_result(id, r, on, "Sound", |t| t.sound = false);
@@ -1502,7 +1528,7 @@ impl App {
                             .and_then(crate::vault::protect_key);
                     let r = match (on, path) {
                         (true, Some(p)) => blob
-                            .ok_or("Windows could not protect the key".to_string())
+                            .ok_or("Could not protect the key".to_string())
                             .and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())),
                         (false, Some(p)) => match std::fs::remove_file(&p) {
                             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -2650,6 +2676,53 @@ impl App {
         )
         .map(|(fx, fy)| (id, fx, fy))
     }
+}
+
+/// Refreshes a tab's cached `Config` from its saved (resolved) connection so
+/// clicking **Retry** after editing credentials or settings uses the latest
+/// values instead of the stale ones captured when the tab was first opened.
+///
+/// If the saved connection does not store a password, the session's existing
+/// in-memory password (entered when opening the tab) is preserved so transient
+/// network reconnects keep working.
+fn refresh_reconnect_cfg(cfg: &mut Config, r: &crate::store::Connection) {
+    cfg.port = r.port;
+    cfg.username = r.user.clone();
+    if let Some(pw) = r.password.as_deref()
+        && !pw.is_empty()
+    {
+        cfg.password = pw.to_string();
+    }
+    cfg.bitmap_cache_dir = crate::settings::bitmap_cache_dir(&r.host, r.port);
+    cfg.legacy_security = r.legacy_security;
+    cfg.admin_console = r.admin_console;
+    let trim_opt = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    cfg.alternate_shell = trim_opt(&r.alternate_shell);
+    cfg.working_dir = trim_opt(&r.working_dir);
+    #[cfg(windows)]
+    {
+        cfg.auth = r.kerberos.then(crate::sspi::factory);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cfg.auth = r.kerberos.then(crate::macos::auth_factory);
+    }
+    cfg.gateway = crate::ui::parse_gateway(&r.gateway).map(|gw| {
+        let gw_user = {
+            let u = r.gateway_user.trim();
+            if u.is_empty() { r.user.as_str() } else { u }
+        };
+        let gw_pass = r.gateway_password.as_deref().unwrap_or(&cfg.password);
+        let mut g = rdp::GatewayConfig::new(&gw.0, gw_user, gw_pass);
+        g.port = gw.1;
+        if r.gateway_rpc {
+            g.transport = rdp::gateway::GatewayTransport::Rpc;
+        }
+        g
+    });
 }
 
 /// Makes the Home thumbnails of these sessions from their framebuffers.
@@ -4869,5 +4942,52 @@ mod tests {
                 "unexpected {bad}"
             );
         }
+    }
+
+    #[test]
+    fn refresh_reconnect_cfg_updates_credentials_and_keeps_ephemeral_password() {
+        let mut cfg = Config::new("192.168.1.12", "old-user", "old-pw");
+        cfg.port = 3389;
+
+        // 1. Saved connection with a newly updated password, user, port, and gateway
+        let updated = crate::store::Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: Some("new-pw".into()),
+            gateway: "rdg.example:4443".into(),
+            gateway_user: "gw-user".into(),
+            gateway_password: Some("gw-pw".into()),
+            gateway_rpc: true,
+            legacy_security: true,
+            admin_console: true,
+            ..Default::default()
+        };
+        refresh_reconnect_cfg(&mut cfg, &updated);
+        assert_eq!(cfg.username, "rennerdo30");
+        assert_eq!(cfg.password, "new-pw");
+        assert_eq!(cfg.port, 3390);
+        assert!(cfg.legacy_security);
+        assert!(cfg.admin_console);
+        let gw = cfg.gateway.as_ref().expect("gateway refreshed");
+        assert_eq!(gw.host, "rdg.example");
+        assert_eq!(gw.port, 4443);
+        assert_eq!(gw.username, "gw-user");
+        assert_eq!(gw.password, "gw-pw");
+        assert_eq!(gw.transport, rdp::gateway::GatewayTransport::Rpc);
+
+        // 2. Saved connection without a stored password preserves the session's typed password
+        let without_saved_pw = crate::store::Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: None,
+            ..Default::default()
+        };
+        refresh_reconnect_cfg(&mut cfg, &without_saved_pw);
+        assert_eq!(cfg.password, "new-pw");
+        assert!(cfg.gateway.is_none());
     }
 }

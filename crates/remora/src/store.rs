@@ -955,6 +955,40 @@ impl Store {
         };
     }
 
+    /// Creates a real encrypted `vault.bin` in `dir` with fast test KDF params.
+    #[cfg(test)]
+    pub fn vault_in(dir: &Path, connections: Vec<Connection>) -> (Store, VaultKey) {
+        let key = vault::derive(
+            "test-master",
+            vault::KdfParams {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+                salt: [7; 16],
+            },
+        )
+        .unwrap();
+        let mut s = Store {
+            connections,
+            groups: Vec::new(),
+            backend: Backend::Plain(dir.join("connections.json")),
+        };
+        s.create_vault(key.clone()).unwrap();
+        (s, key)
+    }
+
+    /// Re-opens a `vault.bin` from `dir` with `key` (simulates GUI restart).
+    #[cfg(test)]
+    pub fn reopen_vault(dir: &Path, key: VaultKey) -> Store {
+        let mut s = Store {
+            connections: Vec::new(),
+            groups: Vec::new(),
+            backend: Backend::Locked(dir.join("vault.bin")),
+        };
+        s.unlock(key).unwrap();
+        s
+    }
+
     pub fn locked_sample() -> Store {
         Store {
             connections: Vec::new(),

@@ -556,6 +556,10 @@ impl Ui {
             Ok(c) => c,
             Err(e) => return self.set_message(e, Tone::Danger),
         };
+        let typed_any = !self.field(Field::Password).text.is_empty()
+            || !self.field(Field::GatewayPassword).text.is_empty();
+        let inherited = c.inherit.credentials;
+        let can_store = !inherited && self.save_password && self.store.is_vault();
         let name = c.name.clone();
         let group = c.group.clone();
         if !group.is_empty() {
@@ -571,7 +575,30 @@ impl Ui {
         self.field_mut(Field::Name).set(&name);
         self.field_mut(Field::GroupPath).set(&group);
         match self.store.save() {
-            Ok(()) => self.set_message(format!("Saved {name}."), Tone::Muted),
+            Ok(()) => {
+                if typed_any && can_store {
+                    self.clear_secret(Field::Password);
+                    self.clear_secret(Field::GatewayPassword);
+                    self.set_message(format!("Saved {name}."), Tone::Muted);
+                } else if typed_any {
+                    let msg = if inherited {
+                        format!(
+                            "Saved {name}, but the typed password was not saved (credentials are inherited from the group)."
+                        )
+                    } else if !self.store.is_vault() {
+                        format!(
+                            "Saved {name} without the password: turn on Save password to set a master password first."
+                        )
+                    } else {
+                        format!(
+                            "Saved {name} without the password: turn on Save password to keep it."
+                        )
+                    };
+                    self.set_message(msg, Tone::Warning);
+                } else {
+                    self.set_message(format!("Saved {name}."), Tone::Muted);
+                }
+            }
             Err(e) => self.set_message(e, Tone::Danger),
         }
     }
@@ -581,6 +608,10 @@ impl Ui {
             Ok(g) => g,
             Err(e) => return self.set_message(e, Tone::Danger),
         };
+        let typed_any = !self.field(Field::Password).text.is_empty()
+            || !self.field(Field::GatewayPassword).text.is_empty();
+        let inherited = g.inherit.credentials;
+        let can_store = !inherited && self.save_password && self.store.is_vault();
         let old = self.group_edit.clone().flatten();
         if old.as_deref() != Some(g.path.as_str()) && self.store.group_index(&g.path).is_some() {
             return self.set_message(format!("A group {} already exists.", g.path), Tone::Danger);
@@ -597,7 +628,30 @@ impl Ui {
         self.group_edit = Some(Some(path.clone()));
         self.field_mut(Field::GroupPath).set(parent_of(&path));
         match self.store.save() {
-            Ok(()) => self.set_message(format!("Saved group {path}."), Tone::Muted),
+            Ok(()) => {
+                if typed_any && can_store {
+                    self.clear_secret(Field::Password);
+                    self.clear_secret(Field::GatewayPassword);
+                    self.set_message(format!("Saved group {path}."), Tone::Muted);
+                } else if typed_any {
+                    let msg = if inherited {
+                        format!(
+                            "Saved group {path}, but the typed password was not saved (credentials are inherited from the parent group)."
+                        )
+                    } else if !self.store.is_vault() {
+                        format!(
+                            "Saved group {path} without the password: turn on Save password to set a master password first."
+                        )
+                    } else {
+                        format!(
+                            "Saved group {path} without the password: turn on Save password to keep it."
+                        )
+                    };
+                    self.set_message(msg, Tone::Warning);
+                } else {
+                    self.set_message(format!("Saved group {path}."), Tone::Muted);
+                }
+            }
             Err(e) => self.set_message(e, Tone::Danger),
         }
     }
@@ -682,21 +736,25 @@ impl Ui {
         };
         let typed = zeroize::Zeroizing::new(self.field(Field::Password).text.clone());
         let typed_gw = zeroize::Zeroizing::new(self.field(Field::GatewayPassword).text.clone());
-        if !c.inherit.credentials
-            && self.save_password
-            && self.store.is_vault()
-            && (!typed.is_empty() || !typed_gw.is_empty())
-        {
+        let typed_any = !typed.is_empty() || !typed_gw.is_empty();
+        let can_store = !c.inherit.credentials && self.save_password && self.store.is_vault();
+        let mut save_err: Option<String> = None;
+        if can_store && typed_any {
             // Connecting with "Save password" on remembers what was typed.
             if let Some(i) = self.selected {
+                self.store.connections[i].inherit.credentials = false;
                 if !typed.is_empty() {
                     self.store.connections[i].password = c.password.clone();
                 }
                 if !typed_gw.is_empty() {
                     self.store.connections[i].gateway_password = c.gateway_password.clone();
                 }
-                if let Err(e) = self.store.save() {
-                    self.set_message(e, Tone::Danger);
+                match self.store.save() {
+                    Ok(()) => {
+                        self.clear_secret(Field::Password);
+                        self.clear_secret(Field::GatewayPassword);
+                    }
+                    Err(e) => save_err = Some(e),
                 }
             }
         }
@@ -728,7 +786,30 @@ impl Ui {
         } else {
             typed
         };
-        self.set_message(format!("Connecting to {}…", r.host), Tone::Muted);
+        if let Some(err) = save_err {
+            self.set_message(
+                format!(
+                    "Connecting to {}, but saving the password failed: {err}",
+                    r.host
+                ),
+                Tone::Danger,
+            );
+        } else if self.selected.is_some() && typed_any && !can_store {
+            let note = if c.inherit.credentials {
+                format!(
+                    "Connecting to {}… (typed password used for this session only; credentials are inherited).",
+                    r.host
+                )
+            } else {
+                format!(
+                    "Connecting to {}… (password not saved; turn on Save password to keep it).",
+                    r.host
+                )
+            };
+            self.set_message(note, Tone::Warning);
+        } else {
+            self.set_message(format!("Connecting to {}…", r.host), Tone::Muted);
+        }
         if self.selected.is_none() {
             // Not saved: the Home view offers to save it.
             self.home_note_unsaved(&c);
