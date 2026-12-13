@@ -35,7 +35,17 @@ pub fn list() -> Vec<LocalCamera> {
     {
         win::list()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::cameras()
+            .into_iter()
+            .map(|c| LocalCamera {
+                name: c.name,
+                link: c.link,
+            })
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 
@@ -153,6 +163,8 @@ pub struct MfCamera {
     samples: SharedSamples,
     #[cfg(windows)]
     capture: Option<win::Capture>,
+    #[cfg(target_os = "macos")]
+    mac_capture: Option<crate::macos::Camera>,
 }
 
 impl MfCamera {
@@ -162,6 +174,8 @@ impl MfCamera {
             samples: SharedSamples::default(),
             #[cfg(windows)]
             capture: None,
+            #[cfg(target_os = "macos")]
+            mac_capture: None,
         }
     }
 }
@@ -172,7 +186,7 @@ impl rdp::CameraBackend for MfCamera {
         win::media_types(&self.link)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn media_types(&mut self) -> Result<Vec<MediaType>, String> {
         let _ = &self.link;
         Err("no camera capture on this platform".into())
@@ -190,12 +204,26 @@ impl rdp::CameraBackend for MfCamera {
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn start(&mut self, _media_type: &MediaType) -> Result<(), String> {
         Err("no camera capture on this platform".into())
     }
 
+    #[cfg(target_os = "macos")]
+    fn media_types(&mut self) -> Result<Vec<MediaType>, String> {
+        crate::macos::camera_formats(&self.link)
+    }
+    #[cfg(target_os = "macos")]
+    fn start(&mut self, format: &MediaType) -> Result<(), String> {
+        self.stop();
+        self.mac_capture = Some(crate::macos::Camera::open(&self.link, format)?);
+        Ok(())
+    }
     fn sample(&mut self) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(target_os = "macos")]
+        if let Some(camera) = self.mac_capture.as_mut() {
+            return Ok(camera.read());
+        }
         let mut s = lock(&self.samples);
         if let Some(e) = s.failed.take() {
             return Err(e);
@@ -204,6 +232,10 @@ impl rdp::CameraBackend for MfCamera {
     }
 
     fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_capture = None;
+        }
         // Capture::drop shuts the media source down, releasing the camera.
         #[cfg(windows)]
         {

@@ -147,7 +147,7 @@ pub fn open(key: &VaultKey, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> 
 }
 
 /// Protects the derived key for "remember on this PC" (Windows DPAPI, current user).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn protect_key(key: &VaultKey) -> Option<Vec<u8>> {
     let mut plain = Zeroizing::new(Vec::with_capacity(32 + 28));
     plain.extend_from_slice(&key.key[..]);
@@ -155,12 +155,22 @@ pub fn protect_key(key: &VaultKey) -> Option<Vec<u8>> {
     plain.extend_from_slice(&key.params.t.to_le_bytes());
     plain.extend_from_slice(&key.params.p.to_le_bytes());
     plain.extend_from_slice(&key.params.salt);
-    dpapi::protect(&plain)
+    #[cfg(windows)]
+    {
+        dpapi::protect(&plain)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::protect(&plain)
+    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn unprotect_key(blob: &[u8]) -> Option<VaultKey> {
+    #[cfg(windows)]
     let plain = dpapi::unprotect(blob)?;
+    #[cfg(target_os = "macos")]
+    let plain = crate::macos::unprotect(blob)?;
     if plain.len() != 32 + 28 {
         return None;
     }
@@ -178,12 +188,12 @@ pub fn unprotect_key(blob: &[u8]) -> Option<VaultKey> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn protect_key(_key: &VaultKey) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn unprotect_key(_blob: &[u8]) -> Option<VaultKey> {
     None
 }

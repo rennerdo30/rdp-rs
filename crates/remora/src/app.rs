@@ -42,6 +42,10 @@ pub enum UserEvent {
     /// A session event: tab id, the serial of the worker that sent it.
     Session(u64, u64, session::Event),
     /// The frame hook saw the maximise button or window state change.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "native Windows frame hook event")
+    )]
     Frame,
     /// Key derivation for the vault finished (unlock or create).
     Vault(VaultResult),
@@ -198,7 +202,7 @@ struct Session {
     /// The latency meter while it measures (RDP-67).
     latency: std::cell::RefCell<Option<crate::latency::Run>>,
     /// The helper's picture stream while it shows (RDP-67).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     stream: std::cell::RefCell<Option<crate::stream_player::Player>>,
 }
 
@@ -633,7 +637,7 @@ impl App {
                 last_fb: None,
                 helper,
                 latency: Default::default(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 stream: Default::default(),
             },
         );
@@ -773,10 +777,52 @@ impl App {
         }
     }
 
+    fn close_tab(&mut self, id: u64) {
+        self.helper_closed(id);
+        self.spans.retain(|sp| sp.session != id);
+        self.pending_spans.retain(|p| p.spec.session != id);
+        if self.span_focus == Some(id) {
+            self.span_focus = None;
+        }
+        if let Some(mut s) = self.sessions.remove(&id) {
+            if let Some(tx) = s.cert_reply.take() {
+                let _ = tx.send(false);
+            }
+            if let Some(tx) = s.ssh_passphrase_reply.take() {
+                let _ = tx.send(None);
+            }
+            if let Some(w) = s.worker.as_mut() {
+                w.close();
+            }
+        }
+        if let Some(w) = &mut self.win {
+            if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
+                w.scroll_drag = None;
+            }
+            w.scroll_hover = None;
+            w.ui.remove_tab_volume(id);
+            w.ui.close_tab(id);
+        }
+        self.dirty();
+    }
+
     fn reconnect(&mut self, id: u64) {
-        let Some(cfg) = self.sessions.get(&id).map(|s| s.cfg.clone()) else {
+        let saved = self
+            .win
+            .as_ref()
+            .and_then(|w| w.ui.resolved_connection_for_tab(id));
+        let Some(mut cfg) = self.sessions.get(&id).map(|s| s.cfg.clone()) else {
             return;
         };
+        if let Some(r) = saved {
+            refresh_reconnect_cfg(&mut cfg, &r);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.cfg = cfg.clone();
+            }
+            if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
+                t.live = ui::Live::for_config(&cfg);
+            }
+        }
         self.reconnect_with(id, cfg);
         if let Some(t) = self.win.as_mut().and_then(|w| w.ui.tab_mut(id)) {
             t.redirected_to = None;
@@ -987,6 +1033,17 @@ impl App {
                 apps,
                 jump,
             } => {
+                // Close any stale failed tab for the same connection so fixing
+                // credentials via "Edit connection" -> "Connect" replaces it
+                // instead of leaving an outdated failed tab behind.
+                let stale_failed: Vec<u64> = self
+                    .win
+                    .as_ref()
+                    .map(|w| w.ui.failed_tabs_for(&name, &cfg.host))
+                    .unwrap_or_default();
+                for old_id in stale_failed {
+                    self.close_tab(old_id);
+                }
                 if let Some(j) = jump {
                     // RDP-88: the stream goes through the jump host; new
                     // host keys and encrypted key passphrases prompt in the session tab.
@@ -1147,34 +1204,7 @@ impl App {
                 }
                 self.reconnect(id)
             }
-            Action::CloseTab(id) => {
-                self.helper_closed(id);
-                self.spans.retain(|sp| sp.session != id);
-                self.pending_spans.retain(|p| p.spec.session != id);
-                if self.span_focus == Some(id) {
-                    self.span_focus = None;
-                }
-                if let Some(mut s) = self.sessions.remove(&id) {
-                    if let Some(tx) = s.cert_reply.take() {
-                        let _ = tx.send(false);
-                    }
-                    if let Some(tx) = s.ssh_passphrase_reply.take() {
-                        let _ = tx.send(None);
-                    }
-                    if let Some(w) = s.worker.as_mut() {
-                        w.close();
-                    }
-                }
-                if let Some(w) = &mut self.win {
-                    if w.scroll_drag.is_some_and(|(sid, _)| sid == id) {
-                        w.scroll_drag = None;
-                    }
-                    w.scroll_hover = None;
-                    w.ui.remove_tab_volume(id);
-                    w.ui.close_tab(id);
-                }
-                self.dirty();
-            }
+            Action::CloseTab(id) => self.close_tab(id),
             Action::SetSound(id, on) => {
                 let r = self.sessions.get(&id).map(|s| s.controls.set_sound(on));
                 self.toggle_result(id, r, on, "Sound", |t| t.sound = false);
@@ -1348,13 +1378,7 @@ impl App {
             Action::CheckUpdatesNow => {
                 if !remora_update::is_installed_copy() {
                     if let Some(m) = &mut self.win {
-                        m.ui.settings_done(
-                            false,
-                            format!(
-                                "This copy was not installed by the setup; new versions are on {}",
-                                remora_update::RELEASE_PAGE
-                            ),
-                        );
+                        m.ui.settings_done(false, remora_update::not_installed_message());
                     }
                     return self.dirty();
                 }
@@ -1459,6 +1483,17 @@ impl App {
                         }
                     });
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let proxy = std::sync::Mutex::new(self.proxy.clone());
+                    crate::picker::pick_folder(self.hwnd(), move |path| {
+                        if let Some(path) = path
+                            && let Ok(p) = proxy.lock()
+                        {
+                            let _ = p.send_event(UserEvent::PickedRecordingDir(path));
+                        }
+                    });
+                }
             }
             Action::ResetRecordingDir => {
                 self.settings.recording_dir = None;
@@ -1493,7 +1528,7 @@ impl App {
                             .and_then(crate::vault::protect_key);
                     let r = match (on, path) {
                         (true, Some(p)) => blob
-                            .ok_or("Windows could not protect the key".to_string())
+                            .ok_or("Could not protect the key".to_string())
                             .and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())),
                         (false, Some(p)) => match std::fs::remove_file(&p) {
                             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -2087,7 +2122,7 @@ impl App {
         if ev.state != ElementState::Pressed {
             return None;
         }
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         Some(match &ev.logical_key {
             WKey::Named(n) => match n {
                 NamedKey::Tab if ctrl && self.mods.shift_key() => Key::PrevTab,
@@ -2537,7 +2572,10 @@ impl App {
                         m.ui.active_tab()
                             .filter(|t| t.id == id)
                             .map_or(DisplayMode::Resize, |t| t.display_mode);
-                    match mode {
+                    let effective = self
+                        .active_session_fb_size(id)
+                        .map_or(mode, |(fw, fh)| mode.effective(area, fw, fh));
+                    match effective {
                         DisplayMode::Resize => false,
                         DisplayMode::SmartSize => self
                             .active_session_fb_size(id)
@@ -2640,6 +2678,53 @@ impl App {
     }
 }
 
+/// Refreshes a tab's cached `Config` from its saved (resolved) connection so
+/// clicking **Retry** after editing credentials or settings uses the latest
+/// values instead of the stale ones captured when the tab was first opened.
+///
+/// If the saved connection does not store a password, the session's existing
+/// in-memory password (entered when opening the tab) is preserved so transient
+/// network reconnects keep working.
+fn refresh_reconnect_cfg(cfg: &mut Config, r: &crate::store::Connection) {
+    cfg.port = r.port;
+    cfg.username = r.user.clone();
+    if let Some(pw) = r.password.as_deref()
+        && !pw.is_empty()
+    {
+        cfg.password = pw.to_string();
+    }
+    cfg.bitmap_cache_dir = crate::settings::bitmap_cache_dir(&r.host, r.port);
+    cfg.legacy_security = r.legacy_security;
+    cfg.admin_console = r.admin_console;
+    let trim_opt = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    cfg.alternate_shell = trim_opt(&r.alternate_shell);
+    cfg.working_dir = trim_opt(&r.working_dir);
+    #[cfg(windows)]
+    {
+        cfg.auth = r.kerberos.then(crate::sspi::factory);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cfg.auth = r.kerberos.then(crate::macos::auth_factory);
+    }
+    cfg.gateway = crate::ui::parse_gateway(&r.gateway).map(|gw| {
+        let gw_user = {
+            let u = r.gateway_user.trim();
+            if u.is_empty() { r.user.as_str() } else { u }
+        };
+        let gw_pass = r.gateway_password.as_deref().unwrap_or(&cfg.password);
+        let mut g = rdp::GatewayConfig::new(&gw.0, gw_user, gw_pass);
+        g.port = gw.1;
+        if r.gateway_rpc {
+            g.transport = rdp::gateway::GatewayTransport::Rpc;
+        }
+        g
+    });
+}
+
 /// Makes the Home thumbnails of these sessions from their framebuffers.
 fn make_thumbs(ui: &mut Ui, sessions: &HashMap<u64, Session>, ids: &[u64]) {
     let Some((tw, th)) = ui.thumb_target() else {
@@ -2690,7 +2775,7 @@ fn blit_session(
     colors: ScrollbarColors,
     letterbox: u32,
 ) -> Option<Rect> {
-    match mode {
+    match mode.effective(area, fb.width, fb.height) {
         DisplayMode::Resize => {
             *scroll = ScrollState::default();
             scale::blit_1to1(fb, frame, frame_w, area, clip, ScrollState::default(), only)
@@ -2730,7 +2815,12 @@ impl ApplicationHandler<UserEvent> for App {
             let Some(tab) = m.ui.active_tab().filter(|t| t.id == id) else {
                 return false;
             };
-            match tab.display_mode {
+            let effective = self
+                .active_session_fb_size(id)
+                .map_or(tab.display_mode, |(fw, fh)| {
+                    tab.display_mode.effective(area, fw, fh)
+                });
+            match effective {
                 DisplayMode::Resize => false,
                 DisplayMode::SmartSize => true,
                 DisplayMode::Actual => {
@@ -4490,6 +4580,7 @@ fn show_in_explorer(file: &std::path::Path) {
         return;
     };
     let _ = std::fs::create_dir_all(dir);
+    #[cfg(windows)]
     let args = if file.exists() {
         format!("/select,\"{}\"", file.display())
     } else {
@@ -4520,7 +4611,15 @@ fn show_in_explorer(file: &std::path::Path) {
             rdp::trace!("ui: Explorer did not start for {args}: code {}", r as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(if file.exists() {
+            vec![std::ffi::OsStr::new("-R"), file.as_os_str()]
+        } else {
+            vec![dir.as_os_str()]
+        })
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open")
         .arg(dir)
         .stdin(std::process::Stdio::null())
@@ -4597,8 +4696,36 @@ mod tests {
             border: 0x1e232b,
         };
 
-        // 1. Resize mode blits 1:1 and clears scroll offset
+        // 1a. Resize mode blits 1:1 when the server delivers the requested size
+        let mut exact_fb = rdp::Framebuffer::new(80, 60);
+        for y in 0..60 {
+            for x in 0..80 {
+                exact_fb.pixels[y * 80 + x] = ((x as u32 * 3) << 16) | ((y as u32 * 4) << 8) | 0x40;
+            }
+        }
         let mut frame = vec![0x010203u32; 120 * 100];
+        let mut scroll = ScrollState { x: 15, y: 8 };
+        let written = blit_session(
+            &exact_fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Resize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(scroll, ScrollState::default());
+        assert_eq!(frame[10 * 120 + 10], exact_fb.pixels[0]);
+
+        // 1b. Resize mode scales to fit when the server delivers a different size
+        let mut frame = vec![0x111111u32; 120 * 100];
         let mut scroll = ScrollState { x: 15, y: 8 };
         let written = blit_session(
             &fb,
@@ -4615,9 +4742,10 @@ mod tests {
             colors,
             0x0a0c10,
         );
-        assert_eq!(written, Some(Rect::new(10, 10, 40, 20)));
+        assert_eq!(written, Some(area));
         assert_eq!(scroll, ScrollState::default());
-        assert_eq!(frame[10 * 120 + 10], fb.pixels[0]);
+        assert_eq!(frame[10 * 120 + 10], 0x0a0c10, "top letterbox bar");
+        assert_eq!(frame[69 * 120 + 10], 0x0a0c10, "bottom letterbox bar");
 
         // 2. SmartSize fills letterbox bars and scales to fit 80x40 centered vertically
         let mut frame = vec![0x111111u32; 120 * 100];
@@ -4814,5 +4942,52 @@ mod tests {
                 "unexpected {bad}"
             );
         }
+    }
+
+    #[test]
+    fn refresh_reconnect_cfg_updates_credentials_and_keeps_ephemeral_password() {
+        let mut cfg = Config::new("192.168.1.12", "old-user", "old-pw");
+        cfg.port = 3389;
+
+        // 1. Saved connection with a newly updated password, user, port, and gateway
+        let updated = crate::store::Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: Some("new-pw".into()),
+            gateway: "rdg.example:4443".into(),
+            gateway_user: "gw-user".into(),
+            gateway_password: Some("gw-pw".into()),
+            gateway_rpc: true,
+            legacy_security: true,
+            admin_console: true,
+            ..Default::default()
+        };
+        refresh_reconnect_cfg(&mut cfg, &updated);
+        assert_eq!(cfg.username, "rennerdo30");
+        assert_eq!(cfg.password, "new-pw");
+        assert_eq!(cfg.port, 3390);
+        assert!(cfg.legacy_security);
+        assert!(cfg.admin_console);
+        let gw = cfg.gateway.as_ref().expect("gateway refreshed");
+        assert_eq!(gw.host, "rdg.example");
+        assert_eq!(gw.port, 4443);
+        assert_eq!(gw.username, "gw-user");
+        assert_eq!(gw.password, "gw-pw");
+        assert_eq!(gw.transport, rdp::gateway::GatewayTransport::Rpc);
+
+        // 2. Saved connection without a stored password preserves the session's typed password
+        let without_saved_pw = crate::store::Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: None,
+            ..Default::default()
+        };
+        refresh_reconnect_cfg(&mut cfg, &without_saved_pw);
+        assert_eq!(cfg.password, "new-pw");
+        assert!(cfg.gateway.is_none());
     }
 }

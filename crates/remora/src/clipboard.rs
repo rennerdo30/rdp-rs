@@ -24,9 +24,15 @@ pub fn read_text() -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read_text() -> Option<String> {
     None
+}
+
+/// Read the native pasteboard for pasting into connection fields.
+#[cfg(target_os = "macos")]
+pub fn read_text() -> Option<String> {
+    crate::macos::clipboard_text()
 }
 
 /// Clipboard backend for the `cliprdr` channel on Windows. Runs on the
@@ -195,7 +201,7 @@ impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     fn sequence(&mut self) -> u32 {
         0
@@ -208,6 +214,70 @@ impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
     }
     fn read_files(&mut self) -> Option<Vec<PathBuf>> {
         None
+    }
+}
+
+// Text-only pasteboard sharing. File and image sharing remain Windows-only.
+#[cfg(target_os = "macos")]
+impl rdp::cliprdr::ClipboardBackend for WindowsClipboard {
+    fn sequence(&mut self) -> u32 {
+        crate::macos::clipboard_sequence()
+    }
+    fn read_text(&mut self) -> Option<String> {
+        if self.owns_clipboard() {
+            None
+        } else {
+            read_text()
+        }
+    }
+    fn write_text(&mut self, text: &str) -> bool {
+        crate::macos::clipboard_write(text)
+    }
+    fn read_files(&mut self) -> Option<Vec<PathBuf>> {
+        if self.owns_clipboard() {
+            return None;
+        }
+        let files = crate::macos::clipboard_files();
+        (!files.is_empty()).then_some(files)
+    }
+    fn supports_files(&self) -> bool {
+        true
+    }
+    fn write_files(&mut self, paths: &[PathBuf]) -> bool {
+        crate::macos::clipboard_write_files(paths)
+    }
+    fn read_png(&mut self) -> Option<Vec<u8>> {
+        if self.owns_clipboard() {
+            None
+        } else {
+            crate::macos::clipboard_png()
+        }
+    }
+    fn available(&mut self) -> rdp::cliprdr::LocalFormats {
+        if self.owns_clipboard() {
+            return Default::default();
+        }
+        rdp::cliprdr::LocalFormats {
+            text: read_text().is_some(),
+            files: !crate::macos::clipboard_files().is_empty(),
+            png: crate::macos::clipboard_png().is_some(),
+            ..Default::default()
+        }
+    }
+
+    fn lazy_remote(&self) -> bool {
+        true
+    }
+    fn remote_offer(&mut self, offer: Option<rdp::cliprdr::RemoteOffer>) {
+        if let Some(offer) = offer {
+            self.offered = Some(offer.id);
+            crate::macos::clipboard::offer(offer);
+        } else if let Some(id) = self.offered.take() {
+            crate::macos::clipboard::withdraw(id);
+        }
+    }
+    fn owns_clipboard(&mut self) -> bool {
+        crate::macos::clipboard::owns(self.offered)
     }
 }
 

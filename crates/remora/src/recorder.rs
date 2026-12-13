@@ -1115,7 +1115,12 @@ mod sink {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod sink {
+    pub use crate::macos::Recorder as Sink;
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod sink {
     use std::path::Path;
 

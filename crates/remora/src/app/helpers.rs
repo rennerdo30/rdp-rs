@@ -117,7 +117,7 @@ impl App {
                 }
                 continue;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let HelperEvent::StreamState { state, .. } = &ev
                 && *state != 0
             {
@@ -244,7 +244,7 @@ impl App {
 
     /// Starts or stops the helper's picture stream on a tab (RDP-67).
     pub(super) fn toggle_stream(&mut self, id: u64) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let Some(s) = self.sessions.get(&id) else {
                 return;
@@ -297,7 +297,7 @@ impl App {
             }
             self.dirty();
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = id;
     }
 
@@ -340,13 +340,13 @@ impl App {
                             let mut text = report.summary();
                             // With the helper picture on, its own stages;
                             // RDP's decoder keeps running and would mislead.
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             let stream = s
                                 .stream
                                 .borrow()
                                 .as_ref()
                                 .and_then(|p| p.stage_times().summary());
-                            #[cfg(not(windows))]
+                            #[cfg(not(any(windows, target_os = "macos")))]
                             let stream: Option<String> = None;
                             if let Some(st) = stream {
                                 text += &format!("; {st}");

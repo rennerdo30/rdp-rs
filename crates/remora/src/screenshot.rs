@@ -175,11 +175,16 @@ pub fn copy_to_clipboard(fb: &rdp::Framebuffer) -> Result<(), String> {
 }
 
 /// Copies `fb` onto the system clipboard (`CF_DIB`, Windows only).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[allow(dead_code, reason = "used by Wave 2.6 toolbar Screenshot UI (RDP-106)")]
 pub fn copy_to_clipboard(fb: &rdp::Framebuffer) -> Result<(), String> {
     let _ = build_cf_dib(fb)?;
     Err("copying screenshots to the clipboard is only supported on Windows".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn copy_to_clipboard(fb: &rdp::Framebuffer) -> Result<(), String> {
+    crate::macos::clipboard_write_png(&encode_png(fb)?)
 }
 
 #[cfg(test)]

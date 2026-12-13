@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(target_os = "macos"))]
 use rdp::rdpdr::printer::{PrintBackend, PrintFormat, PrinterInfo};
 
 /// Print backend on the Windows spooler. Runs on the session worker; every
@@ -14,8 +15,11 @@ use rdp::rdpdr::printer::{PrintBackend, PrintFormat, PrinterInfo};
 #[derive(Default)]
 pub struct WindowsSpooler {
     /// Job handle to the printer handle its document was started on.
+    #[cfg(windows)]
     jobs: HashMap<u64, usize>,
-    next: u64,
+    pub(crate) next: u64,
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_jobs: HashMap<u64, crate::macos::printing::Job>,
 }
 
 #[cfg(windows)]
@@ -48,7 +52,7 @@ impl PrintBackend for WindowsSpooler {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl PrintBackend for WindowsSpooler {
     fn printers(&mut self) -> Vec<PrinterInfo> {
         Vec::new()

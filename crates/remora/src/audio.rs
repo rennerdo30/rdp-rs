@@ -81,8 +81,10 @@ pub struct WaveOut {
     format: Option<PcmFormat>,
     #[cfg_attr(not(windows), allow(dead_code))]
     opened_on: u32,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     scratch: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    mac_device: Option<crate::macos::Audio>,
     #[cfg(windows)]
     last_reopen: Option<Instant>,
 }
@@ -108,14 +110,16 @@ impl WaveOut {
             audio_tap,
             format: None,
             opened_on: DEFAULT_DEVICE,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             scratch: Vec::new(),
+            #[cfg(target_os = "macos")]
+            mac_device: None,
             #[cfg(windows)]
             last_reopen: None,
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn forward_tap(&self, format: &PcmFormat, samples: &[u8]) {
         if samples.is_empty() {
             return;
@@ -240,7 +244,7 @@ impl AudioBackend for WaveOut {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl AudioBackend for WaveOut {
     fn open(&mut self, _format: &PcmFormat) -> Result<(), String> {
         Err("no audio output on this platform".into())
@@ -635,7 +639,11 @@ pub fn output_devices() -> Vec<String> {
     {
         win::devices()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::audio_devices(false)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 
@@ -646,6 +654,39 @@ pub fn device_index(name: Option<&str>) -> Option<u32> {
         .iter()
         .position(|d| d == name)
         .map(|i| i as u32)
+}
+
+#[cfg(target_os = "macos")]
+impl AudioBackend for WaveOut {
+    fn open(&mut self, format: &PcmFormat) -> Result<(), String> {
+        self.close();
+        let device = self.speaker.load(Ordering::Relaxed);
+        self.mac_device = Some(crate::macos::Audio::open(format, false, device)?);
+        self.format = Some(*format);
+        self.opened_on = device;
+        Ok(())
+    }
+    fn write(&mut self, samples: &[u8]) -> Result<(), String> {
+        let format = self.format.ok_or("Audio device is not open")?;
+        self.forward_tap(&format, samples);
+        if self.speaker.load(Ordering::Relaxed) != self.opened_on {
+            self.open(&format)?;
+        }
+        scale_pcm(
+            &format,
+            samples,
+            get_volume(&self.volume),
+            &mut self.scratch,
+        );
+        self.mac_device
+            .as_mut()
+            .ok_or("Audio device is not open")?
+            .write(&self.scratch)
+    }
+    fn close(&mut self) {
+        self.mac_device = None;
+        self.format = None;
+    }
 }
 
 #[cfg(test)]

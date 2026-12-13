@@ -164,7 +164,20 @@ fn pick(kind: Pick, owner: isize) -> Vec<PathBuf> {
         };
         one.into_iter().collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = owner;
+        let (kind, name) = match kind {
+            Pick::Folder | Pick::DownloadFolder => (0, String::new()),
+            Pick::SaveBackup => (1, "remora-connections.rdpbackup".into()),
+            Pick::SaveRdp(stem) => (2, format!("{}.rdp", sanitize_filename(&stem))),
+            Pick::SaveScreenshot(stem) => (3, format!("{}.png", sanitize_filename(&stem))),
+            Pick::Files => (5, String::new()),
+            Pick::OpenBackup | Pick::Invitation => (4, String::new()),
+        };
+        crate::macos::pick(kind, &name)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (kind, owner);
         Vec::new()

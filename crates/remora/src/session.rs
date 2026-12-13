@@ -244,6 +244,10 @@ fn run(
     if cfg.h264.is_none() {
         cfg.h264 = Some(crate::h264_mf::factory());
     }
+    #[cfg(target_os = "macos")]
+    if cfg.h264.is_none() {
+        cfg.h264 = Some(crate::macos::h264_factory());
+    }
     // Steps go to the UI; the last one reached explains a failure.
     let reached = Arc::new(Mutex::new(None::<rdp::ConnectStep>));
     {
@@ -420,14 +424,24 @@ fn redirect_target(next: &Config) -> String {
 }
 
 pub fn key_event(ev: &winit::event::KeyEvent) -> Option<InputEvent> {
+    #[cfg(not(target_os = "macos"))]
     use winit::platform::scancode::PhysicalKeyExtScancode;
-    let code = ev.physical_key.to_scancode()?;
-    // Windows reports extended keys with an E0 prefix in the high byte.
-    let extended = code & 0xFF00 == 0xE000;
-    let scancode = (code & 0xFF) as u8;
-    if scancode == 0 {
-        return None;
-    }
+    #[cfg(target_os = "macos")]
+    let (scancode, extended) = match ev.physical_key {
+        winit::keyboard::PhysicalKey::Code(key) => crate::macos::keys::scancode(key)?,
+        _ => return None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (scancode, extended) = {
+        let code = ev.physical_key.to_scancode()?;
+        // Windows reports extended keys with an E0 prefix in the high byte.
+        let extended = code & 0xFF00 == 0xE000;
+        let scancode = (code & 0xFF) as u8;
+        if scancode == 0 {
+            return None;
+        }
+        (scancode, extended)
+    };
     Some(InputEvent::Key {
         scancode,
         extended,
@@ -534,7 +548,12 @@ fn local_toggles() -> Option<u8> {
 }
 
 /// winit does not tell the lock states: the remote keeps its own.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn local_toggles() -> Option<u8> {
+    Some(crate::macos::lock_state())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn local_toggles() -> Option<u8> {
     None
 }

@@ -458,7 +458,24 @@ pub fn local_work_area() -> Option<([u16; 4], [u16; 4])> {
     Some((u(work), u(taskbar_rect([0, 0, w, h], work))))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn local_work_area() -> Option<([u16; 4], [u16; 4])> {
+    let m = crate::macos::monitors().into_iter().find(|m| m.primary)?;
+    let u = |a: [i32; 4]| a.map(|v| v.clamp(0, u16::MAX as i32) as u16);
+    Some((
+        u(m.work),
+        u(taskbar_rect(
+            [
+                m.left,
+                m.top,
+                m.left + m.width as i32,
+                m.top + m.height as i32,
+            ],
+            m.work,
+        )),
+    ))
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn local_work_area() -> Option<([u16; 4], [u16; 4])> {
     None
 }
@@ -591,7 +608,9 @@ fn set_region(win: &Window, region: &Option<Vec<(i32, i32, i32, i32)>>) {
             SetWindowRgn(h as _, rgn, 1);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    crate::macos::window_region(win, region);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (win, region);
 }
 
@@ -610,7 +629,9 @@ fn set_no_activate(win: &Window) {
             SetWindowLongPtrW(h as _, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    crate::macos::window_no_activate(win);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = win;
 }
 
@@ -726,9 +747,13 @@ fn open(
         }
         a
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = owner;
     let window = el.create_window(attrs).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if let Some(owner) = owner {
+        crate::macos::window_owner(&window, owner);
+    }
     if p.no_activate {
         set_no_activate(&window);
     }

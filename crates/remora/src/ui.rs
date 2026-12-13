@@ -77,7 +77,12 @@ pub fn load_fonts(te: &mut TextEngine) -> Option<Fonts> {
             r"C:\Windows\Fonts\segoeuib.ttf",
         ],
     );
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (ui, semi): (P, P) = (
+        &["/System/Library/Fonts/Supplemental/Arial.ttf"],
+        &["/System/Library/Fonts/Supplemental/Arial Bold.ttf"],
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (ui, semi): (P, P) = (
         &[
             "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
@@ -1956,6 +1961,32 @@ impl Ui {
         self.store.is_locked()
     }
 
+    /// Resolves the saved connection matching a tab's `(name, host)`, if any.
+    pub fn resolved_connection_for_tab(&self, id: u64) -> Option<Connection> {
+        let t = self.tabs.iter().find(|t| t.id == id)?;
+        let c = self
+            .store
+            .connections
+            .iter()
+            .find(|c| c.name == t.name && c.host == t.host)?;
+        Some(self.store.resolve(c))
+    }
+
+    /// Non-spanned, non-detached failed tabs matching `(name, host)`.
+    pub fn failed_tabs_for(&self, name: &str, host: &str) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                t.name == name
+                    && t.host == host
+                    && matches!(t.state, TabState::Failed(_))
+                    && !t.spanned
+                    && !t.detached
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
     /// Shows the SSH jump-host key passphrase prompt in tab `id`.
     pub fn open_ssh_passphrase(&mut self, id: u64, prompt: SshPassphrasePrompt) {
         self.clear_secret(Field::SshPassphrase);
@@ -2773,7 +2804,7 @@ fn field_text(f: Field) -> f32 {
 }
 
 /// "host" or "host:port" (443 by default); None when empty.
-fn parse_gateway(text: &str) -> Option<(String, u16)> {
+pub(crate) fn parse_gateway(text: &str) -> Option<(String, u16)> {
     let t = text.trim();
     if t.is_empty() {
         return None;
@@ -2904,6 +2935,10 @@ fn session_action(r: &Connection, password: &str, app: Option<&AppEntry>) -> Act
     #[cfg(windows)]
     if r.kerberos {
         cfg.auth = Some(crate::sspi::factory());
+    }
+    #[cfg(target_os = "macos")]
+    if r.kerberos {
+        cfg.auth = Some(crate::macos::auth_factory());
     }
     if let Some(gw) = parse_gateway(&r.gateway) {
         let gw_user = {
@@ -3554,7 +3589,13 @@ mod tests {
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
+                #[cfg(not(target_os = "macos"))]
                 assert!(args.ends_with(&["-l", "ops", "--", "web1.lab"].map(String::from)));
+                #[cfg(target_os = "macos")]
+                {
+                    assert_eq!(l.program, std::path::PathBuf::from("/usr/bin/osascript"));
+                    assert!(args[1].contains("'-l' 'ops' '--' 'web1.lab'"));
+                }
             }
             None => assert_eq!(m.message.clone().unwrap().0, crate::ssh_launch::NO_SSH),
             _ => panic!("expected OpenSsh"),
@@ -4030,5 +4071,155 @@ mod tests {
         }
         assert!(m.field(Field::SshPassphrase).text.is_empty());
         assert!(m.tab_mut(tab_id).unwrap().ssh_passphrase.is_none());
+    }
+
+    #[test]
+    fn editor_warns_instead_of_silently_dropping_unsaved_passwords() {
+        let dir =
+            std::env::temp_dir().join(format!("remora-editor-pw-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Vault open, Save password OFF: Save warns and does not store password.
+        let (store, key) = Store::vault_in(
+            &dir,
+            vec![Connection {
+                name: "mac mini".into(),
+                host: "192.168.1.12".into(),
+                port: 3390,
+                user: "rennerdo30".into(),
+                ..Default::default()
+            }],
+        );
+        let mut m = Ui::new(store, 1.0);
+        m.select(0);
+        assert!(!m.save_password);
+        m.field_mut(Field::Password).set("typed-pw");
+        m.activate(Hit::Save);
+        assert_eq!(m.store.connections[0].password, None);
+        let (msg, tone) = m.message.clone().expect("warning message");
+        assert_eq!(tone, Tone::Warning);
+        assert!(msg.contains("without the password"), "{msg}");
+
+        // 2. Connect with Save password OFF still connects with typed password,
+        //    and warns that it was not saved.
+        match m.activate(Hit::Connect) {
+            Some(Action::Connect { cfg, .. }) => assert_eq!(cfg.password, "typed-pw"),
+            _ => panic!("expected Connect"),
+        }
+        assert_eq!(m.store.connections[0].password, None);
+        let (msg, tone) = m.message.clone().expect("connect warning");
+        assert_eq!(tone, Tone::Warning);
+        assert!(msg.contains("password not saved"), "{msg}");
+
+        // 3. Turn Save password ON -> Save persists to vault.bin and clears plaintext field.
+        m.activate(Hit::SavePassword);
+        assert!(m.save_password);
+        m.field_mut(Field::Password).set("persisted-pw");
+        m.activate(Hit::Save);
+        assert_eq!(
+            m.store.connections[0].password.as_deref(),
+            Some("persisted-pw")
+        );
+        assert!(
+            m.field(Field::Password).text.is_empty(),
+            "saved password field should be cleared"
+        );
+        assert_eq!(m.message.as_ref().map(|x| x.1), Some(Tone::Muted));
+        let reopened = Store::reopen_vault(&dir, key.clone());
+        assert_eq!(
+            reopened.connections[0].password.as_deref(),
+            Some("persisted-pw"),
+            "saved password must survive GUI restart"
+        );
+
+        // 4. Connect with Save password ON updates vault.bin and clears the field.
+        m.field_mut(Field::Password).set("updated-on-connect");
+        match m.activate(Hit::Connect) {
+            Some(Action::Connect { cfg, .. }) => assert_eq!(cfg.password, "updated-on-connect"),
+            _ => panic!("expected Connect"),
+        }
+        assert_eq!(
+            m.store.connections[0].password.as_deref(),
+            Some("updated-on-connect")
+        );
+        assert!(m.field(Field::Password).text.is_empty());
+        let reopened = Store::reopen_vault(&dir, key);
+        assert_eq!(
+            reopened.connections[0].password.as_deref(),
+            Some("updated-on-connect"),
+            "password updated on Connect must survive GUI restart"
+        );
+
+        // 5. Inherited credentials: Save warns instead of silently dropping typed password.
+        m.store.groups.push(crate::store::Group {
+            path: "Lab".into(),
+            user: "lab-user".into(),
+            password: Some("group-pw".into()),
+            ..Default::default()
+        });
+        m.store.connections[0].group = "Lab".into();
+        m.store.connections[0].inherit.credentials = true;
+        m.select(0);
+        m.field_mut(Field::Password).set("ignored-pw");
+        m.activate(Hit::Save);
+        let (msg, tone) = m.message.clone().expect("inherited warning");
+        assert_eq!(tone, Tone::Warning);
+        assert!(msg.contains("inherited"), "{msg}");
+
+        // 6. Vault write error on Connect is surfaced rather than overwritten by "Connecting to...".
+        let mut unwritable = Store::memory(vec![Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: Some("old".into()),
+            ..Default::default()
+        }]);
+        unwritable.vault_sample();
+        let mut m2 = Ui::new(unwritable, 1.0);
+        m2.select(0);
+        m2.field_mut(Field::Password).set("new");
+        assert!(matches!(
+            m2.activate(Hit::Connect),
+            Some(Action::Connect { .. })
+        ));
+        let (msg, tone) = m2.message.clone().expect("save error message");
+        assert_eq!(tone, Tone::Danger);
+        assert!(msg.contains("saving the password failed"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_connection_for_tab_and_failed_tabs_for_match_saved_entries() {
+        let mut store = Store::memory(vec![Connection {
+            name: "mac mini".into(),
+            host: "192.168.1.12".into(),
+            port: 3390,
+            user: "rennerdo30".into(),
+            password: Some("fresh-pw".into()),
+            ..Default::default()
+        }]);
+        store.vault_sample();
+        let mut m = Ui::new(store, 1.0);
+        m.open_tab(1, "mac mini".into(), "192.168.1.12".into(), true);
+        m.open_tab(2, "mac mini".into(), "192.168.1.12".into(), true);
+        m.tab_mut(1).unwrap().state = TabState::Failed("wrong password".into());
+        m.tab_mut(2).unwrap().state = TabState::Connected {
+            width: 1600,
+            height: 900,
+            bpp: 32,
+        };
+
+        let resolved = m
+            .resolved_connection_for_tab(1)
+            .expect("resolves matching saved connection");
+        assert_eq!(resolved.password.as_deref(), Some("fresh-pw"));
+        assert_eq!(
+            m.failed_tabs_for("mac mini", "192.168.1.12"),
+            vec![1],
+            "only failed tabs are replaced on reconnect"
+        );
     }
 }

@@ -41,9 +41,33 @@ impl DisplayMode {
     /// One short line describing what the choice does.
     pub fn hint(self) -> &'static str {
         match self {
-            DisplayMode::Resize => "Resizes remote desktop with window.",
+            DisplayMode::Resize => "Resizes desktop to window, or scales.",
             DisplayMode::SmartSize => "Scales desktop to fit the window.",
             DisplayMode::Actual => "1:1 pixels with scrollbars if larger.",
+        }
+    }
+
+    /// Effective rendering and pointer-mapping mode for a framebuffer of
+    /// `(fb_w, fb_h)` inside `area`.
+    ///
+    /// In [`DisplayMode::Resize`], when the server delivers the requested size
+    /// (allowing the 1-pixel even-width rounding RDP requires), pixels blit 1:1
+    /// with zero scaling. If the server does not support dynamic resize or
+    /// delivers a different size (for example a fixed-resolution macOS host, or
+    /// while a resize is pending), this falls back to aspect-preserving
+    /// [`DisplayMode::SmartSize`] scaling so the picture fills the window.
+    pub fn effective(self, area: Rect, fb_w: usize, fb_h: usize) -> DisplayMode {
+        match self {
+            DisplayMode::Resize if area.w > 0 && area.h > 0 && fb_w > 0 && fb_h > 0 => {
+                let aw = area.w as usize;
+                let ah = area.h as usize;
+                if fb_h == ah && (fb_w == aw || fb_w == (aw & !1)) {
+                    DisplayMode::Resize
+                } else {
+                    DisplayMode::SmartSize
+                }
+            }
+            other => other,
         }
     }
 }
@@ -736,7 +760,7 @@ pub fn window_to_session(
     }
     let max_fx = (fb_w - 1).min(u16::MAX as usize) as i32;
     let max_fy = (fb_h - 1).min(u16::MAX as usize) as i32;
-    match mode {
+    match mode.effective(area, fb_w, fb_h) {
         DisplayMode::Resize => {
             if !dragging && !area.contains(x, y) {
                 return None;
@@ -1226,5 +1250,54 @@ mod tests {
         );
         assert_eq!(hit, Some(Rect::new(12, 6, 3, 3)));
         assert_eq!(frame[7 * 30 + 13], 0xabcdef);
+    }
+
+    #[test]
+    fn resize_mode_scales_when_server_delivers_different_size() {
+        let even_area = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            DisplayMode::Resize.effective(even_area, 1920, 1080),
+            DisplayMode::Resize,
+            "exact size stays 1:1"
+        );
+        let odd_area = Rect::new(0, 0, 1921, 1080);
+        assert_eq!(
+            DisplayMode::Resize.effective(odd_area, 1920, 1080),
+            DisplayMode::Resize,
+            "1-px even-width RDP rounding stays 1:1"
+        );
+        assert_eq!(
+            DisplayMode::Resize.effective(even_area, 1600, 900),
+            DisplayMode::SmartSize,
+            "smaller fixed-size server scales to fit"
+        );
+        assert_eq!(
+            DisplayMode::Resize.effective(even_area, 2560, 1440),
+            DisplayMode::SmartSize,
+            "larger fixed-size server scales down to fit"
+        );
+        assert_eq!(
+            DisplayMode::Actual.effective(even_area, 1600, 900),
+            DisplayMode::Actual,
+            "Actual mode never switches to scaling"
+        );
+
+        // Pointer mapping in Resize mode maps through the scaled fit rect on mismatch
+        let area = Rect::new(0, 0, 1600, 900);
+        assert_eq!(
+            window_to_session(
+                DisplayMode::Resize,
+                area,
+                800,
+                450,
+                ScrollState::default(),
+                12,
+                800,
+                450,
+                false,
+            ),
+            Some((400, 225)),
+            "center of 2x upscaled Resize fallback maps to center of remote desktop"
+        );
     }
 }

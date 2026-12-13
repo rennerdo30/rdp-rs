@@ -63,6 +63,9 @@ url = "2.5.8"
 russh = { version = "0.65.2", default-features = false, features = ["ring", "rsa"] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # The system folder picker (IFileOpenDialog) for shared folders.
 rfd = { version = "0.18.0", default-features = false }

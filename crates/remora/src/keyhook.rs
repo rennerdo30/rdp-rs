@@ -163,20 +163,20 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{install, is_active, reinstall, set_active};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn install(_sink: impl Fn(u8, bool, bool) + Send + 'static) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_active(_on: bool) {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_active() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn reinstall() {}
 
 #[cfg(all(test, windows))]
@@ -193,3 +193,6 @@ mod tests {
         assert!(!grabs(VK_A as u32, true, true), "letters never");
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::keyhook::{install, is_active, reinstall, set_active};

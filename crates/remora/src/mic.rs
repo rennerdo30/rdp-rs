@@ -24,7 +24,7 @@ pub fn input_devices() -> Vec<String> {
     win::devices()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn input_devices() -> Vec<String> {
     Vec::new()
 }
@@ -32,11 +32,13 @@ pub fn input_devices() -> Vec<String> {
 /// Capture backend on a WASAPI shared-mode capture endpoint.
 pub struct WaveIn {
     device: DeviceChoice,
+    #[cfg(target_os = "macos")]
+    mac_capture: Option<crate::macos::Audio>,
     #[cfg(windows)]
     capture: Option<win::Capture>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     active_format: Option<(PcmFormat, u32)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     opened_device: Option<u32>,
     #[cfg(windows)]
     last_reopen: Option<Instant>,
@@ -46,11 +48,13 @@ impl WaveIn {
     pub fn new(device: DeviceChoice) -> Self {
         Self {
             device,
+            #[cfg(target_os = "macos")]
+            mac_capture: None,
             #[cfg(windows)]
             capture: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             active_format: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             opened_device: None,
             #[cfg(windows)]
             last_reopen: None,
@@ -115,7 +119,7 @@ impl CaptureBackend for WaveIn {
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn start(&mut self, _format: &PcmFormat, _frames_per_packet: u32) -> Result<(), String> {
         let _ = self.chosen_device();
         Err("no audio capture on this platform".into())
@@ -158,12 +162,38 @@ impl CaptureBackend for WaveIn {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn read(&mut self) -> Option<Vec<u8>> {
         None
     }
 
+    #[cfg(target_os = "macos")]
+    fn start(&mut self, format: &PcmFormat, frames_per_packet: u32) -> Result<(), String> {
+        self.stop();
+        let want = self.chosen_device();
+        self.mac_capture = Some(crate::macos::Audio::open(
+            format,
+            true,
+            want.unwrap_or(u32::MAX),
+        )?);
+        self.active_format = Some((*format, frames_per_packet));
+        self.opened_device = want;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn read(&mut self) -> Option<Vec<u8>> {
+        let (format, frames) = self.active_format?;
+        if self.chosen_device() != self.opened_device {
+            self.start(&format, frames).ok()?;
+        }
+        self.mac_capture.as_mut()?.read()
+    }
     fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_capture = None;
+            self.active_format = None;
+        }
         // Capture::drop stops recording and releases the COM interfaces.
         #[cfg(windows)]
         {
@@ -504,6 +534,11 @@ pub fn device_index(name: Option<&str>) -> Option<u32> {
         .iter()
         .position(|d| d == name)
         .map(|i| i as u32)
+}
+
+#[cfg(target_os = "macos")]
+pub fn input_devices() -> Vec<String> {
+    crate::macos::audio_devices(true)
 }
 
 #[cfg(test)]
