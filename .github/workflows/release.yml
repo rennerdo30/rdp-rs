@@ -1,10 +1,9 @@
 name: release
 
-# A version tag builds and tests the Windows packages and attaches them to a
-# DRAFT GitHub release. Publishing the draft is the owner's yes
+# A version tag builds and tests the Windows and macOS packages and attaches
+# them to a DRAFT GitHub release. Publishing the draft is the owner's yes
 # (docs/RELEASING.md); nothing here publishes. A tag with "-" (0.2.0-beta.1)
-# becomes a prerelease. Only Remora for Windows is packaged: the client is a
-# Windows program today; the rdp library is a source crate.
+# becomes a prerelease. The rdp library is a source crate.
 on:
   push:
     tags: ['v*']
@@ -78,9 +77,23 @@ jobs:
             artifacts/installer/rdpc-*-setup.exe
           if-no-files-found: error
 
+  macos:
+    name: macOS app, dmg and pkg
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      verify_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      brew_packages: mupdf-tools
+      cargo_about_version: '0.9.3'
+      artifact_name: macos-arm64
+    secrets: inherit
+
   draft:
     name: draft release (owner publishes)
-    needs: [windows]
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -112,10 +125,11 @@ jobs:
           awk -v v="$version" '$0 ~ "^## "v"[[:space:]]*$" {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md || true
           {
             echo
-            echo "**Install:** Windows: run remora-$version-setup.exe (per user, no admin rights) or unpack the zip."
-            echo "Installed copies update themselves; every download is checked against SHA256SUMS.txt."
+            echo "**Install (Windows):** run remora-$version-setup.exe (per user, no admin rights) or unpack the zip."
+            echo "**Install (macOS, Apple Silicon):** open remora-$version-macos-arm64.dmg and drag Remora.app to Applications, run remora-$version-macos-arm64.pkg, or unpack remora-$version-macos-arm64.zip."
+            echo "Installed copies on Windows and macOS (in Applications or ~/Applications) update themselves; every download is checked against SHA256SUMS.txt."
             echo "rdpc-$version-setup.exe is the same file under rdpc's old name, so installed rdpc copies update to Remora."
-            echo "**Server helper:** copy remora-agent-$version-windows-x64.exe onto the Windows server as remora-agent.exe (for example to %LOCALAPPDATA%\Programs\Remora) and run \`remora-agent install\` there; it is also in the zip."
+            echo "**Server helper (Windows):** copy remora-agent-$version-windows-x64.exe onto the Windows server as remora-agent.exe (for example to %LOCALAPPDATA%\Programs\Remora) and run \`remora-agent install\` there; it is also in the zip."
           } >> notes.md
           flags=(--draft --verify-tag --title "Remora $RELEASE_TAG" --notes-file notes.md)
           case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac

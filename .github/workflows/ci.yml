@@ -58,13 +58,20 @@ jobs:
           cargo clippy -p remora-client --all-targets --locked -- -D warnings
           cargo test -p remora-client --locked
           cargo run -p remora-client --locked -- --snapshot-ui /tmp/remora.png --only site-home
-      - name: macOS XPS conversion and bundle
+      - name: macOS XPS conversion test
         if: runner.os == 'macOS'
         run: |
           brew install mupdf-tools
           cargo test -p remora-client --locked macos::printing::tests::converts_xps -- --ignored
-          python3 scripts/package-macos.py
-          codesign --verify --strict artifacts/Remora.app
+  macos-package:
+    name: macOS app and installers
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      brew_packages: mupdf-tools
+      artifact_name: remora-macos-arm64
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest

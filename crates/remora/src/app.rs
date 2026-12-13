@@ -1352,13 +1352,7 @@ impl App {
             Action::CheckUpdatesNow => {
                 if !remora_update::is_installed_copy() {
                     if let Some(m) = &mut self.win {
-                        m.ui.settings_done(
-                            false,
-                            format!(
-                                "This copy was not installed by the setup; new versions are on {}",
-                                remora_update::RELEASE_PAGE
-                            ),
-                        );
+                        m.ui.settings_done(false, remora_update::not_installed_message());
                     }
                     return self.dirty();
                 }
@@ -2552,7 +2546,10 @@ impl App {
                         m.ui.active_tab()
                             .filter(|t| t.id == id)
                             .map_or(DisplayMode::Resize, |t| t.display_mode);
-                    match mode {
+                    let effective = self
+                        .active_session_fb_size(id)
+                        .map_or(mode, |(fw, fh)| mode.effective(area, fw, fh));
+                    match effective {
                         DisplayMode::Resize => false,
                         DisplayMode::SmartSize => self
                             .active_session_fb_size(id)
@@ -2705,7 +2702,7 @@ fn blit_session(
     colors: ScrollbarColors,
     letterbox: u32,
 ) -> Option<Rect> {
-    match mode {
+    match mode.effective(area, fb.width, fb.height) {
         DisplayMode::Resize => {
             *scroll = ScrollState::default();
             scale::blit_1to1(fb, frame, frame_w, area, clip, ScrollState::default(), only)
@@ -2745,7 +2742,12 @@ impl ApplicationHandler<UserEvent> for App {
             let Some(tab) = m.ui.active_tab().filter(|t| t.id == id) else {
                 return false;
             };
-            match tab.display_mode {
+            let effective = self
+                .active_session_fb_size(id)
+                .map_or(tab.display_mode, |(fw, fh)| {
+                    tab.display_mode.effective(area, fw, fh)
+                });
+            match effective {
                 DisplayMode::Resize => false,
                 DisplayMode::SmartSize => true,
                 DisplayMode::Actual => {
@@ -4621,8 +4623,36 @@ mod tests {
             border: 0x1e232b,
         };
 
-        // 1. Resize mode blits 1:1 and clears scroll offset
+        // 1a. Resize mode blits 1:1 when the server delivers the requested size
+        let mut exact_fb = rdp::Framebuffer::new(80, 60);
+        for y in 0..60 {
+            for x in 0..80 {
+                exact_fb.pixels[y * 80 + x] = ((x as u32 * 3) << 16) | ((y as u32 * 4) << 8) | 0x40;
+            }
+        }
         let mut frame = vec![0x010203u32; 120 * 100];
+        let mut scroll = ScrollState { x: 15, y: 8 };
+        let written = blit_session(
+            &exact_fb,
+            &mut frame,
+            120,
+            area,
+            area,
+            None,
+            DisplayMode::Resize,
+            &mut scroll,
+            12,
+            None,
+            None,
+            colors,
+            0x0a0c10,
+        );
+        assert_eq!(written, Some(area));
+        assert_eq!(scroll, ScrollState::default());
+        assert_eq!(frame[10 * 120 + 10], exact_fb.pixels[0]);
+
+        // 1b. Resize mode scales to fit when the server delivers a different size
+        let mut frame = vec![0x111111u32; 120 * 100];
         let mut scroll = ScrollState { x: 15, y: 8 };
         let written = blit_session(
             &fb,
@@ -4639,9 +4669,10 @@ mod tests {
             colors,
             0x0a0c10,
         );
-        assert_eq!(written, Some(Rect::new(10, 10, 40, 20)));
+        assert_eq!(written, Some(area));
         assert_eq!(scroll, ScrollState::default());
-        assert_eq!(frame[10 * 120 + 10], fb.pixels[0]);
+        assert_eq!(frame[10 * 120 + 10], 0x0a0c10, "top letterbox bar");
+        assert_eq!(frame[69 * 120 + 10], 0x0a0c10, "bottom letterbox bar");
 
         // 2. SmartSize fills letterbox bars and scales to fit 80x40 centered vertically
         let mut frame = vec![0x111111u32; 120 * 100];
