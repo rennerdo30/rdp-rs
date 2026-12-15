@@ -442,6 +442,7 @@ pub(crate) fn frame_len(b: &[u8]) -> Result<Option<usize>> {
 
 /// rustls client settings shared by the RDP and the gateway TLS.
 pub(crate) fn tls_config() -> Result<Arc<ClientConfig>> {
+    #[allow(deprecated)] // rdp-proto intentionally uses the `ring` crypto provider
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?

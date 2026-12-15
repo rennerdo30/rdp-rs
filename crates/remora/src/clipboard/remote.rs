@@ -427,6 +427,10 @@ struct RemoteData {
     cache: Arc<Cache>,
 }
 
+// SAFETY: Every `FORMATETC::ptd` pointer in `formats` is always null (`etc()`).
+unsafe impl Send for RemoteData {}
+unsafe impl Sync for RemoteData {}
+
 fn etc(cf: u16, tymed: i32) -> FORMATETC {
     FORMATETC {
         cfFormat: cf,
