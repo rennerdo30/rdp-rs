@@ -106,7 +106,7 @@ windows-sys = { version = "0.61.2", features = [
 # graphics pipeline); windows-sys has no COM vtables.
 # OLE for the server's clipboard on this PC's clipboard (a data object with
 # virtual files, fetched on paste).
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -126,7 +126,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]` of the data object and its streams expands to windows-core.
-windows-core = "0.62.2"
+windows-core = "0.101.0"
 
 [dev-dependencies]
 # Keys for the in-process SSH jump host in the tunnel tests.

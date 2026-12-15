@@ -409,6 +409,7 @@ fn test_identity() -> (Vec<u8>, Vec<u8>) {
 fn server_config() -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let (cert, key) = test_identity();
+    #[allow(deprecated)] // rdp-proto intentionally uses the `ring` crypto provider
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
