@@ -192,6 +192,77 @@ fn full_sequence_reaches_active_and_reports_input() {
 }
 
 #[test]
+fn static_virtual_channel_round_trips_multi_chunk_messages() {
+    let mut s = session();
+    let _ = up_to_logon(&mut s);
+    assert!(s.has_channel("cliprdr"));
+    assert!(s.has_channel("CLIPRDR"));
+    assert!(!s.has_channel("rdpdr"));
+
+    s.accept_logon().unwrap();
+    let out = io_out(&mut s);
+    let (_, body) = crate::pdu::split_share_control(&out[1]).unwrap()[0];
+    let demand = crate::pdu::parse_demand_active(body).unwrap();
+    let kb = crate::KeyboardInfo::default();
+    let confirm =
+        crate::pdu::confirm_active_with(demand.share_id, USER, (800, 600), &kb, 32, false, None);
+    s.handle(&io(&confirm)).unwrap();
+    let data = |ty, body: &[u8]| io(&crate::pdu::share_data(demand.share_id, USER, ty, body));
+    s.handle(&data(31, &crate::pdu::synchronize())).unwrap();
+    s.handle(&data(
+        20,
+        &crate::pdu::control(crate::pdu::CTRLACTION_COOPERATE),
+    ))
+    .unwrap();
+    s.handle(&data(
+        20,
+        &crate::pdu::control(crate::pdu::CTRLACTION_REQUEST_CONTROL),
+    ))
+    .unwrap();
+    let events = s.handle(&data(39, &crate::pdu::font_list())).unwrap();
+    assert!(matches!(events[..], [Event::Active]));
+    let _ = s.take_output();
+
+    // Server -> client chunked message on channel 1004 ("cliprdr").
+    let payload: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+    assert!(s.send_channel("cliprdr", &payload));
+    let mut defrag = crate::channel::Defragmenter::default();
+    let mut bulk = crate::compress::Decompressor::default();
+    let mut reassembled = None;
+    for frame in s.take_output() {
+        let DomainPdu::SendDataIndication { channel, data } =
+            mcs::parse_domain_pdu(x224::data_payload(&frame).unwrap()).unwrap()
+        else {
+            panic!("expected SendDataIndication");
+        };
+        assert_eq!(channel, 1004);
+        if let Some(msg) = defrag.feed(data, &mut bulk, 1 << 20).unwrap() {
+            reassembled = Some(msg);
+        }
+    }
+    assert_eq!(reassembled.unwrap(), payload);
+
+    // Client -> server chunked message reassembles into Event::Channel.
+    let chunks = crate::channel::chunk(&payload, true);
+    assert_eq!(chunks.len(), 3);
+    for (i, c) in chunks.iter().enumerate() {
+        let frame = x224::data(&mcs::send_data_request(USER, 1004, c));
+        let evs = s.handle(&frame).unwrap();
+        if i + 1 < chunks.len() {
+            assert!(evs.is_empty());
+        } else {
+            match &evs[..] {
+                [Event::Channel { name, data }] => {
+                    assert_eq!(name, "cliprdr");
+                    assert_eq!(data, &payload);
+                }
+                other => panic!("expected Event::Channel, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_logon_sends_error_info_and_disconnects() {
     let mut s = session();
     let _ = up_to_logon(&mut s);
