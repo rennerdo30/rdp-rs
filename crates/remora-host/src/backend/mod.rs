@@ -11,7 +11,8 @@
 use std::io;
 use std::time::Duration;
 
-pub use rdp::server::Rect;
+pub use rdp::cliprdr::LocalFormats;
+pub use rdp::server::{HostClipboard, Rect};
 
 pub mod demo;
 #[cfg(any(target_os = "macos", test))]
@@ -113,6 +114,42 @@ pub enum CaptureMode {
     Auto,
     Dxgi,
     Gdi,
+}
+
+/// A clipboard backend that shares nothing (used by `--demo` and on platforms
+/// without a host clipboard backend yet).
+#[derive(Debug, Default)]
+pub struct NoopClipboard;
+
+impl HostClipboard for NoopClipboard {
+    fn sequence(&mut self) -> u32 {
+        0
+    }
+
+    fn available(&mut self) -> LocalFormats {
+        LocalFormats::default()
+    }
+
+    fn read_text(&mut self) -> Option<String> {
+        None
+    }
+
+    fn write_text(&mut self, _text: &str) -> bool {
+        false
+    }
+}
+
+/// The platform's clipboard backend (native `NSPasteboard` on macOS,
+/// [`NoopClipboard`] elsewhere).
+pub fn os_clipboard() -> Box<dyn HostClipboard> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacosClipboard::new())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(NoopClipboard)
+    }
 }
 
 /// The platform's backend: the Windows or macOS desktop, or an error that

@@ -38,6 +38,7 @@
 //! damage, clicks, wheel), [`picture`] the damage bookkeeping and [`outage`]
 //! the restart timing; all are tested on every platform.
 
+pub mod clipboard;
 pub mod map;
 pub mod outage;
 pub mod picture;
@@ -51,6 +52,8 @@ mod sys;
 
 #[cfg(target_os = "macos")]
 pub use capture::ScreenCaptureKitCapturer;
+#[cfg(target_os = "macos")]
+pub use clipboard::MacosClipboard;
 #[cfg(target_os = "macos")]
 pub use input::QuartzInputSink;
 

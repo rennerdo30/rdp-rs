@@ -14,6 +14,7 @@
 //! are refused at negotiation, and NLA (CredSSP) is not implemented yet,
 //! so the password arrives in the Client Info PDU inside TLS.
 
+pub mod cliprdr;
 pub mod connect;
 pub mod input;
 pub mod output;
@@ -21,6 +22,7 @@ pub mod pdu;
 pub mod session;
 pub mod transport;
 
+pub use cliprdr::{HostClipboard, ServerCliprdr};
 pub use input::ClientInput;
 pub use output::Tile;
 pub use pdu::Credentials;

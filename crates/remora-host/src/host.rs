@@ -17,11 +17,12 @@ use rdp::server::input::{
 };
 use rdp::server::pdu::{ERRINFO_RPC_INITIATED_DISCONNECT, ERRINFO_SERVER_DENIED_CONNECTION};
 use rdp::server::{
-    ClientInput, Event, Rect, ServerSession, ServerTransport, SessionConfig, TlsConfig,
+    ClientInput, Event, HostClipboard, Rect, ServerCliprdr, ServerSession, ServerTransport,
+    SessionConfig, TlsConfig,
 };
 
 use crate::auth::RateLimiter;
-use crate::backend::{Authenticator, Button, Capturer, InputSink, Toggles};
+use crate::backend::{Authenticator, Button, Capturer, InputSink, NoopClipboard, Toggles};
 use crate::tiles::Shadow;
 
 /// Prints one line of the host's log to stderr.
@@ -43,6 +44,8 @@ pub struct HostConfig {
     pub handshake_timeout: Duration,
     /// A client that takes no data for this long is dropped.
     pub write_timeout: Duration,
+    /// Whether bidirectional clipboard sharing (`cliprdr`) is enabled.
+    pub clipboard: bool,
 }
 
 impl HostConfig {
@@ -52,6 +55,7 @@ impl HostConfig {
             max_fps: 30,
             handshake_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
+            clipboard: false,
         }
     }
 }
@@ -61,6 +65,7 @@ impl HostConfig {
 pub struct Desktop {
     pub capturer: Box<dyn Capturer>,
     pub input: Box<dyn InputSink>,
+    pub clipboard: Box<dyn HostClipboard>,
     shadow: Option<Shadow>,
     /// Keys and buttons the current client holds down.
     held: Held,
@@ -73,10 +78,17 @@ impl Desktop {
         Desktop {
             capturer,
             input,
+            clipboard: Box::new(NoopClipboard),
             shadow: None,
             held: Held::default(),
             session_active: false,
         }
+    }
+
+    /// Attaches a host clipboard backend for `cliprdr` sharing.
+    pub fn with_clipboard(mut self, clipboard: Box<dyn HostClipboard>) -> Self {
+        self.clipboard = clipboard;
+        self
     }
 
     /// A client's session became active: the capturer hears of it, once per
@@ -275,6 +287,7 @@ fn serve(
     let interval = Duration::from_secs(1) / cfg.max_fps.max(1);
     let mut next_tick = Instant::now();
     let mut pending = Pending::default();
+    let mut clip = ServerCliprdr::new(cfg.clipboard);
     let mut mouse = Pointer {
         last: None,
         width,
@@ -336,6 +349,11 @@ fn serve(
                         desk.input.session_started();
                         pending.full = true;
                         s.send_default_pointer();
+                        if cfg.clipboard && s.has_channel("cliprdr") {
+                            for msg in clip.start(desk.clipboard.as_mut()) {
+                                s.send_channel("cliprdr", &msg);
+                            }
+                        }
                     }
                     Event::Input(input) => {
                         let mut sink = Tracking {
@@ -355,6 +373,18 @@ fn serve(
                                 .push(area.unwrap_or(Rect::new(0, 0, width, height)));
                         }
                     }
+                    Event::Channel { name, data } => {
+                        if name.eq_ignore_ascii_case("cliprdr") {
+                            match clip.handle(&data, desk.clipboard.as_mut()) {
+                                Ok(replies) => {
+                                    for msg in replies {
+                                        s.send_channel("cliprdr", &msg);
+                                    }
+                                }
+                                Err(e) => info!("clipboard protocol error (ignored): {e}"),
+                            }
+                        }
+                    }
                     Event::Closed(why) => {
                         let _ = flush(&mut s, &mut t);
                         t.close();
@@ -366,10 +396,15 @@ fn serve(
         flush(&mut s, &mut t)?;
         if s.is_active() && Instant::now() >= next_tick {
             next_tick = Instant::now() + interval;
+            if cfg.clipboard && s.has_channel("cliprdr") {
+                for msg in clip.tick(desk.clipboard.as_mut()) {
+                    s.send_channel("cliprdr", &msg);
+                }
+            }
             if !pending.suppressed {
                 send_picture(&mut s, desk, &mut pending).map_err(SessionError::Capture)?;
-                flush(&mut s, &mut t)?;
             }
+            flush(&mut s, &mut t)?;
         }
     }
 }
