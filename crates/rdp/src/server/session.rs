@@ -14,6 +14,8 @@
 //! 5. Input, Refresh Rect and Suppress Output -> events; the host sends
 //!    bitmap updates with [`ServerSession::send_tiles`].
 
+use crate::channel::{CHANNEL_OPTION_SHOW_PROTOCOL, DEFAULT_MAX_MESSAGE, Defragmenter};
+use crate::compress::Decompressor;
 use crate::error::{Error, Result, proto};
 use crate::pdu::{self, PDUTYPE_CONFIRMACTIVE, PDUTYPE_DATA};
 use crate::trace;
@@ -27,6 +29,9 @@ use super::pdu::{self as spdu, ClientShareData, ConfirmActive, Credentials};
 
 /// The share id of the session (2.2.1.13.1.1); Windows uses the same.
 const SHARE_ID: u32 = 0x0001_03EA;
+/// Largest reassembled `cliprdr` message accepted from a client (64 MiB:
+/// enough for high-resolution clipboard images without unbounded buffering).
+const CLIPRDR_MAX_MESSAGE: usize = 64 << 20;
 
 /// The fixed settings of one session.
 #[derive(Debug, Clone)]
@@ -58,9 +63,21 @@ pub enum Event {
     /// Suppress Output (2.2.11.3): false stops updates; true resumes them
     /// and the area must be sent again.
     Output { allowed: bool, area: Option<Rect> },
+    /// A complete (reassembled) message on a joined static virtual channel
+    /// (for example `"cliprdr"`).
+    Channel { name: String, data: Vec<u8> },
     /// The client ended the session (Shutdown Request, 2.2.2.2, or MCS
     /// Disconnect Provider Ultimatum, 2.2.2.3).
     Closed(String),
+}
+
+struct StaticChannelState {
+    name: String,
+    id: u16,
+    show_protocol: bool,
+    joined: bool,
+    defrag: Defragmenter,
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +101,8 @@ pub struct ServerSession {
     state: State,
     client: Option<ClientData>,
     plan: ChannelPlan,
+    channels: Vec<StaticChannelState>,
+    bulk: Decompressor,
     confirm: Option<ConfirmActive>,
     /// Update size limit: the client's MaxRequestSize, or one fast-path
     /// PDU's worth when it sent none (2.2.7.2.6).
@@ -98,6 +117,8 @@ impl ServerSession {
             state: State::ConnectInitial,
             client: None,
             plan: ChannelPlan::new(0),
+            channels: Vec::new(),
+            bulk: Decompressor::default(),
             confirm: None,
             max_update: output::MAX_FRAGMENT,
             out: Vec::new(),
@@ -180,9 +201,8 @@ impl ServerSession {
                 self.io_data(&data)
             }
             ClientDomainPdu::SendData { channel, data, .. } => {
-                // Static virtual channels are joined and then ignored.
-                trace!("server: {} bytes on channel {channel} ignored", data.len());
-                Ok(Vec::new())
+                let data = data.to_vec();
+                self.channel_data(channel, &data)
             }
             ClientDomainPdu::Disconnect { reason } => {
                 self.state = State::Closed;
@@ -214,6 +234,19 @@ impl ServerSession {
             client.client_name, client.client_build, client.width, client.height, client.channels
         );
         self.plan = ChannelPlan::new(client.channels.len());
+        self.channels = client
+            .channels
+            .iter()
+            .zip(&self.plan.static_channels)
+            .map(|((name, options), &id)| StaticChannelState {
+                name: name.clone(),
+                id,
+                show_protocol: *options & CHANNEL_OPTION_SHOW_PROTOCOL != 0,
+                joined: false,
+                defrag: Defragmenter::default(),
+                failed: false,
+            })
+            .collect();
         let blocks = connect::server_data_blocks(self.cfg.requested_protocols, &self.plan);
         let response = connect::connect_response(&connect::conference_create_response(&blocks));
         self.send_mcs(&response);
@@ -229,6 +262,9 @@ impl ServerSession {
         let known = channel == self.plan.user_channel
             || channel == self.plan.io_channel
             || self.plan.static_channels.contains(&channel);
+        if known && let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel) {
+            ch.joined = true;
+        }
         let confirm = if known {
             connect::channel_join_confirm(user_channel, channel)
         } else {
@@ -236,6 +272,48 @@ impl ServerSession {
         };
         self.send_mcs(&confirm);
         Ok(())
+    }
+
+    fn channel_data(&mut self, channel: u16, data: &[u8]) -> Result<Vec<Event>> {
+        if !matches!(self.state, State::Finalizing | State::Active) {
+            trace!(
+                "server: {} bytes on channel {channel} before finalization ignored",
+                data.len()
+            );
+            return Ok(Vec::new());
+        }
+        let Some(ch) = self.channels.iter_mut().find(|c| c.id == channel) else {
+            trace!(
+                "server: {} bytes on unknown channel {channel} ignored",
+                data.len()
+            );
+            return Ok(Vec::new());
+        };
+        if !ch.joined || ch.failed {
+            trace!(
+                "server: {} bytes on inactive channel {} ({channel}) ignored",
+                data.len(),
+                ch.name
+            );
+            return Ok(Vec::new());
+        }
+        let cap = if ch.name.eq_ignore_ascii_case("cliprdr") {
+            CLIPRDR_MAX_MESSAGE
+        } else {
+            DEFAULT_MAX_MESSAGE
+        };
+        match ch.defrag.feed(data, &mut self.bulk, cap) {
+            Ok(Some(msg)) => Ok(vec![Event::Channel {
+                name: ch.name.clone(),
+                data: msg,
+            }]),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => {
+                trace!("server: channel {} failed ({e}); disabled", ch.name);
+                ch.failed = true;
+                Ok(Vec::new())
+            }
+        }
     }
 
     fn io_data(&mut self, data: &[u8]) -> Result<Vec<Event>> {
@@ -367,6 +445,36 @@ impl ServerSession {
         if self.state == State::Active {
             self.out.push(output::pointer_default());
         }
+    }
+
+    /// True if the client requested and joined a static virtual channel with
+    /// `name` (case-insensitive) and it has not failed.
+    pub fn has_channel(&self, name: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.joined && !c.failed && c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Queues one complete message on a joined static virtual channel, split
+    /// into CHANNEL_PDU_HEADER chunks. Returns false if the session is not
+    /// active or the channel is unavailable.
+    pub fn send_channel(&mut self, name: &str, msg: &[u8]) -> bool {
+        if self.state != State::Active {
+            return false;
+        }
+        let Some((id, show)) = self
+            .channels
+            .iter()
+            .find(|c| c.joined && !c.failed && c.name.eq_ignore_ascii_case(name))
+            .map(|c| (c.id, c.show_protocol))
+        else {
+            return false;
+        };
+        for chunk in crate::channel::chunk(msg, show) {
+            let pdu = connect::send_data_indication(id, &chunk);
+            self.send_mcs(&pdu);
+        }
+        true
     }
 }
 
