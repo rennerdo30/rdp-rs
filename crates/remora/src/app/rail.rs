@@ -126,10 +126,13 @@ impl App {
 
     /// Brings the local windows in line with the server's and updates the tab.
     fn rail_sync(&mut self, el: &ActiveEventLoop, id: u64) {
+        let locked = self.screen_locked();
         let Some(rs) = self.rail(id) else { return };
         let Some(state) = rs.handle.as_ref().map(|h| h.state()) else {
             return;
         };
+        // A session that started while locked opens its windows hidden.
+        rs.set_veiled(locked);
         if let Some(e) = rs.sync(el, id, &state) {
             self.message(
                 format!("Cannot open a window for the app: {e}"),

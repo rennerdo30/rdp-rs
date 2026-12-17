@@ -84,6 +84,18 @@ impl Ui {
         } else {
             self.go_home();
         }
+        // Back to the session that was in front when Remora locked.
+        if std::mem::take(&mut self.screen_locked)
+            && let Some(id) = self
+                .locked_return
+                .take()
+                .filter(|id| self.tabs.iter().any(|t| t.id == *id))
+        {
+            self.active = Some(id);
+            self.home.showing = false;
+            self.focus = None;
+        }
+        self.locked_return = None;
     }
 
     pub fn vault_failed(&mut self, e: String) {
@@ -92,10 +104,79 @@ impl Ui {
         self.focus = Some(Field::Master);
     }
 
+    /// The vault locked (Lock, or idle): the unlock card covers the whole
+    /// window. Open sessions keep running, but their tabs, pictures and
+    /// input are out of reach until the master password opens the vault.
     pub fn vault_locked(&mut self) {
+        if !self.screen_locked {
+            self.locked_return = self.active;
+        }
+        self.screen_locked = true;
+        self.palette = None;
+        self.shadow = None;
+        self.forget = None;
+        self.menu_done();
+        self.close_panel();
+        self.clear_secret(Field::SshPassphrase);
         self.go_home();
         self.focus = Some(Field::Master);
         self.set_message("Locked.", Tone::Muted);
+    }
+
+    /// Remora is locked: only the unlock card and the window controls work.
+    pub fn screen_locked(&self) -> bool {
+        self.screen_locked
+    }
+
+    /// What a click may do while Remora is locked: unlock, the window's
+    /// own controls and the quit question. Nothing reaches a session.
+    pub(super) fn allowed_while_locked(hit: Hit) -> bool {
+        matches!(
+            hit,
+            Hit::Field(Field::Master)
+                | Hit::Unlock
+                | Hit::Remember
+                | Hit::Home
+                | Hit::SidebarToggle
+                | Hit::RailMore
+                | Hit::Divider(_)
+                | Hit::ThemeToggle
+                | Hit::WinMinimize
+                | Hit::WinClose
+                | Hit::ExitConfirm
+                | Hit::ExitCancel
+                | Hit::Modal
+        )
+    }
+
+    /// Keys while Remora is locked: typing the master password and Enter.
+    /// Tab switching, the palette and every shortcut stay off.
+    pub(super) fn locked_key(&mut self, k: Key) -> Option<Action> {
+        match k {
+            Key::Enter => return self.unlock(),
+            Key::ToggleSidebar => return self.toggle_sidebar(),
+            Key::Esc => {}
+            Key::Tab | Key::BackTab => self.focus = Some(Field::Master),
+            other => {
+                if self.focus != Some(Field::Master) {
+                    return None;
+                }
+                let tf = self.field_mut(Field::Master);
+                match other {
+                    Key::Char(c) => tf.insert(&c.to_string()),
+                    Key::Paste(s) => tf.insert(s.lines().next().unwrap_or("")),
+                    Key::Backspace => tf.backspace(),
+                    Key::Delete => tf.delete(),
+                    Key::Left => tf.left(),
+                    Key::Right => tf.right(),
+                    Key::Home => tf.home(),
+                    Key::End => tf.end(),
+                    Key::SelectAll => tf.select_all(),
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     /// "Quit Remora?" over the dimmed window; nothing else takes clicks.
@@ -201,6 +282,11 @@ impl Ui {
             (
                 "Set a master password",
                 "Saved passwords are encrypted with it. Forget it, and they are lost.",
+            )
+        } else if self.screen_locked && !self.tabs.is_empty() {
+            (
+                "Remora is locked",
+                "Your open sessions keep running behind the lock and come back when you unlock.",
             )
         } else {
             (

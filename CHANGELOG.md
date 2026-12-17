@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Fixed: Lock now locks open sessions too.** Locking Remora (the Lock button, the command palette or the idle auto-lock) used to lock only the Connections page: open session tabs stayed in the strip and could be clicked, with their picture and keyboard. Now the unlock card covers the whole window: session tabs leave the strip, no session picture is drawn, no click, key or shortcut (Ctrl+Tab, the palette) reaches a session, full screen ends, and monitor, detached and RemoteApp windows hide. Sessions keep running behind the lock; unlocking with the master password brings back the session that was in front and the hidden windows (RDP-119).
+- **Remora Host on macOS: clipboard sharing.** Text and images copied on either side can be pasted on the other (#46).
+
 ## 1.1.0-beta.1
 
 - **Native macOS client, installers, and in-app updater.** Full macOS (Apple Silicon) client with VideoToolbox H.264 decoding, AudioToolbox playback/AAC/MP3/microphone capture, AVFoundation camera and MP4 recording, native dialogs, Retina multi-monitor and RemoteApp support, clipboard text/images/files, CUPS printing with bundled MuPDF XPS-to-PDF conversion, PC/SC smart cards, serial ports, Kerberos GSS, Keychain key protection, and macOS scan-code handling. Packaged as `.dmg`, `.pkg`, and `.zip` with automatic in-app updates for copies installed in `/Applications` or `~/Applications` (#43).

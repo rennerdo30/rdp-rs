@@ -1364,6 +1364,8 @@ fn snapshot_ui(
         ("-unlock", || {
             ui::Ui::new(store::Store::locked_sample(), 1.0)
         }),
+        // Locked with sessions open: no session tab, no picture (RDP-119).
+        ("-unlock-sessions", ui::sample_locked_sessions),
         ("-exit", ui::sample_exit),
         ("-failed", || ui::sample_tab_state(2)),
         ("-connecting", || ui::sample_tab_state(0)),
