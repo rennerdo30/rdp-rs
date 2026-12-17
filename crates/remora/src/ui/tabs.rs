@@ -57,8 +57,11 @@ impl Ui {
             shared: None,
             ssh_passphrase: None,
         });
-        self.active = Some(id);
-        self.session_focus = false;
+        // Locked: it waits behind the lock with the others.
+        if !self.screen_locked {
+            self.active = Some(id);
+            self.session_focus = false;
+        }
     }
 
     pub fn close_tab(&mut self, id: u64) {
@@ -817,6 +820,8 @@ impl Ui {
         let tabs: Vec<(u64, String, String, u32)> = self
             .tabs
             .iter()
+            // Locked: the open sessions are not shown, not even by name.
+            .filter(|_| !self.screen_locked)
             .map(|t| (t.id, t.name.clone(), t.host.clone(), t.state.tone().color()))
             .collect();
         let avail = right - x - p(6.0);

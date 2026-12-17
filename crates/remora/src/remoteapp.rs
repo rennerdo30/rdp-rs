@@ -520,8 +520,9 @@ impl AppWin {
     }
 
     /// Follows a changed plan; the old one is replaced first, so events the
-    /// changes cause compare against the new state.
-    fn update(&mut self, p: WindowPlan, desk: (i32, i32), w: &RailWindow) {
+    /// changes cause compare against the new state. Veiled (Remora is
+    /// locked), the window stays hidden whatever the server shows.
+    fn update(&mut self, p: WindowPlan, desk: (i32, i32), w: &RailWindow, veiled: bool) {
         let old = std::mem::replace(&mut self.plan, p.clone());
         let win = self.win.window.clone();
         if p.rect != old.rect {
@@ -534,7 +535,7 @@ impl AppWin {
         if p.title != old.title {
             win.set_title(&p.title);
         }
-        if p.show != old.show {
+        if p.show != old.show && !veiled {
             apply_show(&win, p.show, old.show);
         }
         #[cfg(windows)]
@@ -651,6 +652,8 @@ pub struct RailSession {
     pub want_active: Option<u32>,
     /// Visible windows and notification icons at the last update.
     pub open: usize,
+    /// Remora is locked: every window of the session is hidden.
+    pub veiled: bool,
 }
 
 impl RailSession {
@@ -670,13 +673,13 @@ impl RailSession {
                 continue;
             };
             match self.windows.iter().position(|w| w.id == p.id) {
-                Some(i) => self.windows[i].update(p, self.desk, rw),
+                Some(i) => self.windows[i].update(p, self.desk, rw, self.veiled),
                 None if p.show != Show::Hidden => {
                     let owner = p
                         .owner
                         .and_then(|o| self.windows.iter().find(|w| w.id == o))
                         .map(|w| w.win.window.clone());
-                    match open(el, session, p, owner.as_deref(), self.desk, rw) {
+                    match open(el, session, p, owner.as_deref(), self.desk, rw, self.veiled) {
                         Ok(w) => self.windows.push(w),
                         Err(e) => error = Some(e),
                     }
@@ -684,7 +687,8 @@ impl RailSession {
                 None => {}
             }
         }
-        if let Some(a) = self.want_active
+        if !self.veiled
+            && let Some(a) = self.want_active
             && let Some(w) = self.windows.iter().find(|w| w.id == a)
             && w.plan.show == Show::Shown
         {
@@ -692,6 +696,24 @@ impl RailSession {
             self.want_active = None;
         }
         error
+    }
+
+    /// Hides every window while Remora is locked; unveiled, they show
+    /// again as the server has them.
+    pub fn set_veiled(&mut self, on: bool) {
+        if self.veiled == on {
+            return;
+        }
+        self.veiled = on;
+        for w in &mut self.windows {
+            if on {
+                w.win.window.set_visible(false);
+            } else if w.plan.show != Show::Hidden {
+                apply_show(&w.win.window, w.plan.show, Show::Hidden);
+                w.win.needs_full = true;
+                w.win.window.request_redraw();
+            }
+        }
     }
 
     /// Presents new session pictures in every window.
@@ -707,7 +729,7 @@ impl RailSession {
             if full {
                 w.win.needs_full = true;
             }
-            if w.plan.show == Show::Shown {
+            if w.plan.show == Show::Shown && !self.veiled {
                 w.win.present(fb, damage, te, fonts);
             }
         }
@@ -721,6 +743,7 @@ fn open(
     owner: Option<&Window>,
     desk: (i32, i32),
     rw: &RailWindow,
+    veiled: bool,
 ) -> Result<AppWin, String> {
     let (x, y, w, h) = p.rect;
     let attrs = Window::default_attributes()
@@ -728,7 +751,7 @@ fn open(
         .with_decorations(false)
         .with_position(PhysicalPosition::new(x, y))
         .with_inner_size(PhysicalSize::new(w.max(1), h.max(1)))
-        .with_visible(true)
+        .with_visible(!veiled)
         // The server says which window is active; focus follows it.
         .with_active(false)
         .with_window_level(if p.topmost {
@@ -758,7 +781,7 @@ fn open(
         set_no_activate(&window);
     }
     set_region(&window, &p.region);
-    if p.show == Show::Minimized {
+    if p.show == Show::Minimized && !veiled {
         window.set_minimized(true);
     }
     let win = SpanWin::new(

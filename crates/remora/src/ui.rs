@@ -53,8 +53,8 @@ pub use samples::{
     sample, sample_apps_form, sample_apps_tab, sample_cert, sample_desktop_apps, sample_empty,
     sample_empty_found, sample_exit, sample_form, sample_form_gateway_rpc, sample_form_jump,
     sample_form_keyboard, sample_form_ssh, sample_group, sample_home, sample_home_ssh,
-    sample_home_typed, sample_panel, sample_ports, sample_settings, sample_settings_found,
-    sample_settings_import, sample_ssh_key, sample_tab_state,
+    sample_home_typed, sample_locked_sessions, sample_panel, sample_ports, sample_settings,
+    sample_settings_found, sample_settings_import, sample_ssh_key, sample_tab_state,
 };
 pub use session_view::sample_ssh_passphrase;
 
@@ -886,6 +886,11 @@ pub struct Ui {
     remember: bool,
     /// Key derivation running.
     pub unlocking: bool,
+    /// The user locked Remora (Lock, or idle): the unlock card covers the
+    /// window, open sessions are out of reach until the vault opens again.
+    screen_locked: bool,
+    /// The tab that was in front when Remora locked; shown again on unlock.
+    locked_return: Option<u64>,
     vault_error: Option<String>,
     fields: SecretFields,
     size: usize,
@@ -1055,6 +1060,8 @@ impl Ui {
             vault_setup: false,
             remember: false,
             unlocking: false,
+            screen_locked: false,
+            locked_return: None,
             vault_error: None,
             fields: Default::default(),
             size: 0,
@@ -1380,6 +1387,9 @@ impl Ui {
     }
 
     fn activate(&mut self, hit: Hit) -> Option<Action> {
+        if self.screen_locked && !Self::allowed_while_locked(hit) {
+            return None;
+        }
         if hit != Hit::ToolbarMore {
             self.menu_done();
         }
@@ -2050,6 +2060,9 @@ impl Ui {
             }
             return None;
         }
+        if self.screen_locked {
+            return self.locked_key(k);
+        }
         if self.shadow.is_some() {
             return self.shadow_key(&k);
         }
@@ -2272,6 +2285,7 @@ impl Ui {
         cv.fill(Rect::new(0, 0, w, h), c.bg_sidebar);
         // Full screen: the session with its toolbar and panel, nothing else.
         if self.fullscreen
+            && !self.screen_locked
             && let Some(id) = self.active_tab().map(|t| t.id)
         {
             cv.fill(Rect::new(0, 0, w, h), c.bg);
@@ -2303,7 +2317,12 @@ impl Ui {
             self.paint_sidebar(cv, te, f, Rect::new(0, 0, side_w, body_h));
         }
         self.paint_tabs(cv, te, f, Rect::new(side_w, 0, w - side_w, strip_h));
-        match self.active_tab().map(|t| t.id) {
+        // Locked: never a session, whatever tab was in front.
+        match self
+            .active_tab()
+            .map(|t| t.id)
+            .filter(|_| !self.screen_locked)
+        {
             Some(id) => self.paint_session(cv, te, f, content, id),
             None if self.store.is_locked() || self.vault_setup => {
                 self.paint_vault(cv, te, f, content)
@@ -3393,6 +3412,69 @@ mod tests {
             click(&mut m, &mut te, &fonts, Hit::RailClose(3, 0x2002)),
             Some(Action::RailClose(3, 0x2002))
         ));
+    }
+
+    /// RDP-119: locking puts open sessions out of reach (no tab, no
+    /// picture, no clicks or keys into them) until the vault opens, then
+    /// shows the session that was in front again.
+    #[test]
+    fn locking_puts_open_sessions_out_of_reach() {
+        let mut te = TextEngine::new();
+        let Some(fonts) = load_fonts(&mut te) else {
+            return; // no UI font on this machine (headless CI)
+        };
+        let mut m = sample(true);
+        let front = m.active;
+        assert!(front.is_some());
+        let ids: Vec<u64> = m.tabs.iter().map(|t| t.id).collect();
+        assert!(!ids.is_empty());
+        m.session_focus = true;
+        m.store.vault_sample();
+        m.store.lock();
+        m.vault_locked();
+        assert!(m.screen_locked());
+        assert_eq!(m.active, None);
+        assert!(!m.keys_to_session());
+        assert!(m.session_input_blocked());
+
+        let mut px = vec![0u32; 1320 * 860];
+        m.paint(&mut Canvas::new(&mut px, 1320, 860), &mut te, &fonts);
+        assert!(
+            m.hits
+                .iter()
+                .all(|(_, h)| !matches!(h, Hit::Tab(_) | Hit::CloseTab(_) | Hit::Session(_))),
+            "a session shows while locked"
+        );
+        assert!(m.hits.iter().any(|(_, h)| *h == Hit::Unlock));
+        assert!(m.session_area.is_none());
+
+        // Neither shortcuts nor stale clicks bring a session forward.
+        for k in [Key::NextTab, Key::PrevTab, Key::Palette, Key::New] {
+            assert!(m.key(k).is_none());
+            assert_eq!(m.active, None);
+        }
+        assert!(m.palette.is_none());
+        for &id in &ids {
+            assert!(m.activate(Hit::Tab(id)).is_none());
+            assert!(m.activate(Hit::CloseTab(id)).is_none());
+            assert!(m.activate(Hit::Reconnect(id)).is_none());
+        }
+        assert_eq!(m.active, None);
+        // A session that opens while locked stays behind the lock.
+        m.open_tab(99, "Late".into(), "late.lab".into(), true);
+        assert_eq!(m.active, None);
+        m.close_tab(99);
+
+        // The master password can still be typed.
+        m.key(Key::Char('p'));
+        m.key(Key::Char('w'));
+        assert_eq!(m.field(Field::Master).text, "pw");
+
+        m.vault_opened();
+        assert!(!m.screen_locked());
+        assert_eq!(m.active, front);
+        m.paint(&mut Canvas::new(&mut px, 1320, 860), &mut te, &fonts);
+        assert!(m.hits.iter().any(|(_, h)| matches!(h, Hit::Tab(_))));
     }
 
     #[test]

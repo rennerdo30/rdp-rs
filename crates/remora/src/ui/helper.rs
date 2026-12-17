@@ -945,10 +945,10 @@ impl Ui {
         })
     }
 
-    /// Keyboard input goes to the session (it has the focus and no helper
-    /// question covers it).
+    /// Keyboard input goes to the session (it has the focus, no helper
+    /// question covers it and Remora is not locked).
     pub fn keys_to_session(&self) -> bool {
-        self.session_focus && !self.helper_modal_open()
+        self.session_focus && !self.helper_modal_open() && !self.screen_locked()
     }
 
     /// The drop target over the active session for `n` hovered files.

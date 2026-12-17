@@ -343,6 +343,16 @@ pub fn sample_exit() -> Ui {
     m
 }
 
+/// Locked with sessions open (RDP-119): the unlock card covers the
+/// window and no session tab shows.
+pub fn sample_locked_sessions() -> Ui {
+    let mut m = sample(true);
+    m.store.vault_sample();
+    m.store.lock();
+    m.vault_locked();
+    m
+}
+
 /// The Build server tab in a given state: 0 connecting, 1 ended, 2 failed,
 /// 3 shown on its monitors (spanned).
 pub fn sample_tab_state(state: u8) -> Ui {

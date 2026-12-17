@@ -1753,13 +1753,7 @@ impl App {
                     let _ = proxy.send_event(UserEvent::Vault(VaultResult::Created(r)));
                 });
             }
-            Action::Lock => {
-                if let Some(m) = &mut self.win {
-                    m.ui.store_mut().lock();
-                    m.ui.vault_locked();
-                }
-                self.dirty();
-            }
+            Action::Lock => self.lock_app(false),
             // Taken by `helper_action` above.
             Action::HelperPairing(..)
             | Action::AnswerLink { .. }
@@ -2176,6 +2170,7 @@ impl App {
         // Ctrl+Shift+U installs an offered update (as in the other apps).
         let session_has_keys = self.win.as_ref().is_some_and(|m| m.ui.session_focus);
         if !session_has_keys
+            && !self.screen_locked()
             && ev.state.is_pressed()
             && self.mods.control_key()
             && self.mods.shift_key()
@@ -2854,12 +2849,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Idle auto-lock of the vault.
         let lock_at = self.auto_lock_deadline();
         if lock_at.is_some_and(|t| std::time::Instant::now() >= t) {
-            if let Some(m) = &mut self.win {
-                m.ui.store_mut().lock();
-                m.ui.vault_locked();
-                m.ui.set_message("Locked after being idle.", Tone::Muted);
-            }
-            self.dirty();
+            self.lock_app(true);
         }
         // RemoteApp sessions whose apps all closed end after a while.
         let rail_at = self.rail_timers();
@@ -3058,7 +3048,11 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             UserEvent::Vault(r) => {
+                let was_locked = self.screen_locked();
                 self.vault_result(r);
+                if was_locked && !self.screen_locked() {
+                    self.unveil();
+                }
                 return self.dirty();
             }
             UserEvent::UpdateAvailable(c) => {
@@ -4240,6 +4234,72 @@ fn local_stamp() -> String {
 }
 
 impl App {
+    /// Remora is locked (see [`ui::Ui::screen_locked`]).
+    fn screen_locked(&self) -> bool {
+        self.win.as_ref().is_some_and(|m| m.ui.screen_locked())
+    }
+
+    /// Locks Remora (the Lock button, the palette, or idle): the vault
+    /// closes and nothing of an open session stays in reach. Sessions keep
+    /// running; their tabs leave the strip, their monitor, detached and
+    /// RemoteApp windows hide, and full screen ends, until the master
+    /// password opens the vault again (RDP-119).
+    fn lock_app(&mut self, idle: bool) {
+        // Keys held into a session are released now: the lock takes the
+        // keyboard, and their key-ups would never reach it.
+        let mut held: Vec<u64> = self.span_focus.into_iter().chain(self.app_focus).collect();
+        if let Some(m) = &mut self.win {
+            if m.ui.session_focus
+                && let Some(id) = m.ui.active
+            {
+                held.push(id);
+            }
+            m.pressed_in = None;
+        }
+        held.dedup();
+        for id in held {
+            self.send(id, session::release_modifiers());
+        }
+        if self.win.as_ref().is_some_and(|m| m.ui.fullscreen) {
+            self.set_fullscreen(false);
+        }
+        let Some(m) = &mut self.win else { return };
+        m.ui.store_mut().lock();
+        m.ui.vault_locked();
+        if idle {
+            m.ui.set_message("Locked after being idle.", Tone::Muted);
+        }
+        m.ui.session_focus = false;
+        for sw in &self.spans {
+            sw.window.set_visible(false);
+        }
+        for s in self.sessions.values_mut() {
+            if let Some(rs) = s.rail.as_mut() {
+                rs.set_veiled(true);
+            }
+        }
+        self.span_focus = None;
+        self.app_focus = None;
+        self.update_key_hook();
+        self.dirty();
+    }
+
+    /// The vault opened after [`App::lock_app`]: the hidden session
+    /// windows come back.
+    fn unveil(&mut self) {
+        for sw in &mut self.spans {
+            sw.window.set_visible(true);
+            sw.needs_full = true;
+            sw.window.request_redraw();
+        }
+        for s in self.sessions.values_mut() {
+            if let Some(rs) = s.rail.as_mut() {
+                rs.set_veiled(false);
+            }
+        }
+        self.dirty();
+    }
+
     fn snapshot_framebuffer(&self, id: u64) -> Option<rdp::Framebuffer> {
         let worker = self.sessions.get(&id)?.worker.as_ref()?;
         let sh = lock_recovered(&worker.shared);
@@ -4318,8 +4378,13 @@ impl App {
         };
         match made {
             Ok(sw) => {
-                sw.window.request_redraw();
-                sw.window.focus_window();
+                if self.screen_locked() {
+                    // Opened while locked: it shows after unlocking.
+                    sw.window.set_visible(false);
+                } else {
+                    sw.window.request_redraw();
+                    sw.window.focus_window();
+                }
                 self.spans.push(sw);
             }
             Err(e) => {
