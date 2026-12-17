@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.0-beta.2
+
 - **Fixed: Lock now locks open sessions too.** Locking Remora (the Lock button, the command palette or the idle auto-lock) used to lock only the Connections page: open session tabs stayed in the strip and could be clicked, with their picture and keyboard. Now the unlock card covers the whole window: session tabs leave the strip, no session picture is drawn, no click, key or shortcut (Ctrl+Tab, the palette) reaches a session, full screen ends, and monitor, detached and RemoteApp windows hide. Sessions keep running behind the lock; unlocking with the master password brings back the session that was in front and the hidden windows (RDP-119).
 - **Remora Host on macOS: clipboard sharing.** Text and images copied on either side can be pasted on the other (#46).
 
