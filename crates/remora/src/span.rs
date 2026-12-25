@@ -67,6 +67,8 @@ pub struct SpanWin {
     bar_dirty: Option<Rect>,
     /// The next present copies the whole picture.
     pub needs_full: bool,
+    /// `true` when this window holds a detached single-session view rather than a monitor span.
+    pub detached: bool,
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -214,7 +216,15 @@ impl SpanWin {
             pill: None,
             bar_dirty: None,
             needs_full: true,
+            detached: false,
         })
+    }
+
+    /// Creates a detached floating window that tracks one session outside the main window.
+    pub fn new_detached(window: Rc<Window>, spec: SpanSpec) -> Result<SpanWin, String> {
+        let mut win = Self::new(window, spec)?;
+        win.detached = true;
+        Ok(win)
     }
 
     pub fn resized(&mut self, w: u32, h: u32) {

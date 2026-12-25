@@ -470,6 +470,7 @@ pub fn klid_from_hkl(hkl: usize) -> u32 {
 /// (raw KLID) and what is sent for it.
 pub fn local() -> (u32, KeyboardInfo) {
     let klid = local_klid();
+    #[allow(unused_mut, reason = "Windows fills additional native keyboard fields")]
     let mut info = KeyboardInfo {
         layout: server_layout(klid),
         ..KeyboardInfo::default()
@@ -541,7 +542,11 @@ pub fn local_klid() -> u32 {
         LAST.set((hkl, klid));
         klid
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::keyboard_layout()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     0x0409
 }
 

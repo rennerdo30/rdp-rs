@@ -274,6 +274,8 @@ fn info(auto_reconnect: Option<[u8; ARC_PACKET_LEN]>) -> Vec<u8> {
         performance_flags: 7,
         compression: None,
         rail: false,
+        alternate_shell: None,
+        working_dir: None,
     })
 }
 

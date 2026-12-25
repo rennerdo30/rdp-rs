@@ -157,7 +157,7 @@ fn assert_logon_failure(version: u32, reply: Option<Vec<u8>>) {
 }
 
 fn credentials() -> Vec<u8> {
-    ts_credentials("EXAMPLE", "alice", "the delegated password")
+    ts_credentials("EXAMPLE", "alice", "the delegated password").to_vec()
 }
 
 #[test]

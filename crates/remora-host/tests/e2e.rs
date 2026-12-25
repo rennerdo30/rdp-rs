@@ -144,10 +144,14 @@ fn fast_limit() -> RateLimit {
 }
 
 fn start_host(name: &str) -> TestHost {
-    start_host_with(name, Nla::Off, fast_limit())
+    start_host_custom(name, Nla::Off, fast_limit(), true)
 }
 
 fn start_host_with(name: &str, nla: Nla, limit: RateLimit) -> TestHost {
+    start_host_custom(name, nla, limit, true)
+}
+
+fn start_host_custom(name: &str, nla: Nla, limit: RateLimit, compression: bool) -> TestHost {
     let dir = std::env::temp_dir().join(format!("remora-host-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let id = cert::load_or_create(&dir, &cert::FileModeOnly).unwrap();
@@ -156,6 +160,7 @@ fn start_host_with(name: &str, nla: Nla, limit: RateLimit) -> TestHost {
     let mut config = HostConfig::new(tls);
     config.handshake_timeout = Duration::from_secs(15);
     config.write_timeout = Duration::from_secs(10);
+    config.compression = compression;
     if nla != Nla::Off {
         config = config.with_nla(NlaIdentity::new(&id.certificate, "E2E-HOST").unwrap());
     }
@@ -347,6 +352,31 @@ fn client_sees_the_desktop_and_its_input_arrives() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(host.log.lock().unwrap()[expected.len()..], released);
+}
+
+/// The same picture arrives with compression on and off, in far fewer bytes
+/// with it.
+#[test]
+fn compression_shrinks_the_picture() {
+    let want = expected_picture();
+    let received = [true, false].map(|compression| {
+        let host = start_host_custom(
+            &format!("compression-{compression}"),
+            Nla::Off,
+            fast_limit(),
+            compression,
+        );
+        let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+        poll_until(&mut client, "the first full frame", |c| {
+            c.is_active() && c.framebuffer().pixels == want
+        });
+        let bytes = client.stats().bytes_in;
+        client.disconnect();
+        bytes
+    });
+    let raw = u64::from(W) * u64::from(H) * 4;
+    assert!(received[1] > raw, "uncompressed: {received:?}");
+    assert!(received[0] < raw / 5, "compressed: {received:?}");
 }
 
 #[test]
@@ -817,4 +847,353 @@ fn garbage_where_credssp_belongs_ends_the_connection_and_the_host_serves_on() {
     assert_eq!(client.info().protocol, rdp::x224::PROTOCOL_HYBRID_EX);
     poll_until(&mut client, "activation", Client::is_active);
     client.disconnect();
+}
+
+#[derive(Default)]
+struct SharedClip {
+    seq: u32,
+    text: Option<String>,
+    png: Option<Vec<u8>>,
+    writes: Vec<String>,
+    png_writes: Vec<Vec<u8>>,
+    last_offer: Option<rdp::cliprdr::RemoteOffer>,
+}
+
+struct MemHostClip(Arc<Mutex<SharedClip>>);
+
+impl remora_host::HostClipboard for MemHostClip {
+    fn sequence(&mut self) -> u32 {
+        self.0.lock().unwrap().seq
+    }
+    fn available(&mut self) -> rdp::cliprdr::LocalFormats {
+        let g = self.0.lock().unwrap();
+        rdp::cliprdr::LocalFormats {
+            text: g.text.is_some(),
+            png: g.png.is_some(),
+            dib: false,
+            files: false,
+        }
+    }
+    fn read_text(&mut self) -> Option<String> {
+        self.0.lock().unwrap().text.clone()
+    }
+    fn write_text(&mut self, text: &str) -> bool {
+        let mut g = self.0.lock().unwrap();
+        g.seq += 1;
+        g.text = Some(text.to_string());
+        g.png = None;
+        g.writes.push(text.to_string());
+        true
+    }
+    fn read_png(&mut self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().png.clone()
+    }
+    fn write_png(&mut self, png: &[u8]) -> bool {
+        let mut g = self.0.lock().unwrap();
+        g.seq += 1;
+        g.text = None;
+        g.png = Some(png.to_vec());
+        g.png_writes.push(png.to_vec());
+        true
+    }
+}
+
+struct MemClientClip {
+    state: Arc<Mutex<SharedClip>>,
+    lazy: bool,
+}
+
+impl rdp::cliprdr::ClipboardBackend for MemClientClip {
+    fn sequence(&mut self) -> u32 {
+        self.state.lock().unwrap().seq
+    }
+    fn available(&mut self) -> rdp::cliprdr::LocalFormats {
+        let g = self.state.lock().unwrap();
+        rdp::cliprdr::LocalFormats {
+            text: g.text.is_some(),
+            png: g.png.is_some(),
+            dib: false,
+            files: false,
+        }
+    }
+    fn read_text(&mut self) -> Option<String> {
+        self.state.lock().unwrap().text.clone()
+    }
+    fn write_text(&mut self, text: &str) -> bool {
+        let mut g = self.state.lock().unwrap();
+        g.seq += 1;
+        g.text = Some(text.to_string());
+        g.png = None;
+        g.writes.push(text.to_string());
+        true
+    }
+    fn read_png(&mut self) -> Option<Vec<u8>> {
+        self.state.lock().unwrap().png.clone()
+    }
+    fn lazy_remote(&self) -> bool {
+        self.lazy
+    }
+    fn remote_offer(&mut self, offer: Option<rdp::cliprdr::RemoteOffer>) {
+        self.state.lock().unwrap().last_offer = offer;
+    }
+}
+
+fn start_host_with_clipboard(
+    name: &str,
+    clipboard_enabled: bool,
+    clip: Arc<Mutex<SharedClip>>,
+) -> TestHost {
+    let dir = std::env::temp_dir().join(format!("remora-host-e2e-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let id = cert::load_or_create(&dir, &cert::FileModeOnly).unwrap();
+    let tls = rdp::server::tls_config(id.certificate.clone(), id.private_key.to_vec()).unwrap();
+    let hash = remora_host::auth::hash_password(PASSWORD).unwrap();
+    let mut config = HostConfig::new(tls);
+    config.handshake_timeout = Duration::from_secs(15);
+    config.write_timeout = Duration::from_secs(10);
+    config.clipboard = clipboard_enabled;
+    let limiter = Arc::new(RateLimiter::new(fast_limit()));
+    let host = Host {
+        config,
+        auth: Arc::new(PasswordAuthenticator::from_hash(&hash).unwrap()),
+        limiter: limiter.clone(),
+    };
+    let (capturer, demo_input) = demo::demo(W, H, false, false);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let input = Recorder {
+        log: log.clone(),
+        demo: demo_input,
+    };
+    let capture = CaptureLog::default();
+    let fail_capture = Arc::new(AtomicBool::new(false));
+    let capturer = Watched {
+        inner: capturer,
+        events: capture.clone(),
+        fail: fail_capture.clone(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let desktop = Desktop::new(Box::new(capturer), Box::new(input))
+            .with_clipboard(Box::new(MemHostClip(clip)));
+        host.run(listener, desktop, stop2).unwrap();
+    });
+    TestHost {
+        port,
+        fingerprint: id.fingerprint(),
+        log,
+        capture,
+        fail_capture,
+        limiter,
+        stop,
+        thread: Some(thread),
+        dir,
+    }
+}
+
+#[test]
+fn clipboard_shares_text_and_images_in_both_directions() {
+    let host_clip = Arc::new(Mutex::new(SharedClip::default()));
+    let host = start_host_with_clipboard("clip-bi", true, host_clip.clone());
+
+    let client_clip = Arc::new(Mutex::new(SharedClip::default()));
+    let (chan, handle) = rdp::cliprdr::cliprdr(Box::new(MemClientClip {
+        state: client_clip.clone(),
+        lazy: false,
+    }));
+    handle.set_enabled(true);
+    let mut client =
+        Client::connect_with(&client_config(&host, PASSWORD), vec![Box::new(chan)]).unwrap();
+    poll_until(&mut client, "activation", Client::is_active);
+
+    // 1. Client -> Host text.
+    {
+        let mut g = client_clip.lock().unwrap();
+        g.seq += 1;
+        g.text = Some("hello from client".into());
+    }
+    poll_until(&mut client, "client text on host", |_| {
+        host_clip.lock().unwrap().writes.as_slice() == ["hello from client"]
+    });
+
+    // 2. Host -> Client text.
+    {
+        let mut g = host_clip.lock().unwrap();
+        g.seq += 1;
+        g.text = Some("hello from host".into());
+        g.png = None;
+    }
+    poll_until(&mut client, "host text on client", |_| {
+        client_clip.lock().unwrap().writes.as_slice() == ["hello from host"]
+    });
+
+    // 3. Client -> Host multi-chunk PNG (> 1600 bytes).
+    let client_png: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    {
+        let mut g = client_clip.lock().unwrap();
+        g.seq += 1;
+        g.text = None;
+        g.png = Some(client_png.clone());
+    }
+    poll_until(&mut client, "client PNG on host", |_| {
+        host_clip.lock().unwrap().png_writes.len() == 1
+    });
+    assert_eq!(host_clip.lock().unwrap().png_writes[0], client_png);
+    client.disconnect();
+
+    // 4. Host -> Client multi-chunk PNG via lazy RemoteOffer (as Windows/macOS Remora uses).
+    let host_png: Vec<u8> = (0..4500u32).map(|i| ((i * 7) % 251) as u8).collect();
+    {
+        let mut g = host_clip.lock().unwrap();
+        g.seq += 1;
+        g.text = None;
+        g.png = Some(host_png.clone());
+    }
+    let lazy_client_clip = Arc::new(Mutex::new(SharedClip::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client2 = loop {
+        let (chan2, handle2) = rdp::cliprdr::cliprdr(Box::new(MemClientClip {
+            state: lazy_client_clip.clone(),
+            lazy: true,
+        }));
+        handle2.set_enabled(true);
+        match Client::connect_with(&client_config(&host, PASSWORD), vec![Box::new(chan2)]) {
+            Ok(c) => break c,
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "second clipboard client failed: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    poll_until(&mut client2, "host PNG offer on lazy client", |_| {
+        lazy_client_clip
+            .lock()
+            .unwrap()
+            .last_offer
+            .as_ref()
+            .is_some_and(|o| o.png)
+    });
+    let offer = lazy_client_clip.lock().unwrap().last_offer.take().unwrap();
+    let pending = offer.source.data(rdp::cliprdr::RemoteFormat::Png);
+    let fetched = Arc::new(Mutex::new(None));
+    let fetched_bg = fetched.clone();
+    let fetcher = std::thread::spawn(move || {
+        let data = rdp::cliprdr::remote::wait(&pending, Duration::from_secs(10));
+        *fetched_bg.lock().unwrap() = data;
+    });
+    poll_until(&mut client2, "host PNG data transfer", |_| {
+        fetched.lock().unwrap().is_some()
+    });
+    fetcher.join().unwrap();
+    assert_eq!(fetched.lock().unwrap().as_ref().unwrap(), &host_png);
+    client2.disconnect();
+}
+
+#[test]
+fn clipboard_disabled_exchanges_nothing() {
+    let host_clip = Arc::new(Mutex::new(SharedClip::default()));
+    host_clip.lock().unwrap().text = Some("host secret".into());
+    let host = start_host_with_clipboard("clip-off", false, host_clip.clone());
+
+    let client_clip = Arc::new(Mutex::new(SharedClip::default()));
+    client_clip.lock().unwrap().text = Some("client secret".into());
+    client_clip.lock().unwrap().seq = 1;
+    let (chan, handle) = rdp::cliprdr::cliprdr(Box::new(MemClientClip {
+        state: client_clip.clone(),
+        lazy: false,
+    }));
+    handle.set_enabled(true);
+    let mut client =
+        Client::connect_with(&client_config(&host, PASSWORD), vec![Box::new(chan)]).unwrap();
+    poll_until(&mut client, "activation", Client::is_active);
+    for _ in 0..10 {
+        let out = client.poll(Duration::from_millis(30)).unwrap();
+        assert!(out.closed.is_none());
+    }
+    assert!(host_clip.lock().unwrap().writes.is_empty());
+    assert!(client_clip.lock().unwrap().writes.is_empty());
+    client.disconnect();
+}
+
+/// How long input waits, as a session has it: another thread hands the event
+/// to the thread that polls the client. Prints the time until the host's sink
+/// has it, and until the client shows the picture it caused.
+#[test]
+#[ignore = "a measurement (about 8 s): run with --ignored --nocapture"]
+fn input_latency() {
+    const ROUNDS: usize = 120;
+    let host = start_host("latency");
+    let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+    let want = expected_picture();
+    poll_until(&mut client, "the first full frame", |c| {
+        c.is_active() && c.framebuffer().pixels == want
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<InputEvent>>();
+    let painted = Arc::new(Mutex::new(None::<Instant>));
+    let shown = painted.clone();
+    let waker = client.waker();
+    let session = std::thread::spawn(move || {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(e) => client.send_input(&e).unwrap(),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            if !client
+                .poll(Duration::from_millis(4))
+                .unwrap()
+                .damage
+                .is_empty()
+            {
+                shown.lock().unwrap().get_or_insert_with(Instant::now);
+            }
+        }
+    });
+    let (mut to_host, mut to_picture) = (Vec::new(), Vec::new());
+    for i in 0..ROUNDS {
+        // Quiet in between, for a time that does not beat with the frames.
+        std::thread::sleep(Duration::from_millis(40 + (i * 7 % 23) as u64));
+        let before = host.log.lock().unwrap().len();
+        *painted.lock().unwrap() = None;
+        let start = Instant::now();
+        tx.send(vec![InputEvent::Key {
+            scancode: 0x1E + (i % 8) as u8,
+            extended: false,
+            down: true,
+        }])
+        .unwrap();
+        waker.wake();
+        while host.log.lock().unwrap().len() == before {
+            assert!(start.elapsed() < Duration::from_secs(5), "input lost");
+            std::thread::yield_now();
+        }
+        to_host.push(start.elapsed());
+        let at = loop {
+            if let Some(t) = *painted.lock().unwrap() {
+                break t;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no picture");
+            std::thread::yield_now();
+        };
+        to_picture.push(at.saturating_duration_since(start));
+    }
+    drop(tx);
+    session.join().unwrap();
+    for (what, mut v) in [("host", to_host), ("picture", to_picture)] {
+        v.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        println!(
+            "input to {what}: median {:.2} ms, 95 % {:.2} ms, worst {:.2} ms",
+            ms(v[v.len() / 2]),
+            ms(v[v.len() * 95 / 100]),
+            ms(v[v.len() - 1])
+        );
+    }
 }

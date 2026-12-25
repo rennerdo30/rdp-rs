@@ -87,7 +87,14 @@ fn fixed_utf16(s: &str, bytes: usize) -> Vec<u8> {
     v
 }
 
+/// Builds all GCC client user data blocks for a standard connection.
 pub fn client_data_blocks(s: &ClientSettings) -> Vec<u8> {
+    client_data_blocks_with(s, false)
+}
+
+/// Builds all GCC client user data blocks (MS-RDPBCGR 2.2.1.3), optionally
+/// requesting an `/admin` console session in `TS_UD_CS_CLUSTER` (2.2.1.3.5).
+pub fn client_data_blocks_with(s: &ClientSettings, admin_console: bool) -> Vec<u8> {
     let mut out = Vec::new();
 
     let mut core = Vec::new();
@@ -188,7 +195,7 @@ pub fn client_data_blocks(s: &ClientSettings) -> Vec<u8> {
         block(&mut out, CS_MULTITRANSPORT, &s.multitransport.to_le_bytes());
     }
 
-    block(&mut out, CS_CLUSTER, &cluster_data(s));
+    block(&mut out, CS_CLUSTER, &cluster_data(s, admin_console));
 
     if let Some(d) = s.monitors {
         out.extend(crate::monitor::client_monitor_data(d));
@@ -202,29 +209,45 @@ fn autodetect(s: &ClientSettings) -> bool {
     s.connection_type == crate::ConnectionType::Auto
 }
 
-/// TS_UD_CS_CLUSTER body (2.2.1.3.5): redirection version 4, plus the
-/// session a Server Redirection PDU named.
-fn cluster_data(s: &ClientSettings) -> Vec<u8> {
+/// TS_UD_CS_CLUSTER body (MS-RDPBCGR 2.2.1.3.5): redirection version 4, plus
+/// either an `/admin` console session request (`REDIRECTED_SESSIONID_FIELD_VALID`
+/// with `RedirectedSessionID = 0`, matching `mstsc /admin`) or the session a
+/// Server Redirection PDU named.
+fn cluster_data(s: &ClientSettings, admin_console: bool) -> Vec<u8> {
     const REDIRECTION_SUPPORTED: u32 = 0x01;
     const REDIRECTED_SESSIONID_FIELD_VALID: u32 = 0x02;
     const REDIRECTION_VERSION4: u32 = 0x03 << 2;
     const REDIRECTED_SMARTCARD: u32 = 0x40;
-    let mut flags = REDIRECTION_SUPPORTED | REDIRECTION_VERSION4;
-    if s.redirected_session_id.is_some() {
-        flags |= REDIRECTED_SESSIONID_FIELD_VALID;
-    }
-    if s.redirected_smartcard {
-        flags |= REDIRECTED_SMARTCARD;
-    }
+    let (flags, session_id) = if admin_console {
+        (
+            REDIRECTION_SUPPORTED | REDIRECTED_SESSIONID_FIELD_VALID | REDIRECTION_VERSION4,
+            0,
+        )
+    } else {
+        let mut flags = REDIRECTION_SUPPORTED | REDIRECTION_VERSION4;
+        if s.redirected_session_id.is_some() {
+            flags |= REDIRECTED_SESSIONID_FIELD_VALID;
+        }
+        if s.redirected_smartcard {
+            flags |= REDIRECTED_SMARTCARD;
+        }
+        (flags, s.redirected_session_id.unwrap_or(0))
+    };
     let mut cluster = Vec::new();
     cluster.put_u32(flags);
-    cluster.put_u32(s.redirected_session_id.unwrap_or(0));
+    cluster.put_u32(session_id);
     cluster
 }
 
 /// GCC Conference Create Request wrapped in T.124 ConnectData.
 pub fn conference_create_request(s: &ClientSettings) -> Vec<u8> {
-    let blocks = client_data_blocks(s);
+    conference_create_request_with(s, false)
+}
+
+/// GCC Conference Create Request wrapped in T.124 ConnectData (MS-RDPBCGR 2.2.1.3),
+/// optionally requesting an `/admin` console session (2.2.1.3.5).
+pub fn conference_create_request_with(s: &ClientSettings, admin_console: bool) -> Vec<u8> {
+    let blocks = client_data_blocks_with(s, admin_console);
     let mut ccr = vec![
         0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xC0, 0x00, b'D', b'u', b'c', b'a',
     ];
@@ -495,5 +518,59 @@ mod tests {
         assert_eq!(sd.multitransport, 0x0301);
         let sd = parse_conference_create_response(&server_data(0x03EC)).unwrap();
         assert_eq!(sd.multitransport, 0);
+    }
+
+    #[test]
+    fn cluster_block_admin_console_flags() {
+        let kb = crate::KeyboardInfo::default();
+        let s = ClientSettings {
+            width: 1024,
+            height: 768,
+            keyboard: &kb,
+            client_name: "TEST",
+            selected_protocol: 3,
+            scale: 100,
+            color_depth: 32,
+            connection_type: crate::ConnectionType::Lan,
+            channels: &[],
+            gfx: false,
+            monitors: None,
+            redirected_session_id: None,
+            redirected_smartcard: false,
+            multitransport: 0,
+        };
+        let normal = client_data_blocks_with(&s, false);
+        assert_eq!(
+            &normal[normal.len() - 12..],
+            &[0x04, 0xC0, 12, 0, 0x0D, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let admin = client_data_blocks_with(&s, true);
+        assert_eq!(
+            &admin[admin.len() - 12..],
+            &[0x04, 0xC0, 12, 0, 0x0F, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // admin_console overrides stale redirection fields.
+        let stale = ClientSettings {
+            redirected_session_id: Some(42),
+            redirected_smartcard: true,
+            ..s
+        };
+        let admin_stale = client_data_blocks_with(&stale, true);
+        assert_eq!(
+            &admin_stale[admin_stale.len() - 12..],
+            &[0x04, 0xC0, 12, 0, 0x0F, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        let ccr_normal = conference_create_request(&s);
+        let ccr_admin = conference_create_request_with(&s, true);
+        assert_eq!(
+            &ccr_normal[ccr_normal.len() - 12..],
+            &[0x04, 0xC0, 12, 0, 0x0D, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &ccr_admin[ccr_admin.len() - 12..],
+            &[0x04, 0xC0, 12, 0, 0x0F, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 }

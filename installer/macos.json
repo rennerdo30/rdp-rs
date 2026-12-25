@@ -1,0 +1,60 @@
+{
+  "app_name": "Remora",
+  "display_name": "Remora",
+  "binary_name": "remora",
+  "archive_prefix": "remora",
+  "bundle_id": "dev.renner.remora",
+  "min_macos": "14.0",
+  "category": "public.app-category.utilities",
+  "cargo_package": "remora-client",
+  "version_args": ["--version"],
+  "version_output_template": "Remora {version}",
+  "formats": ["app", "zip", "dmg", "pkg"],
+  "icon": {
+    "name": "Remora",
+    "generator": ["{binary}", "--icon-png", "{output}", "--icon-size", "{size}"]
+  },
+  "licenses": {
+    "intro": "rdp-rs (Remora) is licensed under either of the MIT license or the Apache License, Version 2.0, at your option.",
+    "files": ["LICENSE-MIT", "LICENSE-APACHE"],
+    "about_template": "about.hbs"
+  },
+  "info_plist": {
+    "NSHighResolutionCapable": true,
+    "NSSupportsAutomaticGraphicsSwitching": true,
+    "NSAppleEventsUsageDescription": "Open SSH connections in Terminal when you connect.",
+    "NSMicrophoneUsageDescription": "Share your microphone with a remote desktop when you enable microphone sharing.",
+    "NSCameraUsageDescription": "Share your camera with a remote desktop when you enable camera sharing."
+  },
+  "extra_binaries": [
+    {
+      "name": "mutool",
+      "destination": "Contents/Resources/mutool",
+      "required": true,
+      "install_hint": "Install mupdf-tools (`brew install mupdf-tools`) to package XPS printing support.",
+      "forbid_non_system_dylibs": true,
+      "license_from_prefix": {
+        "relative_path": "COPYING",
+        "destination": "Contents/Resources/MuPDF-COPYING"
+      },
+      "notice": {
+        "destination": "Contents/Resources/MuPDF-NOTICE.txt",
+        "content": [
+          "MuPDF mutool is a separate program, licensed under AGPL-3.0-or-later.",
+          "Source: https://mupdf.com/releases/ and https://github.com/ArtifexSoftware/mupdf",
+          "Homebrew formula and build recipe: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/m/mupdf-tools.rb"
+        ]
+      }
+    }
+  ],
+  "dmg": {
+    "volume_name": "{app_name} {version}",
+    "include_license": true
+  },
+  "pkg": {
+    "identifier": "dev.renner.remora.pkg",
+    "install_location": "/Applications",
+    "allow_current_user_home": true,
+    "allow_local_system": true
+  }
+}

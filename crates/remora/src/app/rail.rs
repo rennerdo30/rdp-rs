@@ -126,10 +126,13 @@ impl App {
 
     /// Brings the local windows in line with the server's and updates the tab.
     fn rail_sync(&mut self, el: &ActiveEventLoop, id: u64) {
+        let locked = self.screen_locked();
         let Some(rs) = self.rail(id) else { return };
         let Some(state) = rs.handle.as_ref().map(|h| h.state()) else {
             return;
         };
+        // A session that started while locked opens its windows hidden.
+        rs.set_veiled(locked);
         if let Some(e) = rs.sync(el, id, &state) {
             self.message(
                 format!("Cannot open a window for the app: {e}"),
@@ -259,7 +262,7 @@ impl App {
         let (Some(worker), Some(rs)) = (s.worker.as_ref(), s.rail.as_mut()) else {
             return;
         };
-        let mut sh = worker.shared.lock().unwrap();
+        let mut sh = super::lock_recovered(&worker.shared);
         worker.notified.store(false, Ordering::Release);
         let damage = std::mem::take(&mut sh.damage);
         let full = std::mem::take(&mut sh.full);

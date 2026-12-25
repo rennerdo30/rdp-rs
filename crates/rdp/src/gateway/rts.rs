@@ -1,6 +1,7 @@
 //! RTS PDUs of RPC over HTTP v2 (MS-RPCH 2.2.3, 2.2.4): the control PDUs
 //! that open the virtual connection (CONN/A1, CONN/B1 from the client;
-//! CONN/A3, CONN/C2 from the outbound proxy), acknowledge received bytes
+//! CONN/A3, CONN/C2 from the outbound proxy), recycle the virtual IN and
+//! OUT channels (IN_R1/IN_R2, OUT_R1/OUT_R2), acknowledge received bytes
 //! (FlowControlAck) and keep the channels alive (Ping).
 
 use crate::cursor::{Put, Reader};
@@ -58,6 +59,27 @@ pub enum Command {
 }
 
 impl Command {
+    /// Wire command type identifier (MS-RPCH 2.2.3.5).
+    fn kind(&self) -> u32 {
+        match self {
+            Command::ReceiveWindowSize(_) => 0,
+            Command::FlowControlAck(_) => 1,
+            Command::ConnectionTimeout(_) => 2,
+            Command::Cookie(_) => 3,
+            Command::ChannelLifetime(_) => 4,
+            Command::ClientKeepalive(_) => 5,
+            Command::Version(_) => 6,
+            Command::Empty => 7,
+            Command::Padding(_) => 8,
+            Command::NegativeAnce => 9,
+            Command::Ance => 10,
+            Command::ClientAddress(_) => 11,
+            Command::AssociationGroupId(_) => 12,
+            Command::Destination(_) => 13,
+            Command::PingTrafficSentNotify(_) => 14,
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>) {
         match self {
             Command::ReceiveWindowSize(v) => {
@@ -240,15 +262,24 @@ impl Rts {
         })
     }
 
+    /// The Destination command, if any (MS-RPCH 2.2.3.5.14).
+    pub fn destination(&self) -> Option<u32> {
+        self.find(|c| match c {
+            Command::Destination(v) => Some(*v),
+            _ => None,
+        })
+    }
+
+    /// The Version command, if any (MS-RPCH 2.2.3.5.7).
+    pub fn version(&self) -> Option<u32> {
+        self.find(|c| match c {
+            Command::Version(v) => Some(*v),
+            _ => None,
+        })
+    }
+
     fn kinds(&self) -> Vec<u32> {
-        self.commands
-            .iter()
-            .map(|c| {
-                let mut b = Vec::new();
-                c.write(&mut b);
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-            })
-            .collect()
+        self.commands.iter().map(Command::kind).collect()
     }
 
     /// CONN/A3: flags none, one ConnectionTimeout (2.2.4.4).
@@ -260,6 +291,50 @@ impl Rts {
     /// (2.2.4.9).
     pub fn is_conn_c2(&self) -> bool {
         self.flags == FLAG_NONE && self.kinds() == [6, 0, 2]
+    }
+
+    /// IN_R1/A4: flags none; Destination(FDClient), Version,
+    /// ReceiveWindowSize, ConnectionTimeout (MS-RPCH 2.2.4.13).
+    pub fn is_in_r1_a4(&self) -> bool {
+        self.flags == FLAG_NONE
+            && self.kinds() == [13, 6, 0, 2]
+            && self.destination() == Some(FD_CLIENT)
+    }
+
+    /// IN_R2/A4: flags none; Destination(FDClient) (MS-RPCH 2.2.4.21).
+    pub fn is_in_r2_a4(&self) -> bool {
+        self.flags == FLAG_NONE && self.kinds() == [13] && self.destination() == Some(FD_CLIENT)
+    }
+
+    /// OUT_R1/A2 and OUT_R2/A2: flags FLAG_RECYCLE_CHANNEL;
+    /// Destination(FDClient) (MS-RPCH 2.2.4.24, 2.2.4.35).
+    pub fn is_out_r1_a2(&self) -> bool {
+        self.flags == FLAG_RECYCLE_CHANNEL
+            && self.kinds() == [13]
+            && self.destination() == Some(FD_CLIENT)
+    }
+
+    /// OUT_R1/A6: flags FLAG_OUT_CHANNEL; Destination(FDClient), Version,
+    /// ConnectionTimeout (MS-RPCH 2.2.4.28).
+    pub fn is_out_r1_a6(&self) -> bool {
+        self.flags == FLAG_OUT_CHANNEL
+            && self.kinds() == [13, 6, 2]
+            && self.destination() == Some(FD_CLIENT)
+    }
+
+    /// OUT_R1/A10: flags none; ANCE (MS-RPCH 2.2.4.32).
+    pub fn is_out_r1_a10(&self) -> bool {
+        self.flags == FLAG_NONE && self.kinds() == [10]
+    }
+
+    /// OUT_R2/A6: flags none; Destination(FDClient), ANCE (MS-RPCH 2.2.4.39).
+    pub fn is_out_r2_a6(&self) -> bool {
+        self.flags == FLAG_NONE && self.kinds() == [13, 10] && self.destination() == Some(FD_CLIENT)
+    }
+
+    /// OUT_R2/B3: flags FLAG_EOF; ANCE (MS-RPCH 2.2.4.44).
+    pub fn is_out_r2_b3(&self) -> bool {
+        self.flags == FLAG_EOF && self.kinds() == [10]
     }
 }
 
@@ -318,6 +393,148 @@ pub fn flow_control_ack(destination: u32, ack: Ack) -> Vec<u8> {
 /// Ping (2.2.4.49): keeps the IN channel alive.
 pub fn ping() -> Vec<u8> {
     Rts::new(FLAG_PING, Vec::new()).encode()
+}
+
+/// IN_R1/A1 and IN_R2/A1, client to successor inbound proxy on the successor
+/// IN channel (MS-RPCH 2.2.4.10, 2.2.4.18; 88 bytes).
+pub fn in_r1_a1(vc: &Cookie, predecessor_in: &Cookie, successor_in: &Cookie) -> Vec<u8> {
+    Rts::new(
+        FLAG_RECYCLE_CHANNEL,
+        vec![
+            Command::Version(VERSION),
+            Command::Cookie(*vc),
+            Command::Cookie(*predecessor_in),
+            Command::Cookie(*successor_in),
+        ],
+    )
+    .encode()
+}
+
+/// IN_R1/A4, outbound proxy to client on the OUT channel (MS-RPCH 2.2.4.13).
+pub fn in_r1_a4(version: u32, receive_window: u32, timeout_ms: u32) -> Vec<u8> {
+    Rts::new(
+        FLAG_NONE,
+        vec![
+            Command::Destination(FD_CLIENT),
+            Command::Version(version),
+            Command::ReceiveWindowSize(receive_window),
+            Command::ConnectionTimeout(timeout_ms),
+        ],
+    )
+    .encode()
+}
+
+/// IN_R1/A5 and IN_R2/A5, client to predecessor inbound proxy on the
+/// predecessor IN channel (MS-RPCH 2.2.4.14, 2.2.4.22; 40 bytes).
+pub fn in_r1_a5(successor_in: &Cookie) -> Vec<u8> {
+    Rts::new(FLAG_NONE, vec![Command::Cookie(*successor_in)]).encode()
+}
+
+/// IN_R2/A4, outbound proxy to client on the OUT channel (MS-RPCH 2.2.4.21).
+pub fn in_r2_a4() -> Vec<u8> {
+    Rts::new(FLAG_NONE, vec![Command::Destination(FD_CLIENT)]).encode()
+}
+
+/// OUT_R1/A2 and OUT_R2/A2, outbound proxy to client on the OUT channel
+/// (MS-RPCH 2.2.4.24, 2.2.4.35).
+pub fn out_r1_a2() -> Vec<u8> {
+    Rts::new(FLAG_RECYCLE_CHANNEL, vec![Command::Destination(FD_CLIENT)]).encode()
+}
+
+/// OUT_R1/A3 and OUT_R2/A3, client to successor outbound proxy on the
+/// successor OUT channel (MS-RPCH 2.2.4.25, 2.2.4.36; 96 bytes).
+pub fn out_r1_a3(
+    vc: &Cookie,
+    predecessor_out: &Cookie,
+    successor_out: &Cookie,
+    receive_window: u32,
+) -> Vec<u8> {
+    Rts::new(
+        FLAG_RECYCLE_CHANNEL,
+        vec![
+            Command::Version(VERSION),
+            Command::Cookie(*vc),
+            Command::Cookie(*predecessor_out),
+            Command::Cookie(*successor_out),
+            Command::ReceiveWindowSize(receive_window),
+        ],
+    )
+    .encode()
+}
+
+/// OUT_R1/A6, predecessor outbound proxy to client on the OUT channel
+/// (MS-RPCH 2.2.4.28).
+pub fn out_r1_a6(version: u32, timeout_ms: u32) -> Vec<u8> {
+    Rts::new(
+        FLAG_OUT_CHANNEL,
+        vec![
+            Command::Destination(FD_CLIENT),
+            Command::Version(version),
+            Command::ConnectionTimeout(timeout_ms),
+        ],
+    )
+    .encode()
+}
+
+/// OUT_R1/A7, client to inbound proxy on the IN channel (MS-RPCH 2.2.4.29;
+/// 48 bytes).
+pub fn out_r1_a7(successor_out: &Cookie) -> Vec<u8> {
+    Rts::new(
+        FLAG_OUT_CHANNEL,
+        vec![
+            Command::Destination(FD_SERVER),
+            Command::Cookie(*successor_out),
+        ],
+    )
+    .encode()
+}
+
+/// OUT_R1/A10, predecessor outbound proxy to client on the OUT channel
+/// (MS-RPCH 2.2.4.32).
+pub fn out_r1_a10() -> Vec<u8> {
+    Rts::new(FLAG_NONE, vec![Command::Ance]).encode()
+}
+
+/// OUT_R1/A11, client to successor outbound proxy on the successor OUT
+/// channel (MS-RPCH 2.2.4.33; 24 bytes, paired with OUT_R1/A3 for Content-Length 120).
+pub fn out_r1_a11() -> Vec<u8> {
+    Rts::new(FLAG_NONE, vec![Command::Ance]).encode()
+}
+
+/// OUT_R2/A6, predecessor outbound proxy to client on the OUT channel
+/// (MS-RPCH 2.2.4.39).
+pub fn out_r2_a6() -> Vec<u8> {
+    Rts::new(
+        FLAG_NONE,
+        vec![Command::Destination(FD_CLIENT), Command::Ance],
+    )
+    .encode()
+}
+
+/// OUT_R2/A7, client to inbound proxy on the IN channel (MS-RPCH 2.2.4.40;
+/// 56 bytes).
+pub fn out_r2_a7(successor_out: &Cookie) -> Vec<u8> {
+    Rts::new(
+        FLAG_OUT_CHANNEL,
+        vec![
+            Command::Destination(FD_SERVER),
+            Command::Cookie(*successor_out),
+            Command::Version(VERSION),
+        ],
+    )
+    .encode()
+}
+
+/// OUT_R2/B3, predecessor outbound proxy to client on the OUT channel
+/// (MS-RPCH 2.2.4.44).
+pub fn out_r2_b3() -> Vec<u8> {
+    Rts::new(FLAG_EOF, vec![Command::Ance]).encode()
+}
+
+/// OUT_R2/C1, client to successor outbound proxy on the successor OUT channel
+/// (MS-RPCH 2.2.4.45; 24 bytes, matching OUT_R1/A11 so Content-Length is 120).
+pub fn out_r2_c1() -> Vec<u8> {
+    Rts::new(FLAG_PING, vec![Command::Empty]).encode()
 }
 
 /// The sender's available window after an acknowledgment
@@ -472,5 +689,204 @@ mod tests {
         // More acknowledged than sent, or more in flight than the window.
         assert_eq!(sender_window(&ack(800, 1000), 750), None);
         assert_eq!(sender_window(&ack(0, 100), 750), None);
+    }
+
+    #[test]
+    fn in_channel_recycling_pdus_round_trip() {
+        let succ_in: Cookie = [0x55; 16];
+        let a1 = in_r1_a1(&VC, &IN, &succ_in);
+        assert_eq!(a1.len(), 88);
+        let parsed = Rts::parse(&a1).unwrap();
+        assert_eq!(parsed.flags, FLAG_RECYCLE_CHANNEL);
+        assert_eq!(
+            parsed.commands,
+            vec![
+                Command::Version(1),
+                Command::Cookie(VC),
+                Command::Cookie(IN),
+                Command::Cookie(succ_in),
+            ]
+        );
+
+        let a4_r1 = Rts::parse(&in_r1_a4(1, 0x10000, 120_000)).unwrap();
+        assert!(a4_r1.is_in_r1_a4());
+        assert!(!a4_r1.is_in_r2_a4());
+        assert_eq!(a4_r1.version(), Some(1));
+        assert_eq!(a4_r1.receive_window(), Some(0x10000));
+        assert_eq!(a4_r1.connection_timeout(), Some(120_000));
+
+        let a4_r2 = Rts::parse(&in_r2_a4()).unwrap();
+        assert!(a4_r2.is_in_r2_a4());
+        assert!(!a4_r2.is_in_r1_a4());
+        assert_eq!(a4_r2.destination(), Some(FD_CLIENT));
+
+        let a5 = in_r1_a5(&succ_in);
+        assert_eq!(a5.len(), 40);
+        let parsed_a5 = Rts::parse(&a5).unwrap();
+        assert_eq!(parsed_a5.flags, FLAG_NONE);
+        assert_eq!(parsed_a5.commands, vec![Command::Cookie(succ_in)]);
+    }
+
+    #[test]
+    fn out_channel_recycling_pdus_round_trip() {
+        let succ_out: Cookie = [0x66; 16];
+        let a2 = Rts::parse(&out_r1_a2()).unwrap();
+        assert!(a2.is_out_r1_a2());
+        assert!(!a2.is_in_r2_a4());
+
+        let a3 = out_r1_a3(&VC, &OUT, &succ_out, 0x10000);
+        assert_eq!(a3.len(), 96);
+        let parsed_a3 = Rts::parse(&a3).unwrap();
+        assert_eq!(parsed_a3.flags, FLAG_RECYCLE_CHANNEL);
+        assert_eq!(
+            parsed_a3.commands,
+            vec![
+                Command::Version(1),
+                Command::Cookie(VC),
+                Command::Cookie(OUT),
+                Command::Cookie(succ_out),
+                Command::ReceiveWindowSize(0x10000),
+            ]
+        );
+
+        let a6_r1 = Rts::parse(&out_r1_a6(1, 120_000)).unwrap();
+        assert!(a6_r1.is_out_r1_a6());
+        assert_eq!(a6_r1.version(), Some(1));
+        assert_eq!(a6_r1.connection_timeout(), Some(120_000));
+
+        let a7_r1 = out_r1_a7(&succ_out);
+        assert_eq!(a7_r1.len(), 48);
+        let parsed_a7_r1 = Rts::parse(&a7_r1).unwrap();
+        assert_eq!(parsed_a7_r1.flags, FLAG_OUT_CHANNEL);
+        assert_eq!(
+            parsed_a7_r1.commands,
+            vec![Command::Destination(FD_SERVER), Command::Cookie(succ_out)]
+        );
+
+        let a10 = Rts::parse(&out_r1_a10()).unwrap();
+        assert!(a10.is_out_r1_a10());
+        let a11 = out_r1_a11();
+        assert_eq!(a11.len(), 24);
+        assert_eq!(a3.len() + a11.len(), 120, "replacement OUT Content-Length");
+        assert_eq!(Rts::parse(&a11).unwrap().commands, vec![Command::Ance]);
+
+        let a6_r2 = Rts::parse(&out_r2_a6()).unwrap();
+        assert!(a6_r2.is_out_r2_a6());
+
+        let a7_r2 = out_r2_a7(&succ_out);
+        assert_eq!(a7_r2.len(), 56);
+        let parsed_a7_r2 = Rts::parse(&a7_r2).unwrap();
+        assert_eq!(parsed_a7_r2.flags, FLAG_OUT_CHANNEL);
+        assert_eq!(
+            parsed_a7_r2.commands,
+            vec![
+                Command::Destination(FD_SERVER),
+                Command::Cookie(succ_out),
+                Command::Version(1),
+            ]
+        );
+
+        let b3 = Rts::parse(&out_r2_b3()).unwrap();
+        assert!(b3.is_out_r2_b3());
+
+        let c1 = out_r2_c1();
+        assert_eq!(c1.len(), 24);
+        assert_eq!(a3.len() + c1.len(), 120, "replacement OUT Content-Length");
+        let parsed_c1 = Rts::parse(&c1).unwrap();
+        assert_eq!(parsed_c1.flags, FLAG_PING);
+        assert_eq!(parsed_c1.commands, vec![Command::Empty]);
+    }
+
+    #[test]
+    fn recycling_predicates_are_mutually_exclusive_and_check_destination() {
+        let samples = [
+            Rts::new(FLAG_NONE, vec![Command::ConnectionTimeout(120_000)]),
+            Rts::new(
+                FLAG_NONE,
+                vec![
+                    Command::Version(1),
+                    Command::ReceiveWindowSize(0x10000),
+                    Command::ConnectionTimeout(120_000),
+                ],
+            ),
+            Rts::parse(&in_r1_a4(1, 0x10000, 120_000)).unwrap(),
+            Rts::parse(&in_r2_a4()).unwrap(),
+            Rts::parse(&out_r1_a2()).unwrap(),
+            Rts::parse(&out_r1_a6(1, 120_000)).unwrap(),
+            Rts::parse(&out_r1_a10()).unwrap(),
+            Rts::parse(&out_r2_a6()).unwrap(),
+            Rts::parse(&out_r2_b3()).unwrap(),
+        ];
+        for (idx, pdu) in samples.iter().enumerate() {
+            let matches = [
+                pdu.is_conn_a3(),
+                pdu.is_conn_c2(),
+                pdu.is_in_r1_a4(),
+                pdu.is_in_r2_a4(),
+                pdu.is_out_r1_a2(),
+                pdu.is_out_r1_a6(),
+                pdu.is_out_r1_a10(),
+                pdu.is_out_r2_a6(),
+                pdu.is_out_r2_b3(),
+            ];
+            assert_eq!(
+                matches.iter().filter(|&&b| b).count(),
+                1,
+                "sample {idx} matched {matches:?}"
+            );
+            assert!(matches[idx], "sample {idx} did not match itself");
+        }
+
+        // Wrong destination (FD_SERVER instead of FD_CLIENT) must be rejected.
+        let wrong_dests = [
+            Rts::new(
+                FLAG_NONE,
+                vec![
+                    Command::Destination(FD_SERVER),
+                    Command::Version(1),
+                    Command::ReceiveWindowSize(0x10000),
+                    Command::ConnectionTimeout(120_000),
+                ],
+            ),
+            Rts::new(FLAG_NONE, vec![Command::Destination(FD_SERVER)]),
+            Rts::new(FLAG_RECYCLE_CHANNEL, vec![Command::Destination(FD_SERVER)]),
+            Rts::new(
+                FLAG_OUT_CHANNEL,
+                vec![
+                    Command::Destination(FD_SERVER),
+                    Command::Version(1),
+                    Command::ConnectionTimeout(120_000),
+                ],
+            ),
+            Rts::new(
+                FLAG_NONE,
+                vec![Command::Destination(FD_SERVER), Command::Ance],
+            ),
+        ];
+        for pdu in &wrong_dests {
+            assert!(!pdu.is_in_r1_a4());
+            assert!(!pdu.is_in_r2_a4());
+            assert!(!pdu.is_out_r1_a2());
+            assert!(!pdu.is_out_r1_a6());
+            assert!(!pdu.is_out_r2_a6());
+        }
+    }
+
+    #[test]
+    fn truncated_or_corrupted_recycling_pdus_return_protocol_error() {
+        for raw in [
+            in_r1_a1(&VC, &IN, &OUT),
+            in_r1_a4(1, 0x10000, 120_000),
+            out_r1_a3(&VC, &OUT, &IN, 0x10000),
+            out_r2_a7(&OUT),
+        ] {
+            let truncated = &raw[..raw.len() - 4];
+            assert!(Rts::parse(truncated).is_err());
+
+            let mut bad_frag = raw.clone();
+            let extra = (raw.len() + 2) as u16;
+            bad_frag[8..10].copy_from_slice(&extra.to_le_bytes());
+            assert!(Rts::parse(&bad_frag).is_err());
+        }
     }
 }

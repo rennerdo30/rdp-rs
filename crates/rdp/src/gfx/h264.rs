@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use crate::error::{Result, proto};
 
+use super::yuv::GRAPHICS;
+
 /// One decoded picture in YUV 4:2:0: a full-size luma plane and chroma at
 /// half width and half height (rounded up), either as two planes (I420:
 /// `u` and `v`) or interleaved (NV12: `uv`, U then V per sample, as
@@ -104,10 +106,6 @@ pub trait H264Decoder: Send {
 /// available on this machine (the client then advertises AVC as disabled).
 pub type H264Factory = Arc<dyn Fn() -> Option<Box<dyn H264Decoder>> + Send + Sync>;
 
-fn clamp(v: i32) -> u32 {
-    v.clamp(0, 255) as u32
-}
-
 /// YUV to RGB as MS-RDPEGFX 3.3.8.3.1 defines it (full-range BT.709 in
 /// 8.8 fixed point):
 ///
@@ -117,11 +115,5 @@ fn clamp(v: i32) -> u32 {
 ///
 /// each clamped to 0..=255. Returns 0x00RRGGBB.
 pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> u32 {
-    let y = 256 * y as i32;
-    let d = u as i32 - 128;
-    let e = v as i32 - 128;
-    let r = clamp((y + 403 * e) >> 8);
-    let g = clamp((y - 48 * d - 120 * e) >> 8);
-    let b = clamp((y + 475 * d) >> 8);
-    r << 16 | g << 8 | b
+    GRAPHICS.pixel(y, u, v)
 }

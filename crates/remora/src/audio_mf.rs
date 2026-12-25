@@ -17,7 +17,11 @@ pub fn decoder() -> Option<Box<dyn AudioDecoder>> {
     {
         win::MfAudio::probe().map(|d| Box::new(d) as Box<dyn AudioDecoder>)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(Box::new(crate::macos::AudioDecoder::new()))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 
@@ -418,6 +422,11 @@ mod win {
             self.started = None;
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_aac_config(f: &AudioFormat) -> Option<[u8; 2]> {
+    aac_lc_config(f)
 }
 
 #[cfg(test)]

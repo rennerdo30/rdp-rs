@@ -1,6 +1,6 @@
 //! Connection sequence (MS-RDPBCGR 1.3.1.1) and the session loop.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 use crate::autodetect::{AutoDetect, NetworkCharacteristics};
@@ -214,6 +214,18 @@ pub struct Config {
     /// offered and the password goes in the Client Info PDU (tests of a
     /// server's TLS-only path).
     pub nla: bool,
+    /// Connect to the server's administrative/console session (`/admin`,
+    /// MS-RDPBCGR 2.2.1.3.5): sets `REDIRECTED_SESSIONID_FIELD_VALID` with
+    /// `RedirectedSessionID = 0` in `TS_UD_CS_CLUSTER` and skips server
+    /// redirection hops.
+    pub admin_console: bool,
+    /// Initial program to launch instead of the default desktop shell
+    /// (MS-RDPBCGR 2.2.1.11.1.1 `AlternateShell`). Ignored in RemoteApp
+    /// mode ([`Config::remote_app`]).
+    pub alternate_shell: Option<String>,
+    /// Initial working directory for [`Config::alternate_shell`]
+    /// (MS-RDPBCGR 2.2.1.11.1.1 `WorkingDir`). Ignored in RemoteApp mode.
+    pub working_dir: Option<String>,
 }
 
 impl Config {
@@ -255,7 +267,81 @@ impl Config {
             assistance: None,
             multitransport: false,
             nla: true,
+            admin_console: false,
+            alternate_shell: None,
+            working_dir: None,
         }
+    }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        if let Some(gw) = &mut self.gateway {
+            gw.zeroize_secrets();
+        }
+        if let Some(a) = &mut self.assistance
+            && let Some(p) = &mut a.password
+        {
+            p.zeroize();
+        }
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Passwords and callbacks never leak through debug output.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &"<redacted>")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("client_name", &self.client_name)
+            .field("keyboard", &self.keyboard)
+            .field("scale", &self.scale)
+            .field("timeout", &self.timeout)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("color_depth", &self.color_depth)
+            .field("connection_type", &self.connection_type)
+            .field("experience", &self.experience)
+            .field(
+                "verify_certificate",
+                &self.verify_certificate.as_ref().map(|_| "<fn>"),
+            )
+            .field("gateway", &self.gateway)
+            .field("connector", &self.connector.as_ref().map(|c| &c.label))
+            .field("compression", &self.compression)
+            .field("graphics", &self.graphics)
+            .field("h264", &self.h264.as_ref().map(|_| "<factory>"))
+            .field("video", &self.video)
+            .field("monitors", &self.monitors)
+            .field("auth", &self.auth.as_ref().map(|_| "<factory>"))
+            .field("redirection", &self.redirection)
+            .field("redirects", &self.redirects)
+            .field("remote_app", &self.remote_app)
+            .field("surface_commands", &self.surface_commands)
+            .field("license_store", &self.license_store)
+            .field("drawing_orders", &self.drawing_orders)
+            .field("bitmap_cache_dir", &self.bitmap_cache_dir)
+            .field("progress", &self.progress.as_ref().map(|_| "<fn>"))
+            .field("legacy_security", &self.legacy_security)
+            .field(
+                "assistance",
+                &self.assistance.as_ref().map(|_| "<redacted>"),
+            )
+            .field("multitransport", &self.multitransport)
+            .field("admin_console", &self.admin_console)
+            .field("alternate_shell", &self.alternate_shell)
+            .field("working_dir", &self.working_dir)
+            .finish()
     }
 }
 
@@ -310,6 +396,24 @@ pub struct PollOutcome {
     /// 2.2.14.1.5); the merged values so far.
     pub network: Option<NetworkCharacteristics>,
 }
+
+impl PollOutcome {
+    /// Whether the caller has something to show or handle.
+    fn has_news(&self) -> bool {
+        self.updated
+            || self.resized
+            || self.closed.is_some()
+            || self.pointer.is_some()
+            || self.monitors.is_some()
+            || self.network.is_some()
+            || !self.damage.is_empty()
+            || !self.rail.is_empty()
+    }
+}
+
+/// The longest wait for server data within one [`Client::poll`]: the virtual
+/// channels' own work (audio, file transfers, the UDP tunnel) runs between.
+const POLL_STEP: Duration = Duration::from_millis(2);
 
 /// What [`Client::stats`] reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -525,11 +629,14 @@ enum Hop {
 /// Opens TCP (or the gateway tunnel) to the first reachable host: the
 /// redirection's targets, else `cfg.host`. Returns the host it reached.
 fn open(cfg: &Config, deadline: Instant) -> Result<(Framer, Option<[u8; 32]>, String)> {
-    let mut hosts = cfg
-        .redirection
-        .as_ref()
-        .map(Redirection::targets)
-        .unwrap_or_default();
+    let mut hosts = if cfg.admin_console {
+        Vec::new()
+    } else {
+        cfg.redirection
+            .as_ref()
+            .map(Redirection::targets)
+            .unwrap_or_default()
+    };
     if hosts.is_empty() {
         hosts.push(cfg.host.clone());
     }
@@ -567,23 +674,28 @@ fn open(cfg: &Config, deadline: Instant) -> Result<(Framer, Option<[u8; 32]>, St
     }
     let mut last = None;
     for host in hosts {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         report(progress, ConnectStep::Resolving);
-        let attempt = (host.as_str(), cfg.port)
-            .to_socket_addrs()
-            .map_err(Error::from)
-            .and_then(|mut a| {
-                a.next()
-                    .ok_or_else(|| Error::Protocol(format!("cannot resolve {host}")))
-            })
-            .and_then(|addr| {
-                report(progress, ConnectStep::Tcp);
-                Ok(TcpStream::connect_timeout(&addr, cfg.timeout)?)
-            });
-        match attempt {
-            Ok(sock) => {
-                sock.set_nodelay(true)?;
-                return Ok((Framer::new(sock), None, host));
+        let addrs: Vec<std::net::SocketAddr> = match (host.as_str(), cfg.port).to_socket_addrs() {
+            Ok(a) => a.collect(),
+            Err(e) => {
+                trace!("cannot reach {host}:{}: {e}", cfg.port);
+                last = Some(e.into());
+                continue;
             }
+        };
+        if addrs.is_empty() {
+            let e = Error::Protocol(format!("cannot resolve {host}"));
+            trace!("cannot reach {host}:{}: {e}", cfg.port);
+            last = Some(e);
+            continue;
+        }
+        report(progress, ConnectStep::Tcp);
+        match crate::transport::connect_addrs(&addrs, deadline) {
+            Ok(sock) => return Ok((Framer::new(sock), None, host)),
+            Err(Error::Timeout) => return Err(Error::Timeout),
             Err(e) => {
                 trace!("cannot reach {host}:{}: {e}", cfg.port);
                 last = Some(e);
@@ -790,8 +902,11 @@ fn split_user(cfg: &Config) -> (String, String) {
         _ => (cfg.username.clone(), cfg.domain.clone()),
     };
     // A redirection's UserName and Domain replace the configured ones
-    // (LB_DONTSTOREUSERNAME requires the UserName, 2.2.13.1).
-    if let Some(r) = cfg.redirection.as_ref().filter(|r| !r.no_redirect()) {
+    // (LB_DONTSTOREUSERNAME requires the UserName, 2.2.13.1), unless `/admin`
+    // console mode disables redirection.
+    if !cfg.admin_console
+        && let Some(r) = cfg.redirection.as_ref().filter(|r| !r.no_redirect())
+    {
         user = r.username.clone().unwrap_or(user);
         domain = r.domain.clone().unwrap_or(domain);
     }
@@ -903,6 +1018,9 @@ impl Client {
     /// was connected with. None when the session did not end for a
     /// redirection; an error past [`redirect::MAX_REDIRECTS`] hops.
     pub fn follow_redirection(&self, cfg: &Config) -> Option<Result<Config>> {
+        if cfg.admin_console {
+            return None;
+        }
         let to = self.redirection.clone().filter(|_| self.follow)?;
         Some(next_hop(cfg, to, self.host.clone()))
     }
@@ -926,7 +1044,10 @@ impl Client {
         };
         let mut deadline = Instant::now() + cfg.timeout;
         let (user, domain) = split_user(cfg);
-        let redirection = cfg.redirection.as_ref();
+        let redirection = cfg.redirection.as_ref().filter(|_| !cfg.admin_console);
+        if cfg.admin_console {
+            trace!("requesting /admin console session (MS-RDPBCGR 2.2.1.3.5)");
+        }
 
         let progress = cfg.progress.as_ref();
         let assistance = cfg.assistance.as_ref();
@@ -1045,7 +1166,14 @@ impl Client {
                 password: &cfg.password,
                 workstation: &cfg.client_name,
             };
-            credssp::authenticate(&mut f, &public_key, &params, cfg.auth.as_ref(), deadline)?;
+            credssp::authenticate_with_cert(
+                &mut f,
+                &public_key,
+                Some(&cert),
+                &params,
+                cfg.auth.as_ref(),
+                deadline,
+            )?;
             if protocol == x224::PROTOCOL_HYBRID_EX {
                 let result = f.read_exact(4, deadline)?;
                 let code = u32::from_le_bytes(result[..4].try_into().unwrap());
@@ -1115,7 +1243,7 @@ impl Client {
             },
         };
         f.write(&x224::data(&mcs::connect_initial(
-            &gcc::conference_create_request(&settings),
+            &gcc::conference_create_request_with(&settings, cfg.admin_console),
         )))?;
         let server = gcc::parse_conference_create_response(&mcs::parse_connect_response(
             &read_mcs(&mut f, deadline)?,
@@ -1178,6 +1306,8 @@ impl Client {
             performance_flags: cfg.experience.performance_flags(),
             compression: cfg.compression.type_code(),
             rail: rail.is_some(),
+            alternate_shell: cfg.alternate_shell.as_deref().filter(|s| !s.is_empty()),
+            working_dir: cfg.working_dir.as_deref().filter(|s| !s.is_empty()),
         };
         // A redirection's password blob goes to the target unchanged; after
         // an RDSTLS logon the Client Info carries no password.
@@ -1246,6 +1376,11 @@ impl Client {
             if let Some(to) = standard_redirection(&early.sec, &data) {
                 let to = to?;
                 if !to.no_redirect() {
+                    if cfg.admin_console {
+                        return Err(Error::Protocol(
+                            "server attempted to redirect an /admin console session".into(),
+                        ));
+                    }
                     return Ok(Hop::Redirect(Box::new(to), host, handlers));
                 }
                 trace!("server redirection info (LB_NOREDIRECT), kept for a reconnect");
@@ -1259,6 +1394,11 @@ impl Client {
             {
                 let to = Redirection::parse_enhanced(body)?;
                 if !to.no_redirect() {
+                    if cfg.admin_console {
+                        return Err(Error::Protocol(
+                            "server attempted to redirect an /admin console session".into(),
+                        ));
+                    }
                     return Ok(Hop::Redirect(Box::new(to), host, handlers));
                 }
                 trace!("server redirection info (LB_NOREDIRECT), kept for a reconnect");
@@ -1359,7 +1499,6 @@ impl Client {
         for req in early.multitransport {
             client.multitransport_request(req)?;
         }
-        client.f.set_read_timeout(Duration::from_millis(2))?;
         Ok(Hop::Done(Box::new(client)))
     }
 
@@ -1652,11 +1791,26 @@ impl Client {
         self.active
     }
 
-    /// Processes server traffic for up to `budget`.
+    /// Ends a running [`Client::poll`] early from another thread, so that
+    /// what was queued for the session (input above all) goes out at once.
+    pub fn waker(&self) -> crate::transport::Waker {
+        self.f.waker()
+    }
+
+    /// Processes server traffic for up to `budget`. Returns earlier when
+    /// there is news for the caller and nothing more has arrived yet, or
+    /// when [`Client::waker`] was used.
     pub fn poll(&mut self, budget: Duration) -> Result<PollOutcome> {
         let mut out = PollOutcome::default();
         let end = Instant::now() + budget;
         loop {
+            let wait = if out.has_news() {
+                Duration::ZERO
+            } else {
+                POLL_STEP.min(end.saturating_duration_since(Instant::now()))
+            };
+            self.f.set_read_timeout(wait)?;
+            let mut quiet = false;
             match self.f.read_frame(None) {
                 Ok(Some(Frame::X224(v))) => {
                     self.last_seen = Instant::now();
@@ -1669,6 +1823,7 @@ impl Client {
                     self.handle_fastpath(&v, &mut out)?
                 }
                 Ok(None) => {
+                    quiet = true;
                     if let Some(limit) = self.heartbeat.and_then(silence_limit)
                         && self.last_seen.elapsed() > limit
                     {
@@ -1704,7 +1859,8 @@ impl Client {
                 self.tick_channels()?;
             }
             self.poll_tunnel(&mut out)?;
-            if out.closed.is_some() || Instant::now() >= end {
+            let woken = self.f.take_woken();
+            if out.closed.is_some() || woken || quiet && out.has_news() || Instant::now() >= end {
                 return Ok(out);
             }
         }

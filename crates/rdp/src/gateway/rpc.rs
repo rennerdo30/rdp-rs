@@ -5,7 +5,8 @@
 //! Setup:
 //! 1. Two TLS connections to the gateway: the OUT channel (`RPC_OUT_DATA`,
 //!    gateway to client) and the IN channel (`RPC_IN_DATA`, client to
-//!    gateway), each authenticated with HTTP NTLM (MS-RPCH 2.1.2.1).
+//!    gateway), each authenticated with HTTP NTLM carrying RFC 5929
+//!    `tls-server-end-point` channel bindings (MS-RPCH 2.1.2.1).
 //! 2. The virtual connection: CONN/A1 on the OUT channel and CONN/B1 on the
 //!    IN channel; the outbound proxy answers HTTP 200, CONN/A3 and CONN/C2
 //!    (MS-RPCH 3.2.1.5.3.1, 3.2.2.5).
@@ -22,13 +23,25 @@
 //! proxy's acknowledgments before it overruns its receive window. A Ping
 //! keeps an idle IN channel open (3.2.2.6).
 //!
-//! Not supported: channel recycling (MS-RPCH 3.2.1.5.3.2 to .5). An IN or
-//! OUT channel lasts for 1 GiB; when it runs out, the stream ends as a
-//! dropped connection so the session reconnects.
+//! Channel recycling (MS-RPCH 3.2.1.5.3.2 to .5):
+//! - IN channel recycling (`IN_R1` / `IN_R2`, 3.2.1.5.3.2–.3, 3.2.2.4.2):
+//!   tracks bytes sent against `IN_CHANNEL_LIFETIME` (1 GiB) and dials a
+//!   successor `RPC_IN_DATA` channel (`IN_R1/A1`) before exhaustion; once
+//!   `IN_R1/A4` or `IN_R2/A4` arrives on the OUT channel, sends `IN_R1/A5` on
+//!   the predecessor IN channel, switches `Tx` and IN error polling to the
+//!   successor, and closes the predecessor write half cleanly.
+//! - OUT channel recycling (`OUT_R1` / `OUT_R2`, 3.2.1.5.3.4–.5): handles
+//!   `OUT_R1/A2` (`OUT_R2/A2`) by opening a successor `RPC_OUT_DATA` channel
+//!   (`OUT_R1/A3`, Content-Length 120), completing either `OUT_R1`
+//!   (`A6` -> `A7` -> `A10` -> `A11`) or `OUT_R2` (`A6` -> `A7` + `C1` ->
+//!   `B3`), and switching `Rx` cleanly after `HTTP 200` without dropping or
+//!   reordering bytes of the receive pipe. Successor TLS connections pin the
+//!   gateway certificate established during setup and carry RFC 5929 channel
+//!   bindings.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +64,15 @@ pub const RECEIVE_WINDOW: u32 = 0x10000;
 pub const IN_CHANNEL_LIFETIME: u32 = 0x4000_0000;
 /// The OUT channel request's Content-Length: CONN/A1 (2.1.2.1.2).
 const OUT_CONTENT_LENGTH: u32 = 76;
+/// Replacement OUT channel request's Content-Length: OUT_R1/A3 (96) +
+/// OUT_R1/A11 or OUT_R2/C1 (24) = 120 bytes (MS-RPCH 2.1.2.1.2).
+const OUT_RECYCLE_CONTENT_LENGTH: u32 = 120;
+/// Size of IN_R1/A5 / IN_R2/A5 sent on the predecessor IN channel (2.2.4.14).
+const IN_A5_LEN: u64 = 40;
+/// Largest OUT recycling RTS PDU sent on the IN channel (OUT_R2/A7, 2.2.4.40).
+const OUT_A7_MAX_LEN: u64 = 56;
+/// Timeout for establishing a recycled IN or OUT channel.
+const CHANNEL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The keep-alive interval asked of the inbound proxy (CONN/B1).
 const CLIENT_KEEPALIVE: u32 = 300_000;
 /// Capabilities offered in TsProxyCreateTunnel: the idle timeout and
@@ -62,6 +84,53 @@ const WINDOW_WAIT: Duration = Duration::from_secs(60);
 /// stub header (handle, sizes), the largest auth padding, sec_trailer and
 /// signature.
 const SEND_OVERHEAD: usize = dce::CALL_HEADER_LEN + 32 + 15 + dce::TRAILER_LEN + dce::SIGNATURE_LEN;
+
+/// Bytes kept in reserve on the active IN channel for mandatory control PDUs
+/// (`IN_R1/A5`, `OUT_R1/A7`, flow-control acks).
+fn in_control_reserve(lifetime: u32) -> u64 {
+    ((lifetime as u64) / 8).clamp(256, 4096)
+}
+
+/// Remaining lifetime threshold at which background IN recycling begins
+/// (MS-RPCH 3.2.2.4.2).
+fn in_recycle_margin(lifetime: u32) -> u64 {
+    let r = in_control_reserve(lifetime);
+    ((lifetime as u64) / 4).clamp(r + 256, 64 * 1024)
+}
+
+fn keepalive_period(timeout_ms: u32) -> Duration {
+    Duration::from_millis(timeout_ms as u64 / 2)
+        .clamp(Duration::from_secs(10), Duration::from_secs(150))
+}
+
+fn clone_error(e: &Error) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(io::Error::new(io.kind(), io.to_string())),
+        Error::Tls(tls) => Error::Tls(tls.clone()),
+        Error::Protocol(m) => Error::Protocol(m.clone()),
+        Error::Auth(m) => Error::Auth(m.clone()),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::Timeout => Error::Timeout,
+        Error::Disconnected(m) => Error::Disconnected(m.clone()),
+        Error::ConnectionLost(m) => Error::ConnectionLost(m.clone()),
+    }
+}
+
+/// Gracefully closes the client's write side of a retired IN channel after
+/// flushing `IN_R1/A5` so a TCP RST does not race ahead of it.
+fn close_in_write(link: &Mutex<Link>) {
+    let mut l = lock(link);
+    let Link { sock, tls } = &mut *l;
+    if let Some(c) = tls.as_mut() {
+        c.send_close_notify();
+        while c.wants_write() {
+            if c.write_tls(sock).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = TcpStream::shutdown(sock, Shutdown::Write);
+}
 
 /// Prefixes an error with the setup step it happened in.
 fn at<T>(step: &str, r: Result<T>) -> Result<T> {
@@ -143,6 +212,7 @@ fn http_auth(
     inbound: &mut Inbound,
     gw: &GatewayConfig,
     client_name: &str,
+    certificate: Option<&[u8]>,
     method: &str,
     content_length: u32,
     body: &[u8],
@@ -153,6 +223,9 @@ fn http_auth(
     let mut scheme = "NTLM";
     loop {
         let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
+        if let Some(cert) = certificate {
+            ntlm = ntlm.with_tls_certificate(cert);
+        }
         let request = |len: u32, token: &[u8]| {
             let auth = format!("{scheme} {}", ws::base64_encode(token));
             http::rpc_channel_request(method, &gw.host, gw.port, len, session, &auth)
@@ -191,6 +264,115 @@ fn http_auth(
     }
 }
 
+/// Parameters needed to dial and authenticate successor IN and OUT channels.
+struct ChannelDialer {
+    gw: GatewayConfig,
+    peer_addr: Option<SocketAddr>,
+    client_name: String,
+    tls: bool,
+    certificate: Option<Vec<u8>>,
+    vc: Cookie,
+    session: String,
+    in_channel_lifetime: u32,
+}
+
+impl ChannelDialer {
+    fn dial_tcp(&self, deadline: Instant) -> Result<TcpStream> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        if let Some(addr) = self.peer_addr {
+            match crate::transport::connect_addrs(&[addr], deadline) {
+                Ok(sock) => return Ok(sock),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => {}
+            }
+        }
+        super::tcp(&self.gw, deadline)
+    }
+
+    fn open_channel(
+        &self,
+        method: &str,
+        content_length: u32,
+        body: &[u8],
+        deadline: Instant,
+    ) -> Result<(Arc<Mutex<Link>>, Inbound)> {
+        let sock = self.dial_tcp(deadline)?;
+        let rx = spawn_socket_reader(sock.try_clone()?);
+        let link = Arc::new(Mutex::new(Link { sock, tls: None }));
+        let mut inbound = Inbound {
+            rx,
+            plain: Vec::new(),
+            stream: Vec::new(),
+            eof: false,
+        };
+        let label = if method == "RPC_IN_DATA" {
+            "recycled RPC IN channel"
+        } else {
+            "recycled RPC OUT channel"
+        };
+        let res = (|| -> Result<()> {
+            let cert = if self.tls {
+                let der = at(
+                    label,
+                    tls_handshake(&link, &mut inbound, &self.gw.host, deadline),
+                )?;
+                if Some(der.as_slice()) != self.certificate.as_deref() {
+                    return Err(Error::Auth(
+                        "the gateway certificate changed on a recycled RPC channel".into(),
+                    ));
+                }
+                Some(der)
+            } else {
+                None
+            };
+            at(
+                label,
+                http_auth(
+                    &link,
+                    &mut inbound,
+                    &self.gw,
+                    &self.client_name,
+                    cert.as_deref(),
+                    method,
+                    content_length,
+                    body,
+                    &self.session,
+                    deadline,
+                ),
+            )
+        })();
+        if let Err(e) = res {
+            let _ = lock(&link).sock.shutdown(Shutdown::Both);
+            return Err(e);
+        }
+        Ok((link, inbound))
+    }
+}
+
+struct PendingIn {
+    link: Arc<Mutex<Link>>,
+    inbound: Inbound,
+    cookie: Cookie,
+    lifetime_left: u64,
+}
+
+struct InA4 {
+    receive_window: Option<u32>,
+    connection_timeout_ms: Option<u32>,
+}
+
+enum InRecycle {
+    Idle,
+    /// Successor IN channel is dialing/authenticating in the background.
+    Connecting {
+        early_a4: Option<InA4>,
+    },
+    /// Successor IN connected and `IN_R1/A1` sent; waiting for `IN_R1/A4` or `IN_R2/A4`.
+    WaitA4(PendingIn),
+}
+
 /// The IN channel side, shared by the writer, the reader (acknowledgments,
 /// message calls) and the keep-alive thread.
 struct Tx {
@@ -198,28 +380,169 @@ struct Tx {
     call_id: u32,
     /// The largest request fragment the gateway takes.
     max_xmit: usize,
-    /// RPC PDU bytes sent on the IN channel (flow control, 3.2.1.1.4).
+    /// RPC PDU bytes sent on the current IN channel (flow control, 3.2.1.1.4).
     bytes_sent: u64,
     /// Sender AvailableWindow (3.2.1.5.1.1).
     window: u32,
+    /// Last negotiated inbound proxy ReceiveWindowSize (CONN/C2 or IN_R1/A4).
+    in_receive_window: u32,
     /// What is left of the IN channel's Content-Length.
     lifetime_left: u64,
+    control_reserve: u64,
+    recycle_margin: u64,
+    keepalive_period: Duration,
     last_send: Instant,
     in_cookie: Cookie,
+    in_recycle: InRecycle,
+    in_recycle_err: Option<Error>,
+    /// Newly switched IN channel waiting to be adopted by `Rx::poll_in`.
+    next_in_rx: Option<(Arc<Mutex<Link>>, Inbound)>,
+    /// Control RTS PDUs (e.g. `OUT_R1/A7`) queued while IN recycles.
+    deferred_rts: VecDeque<Vec<u8>>,
+    /// Latest OUT flow control ack deferred while IN recycles.
+    deferred_out_ack: Option<rts::Ack>,
     /// A TsProxyMakeTunnelCall waits for a message.
     msg_pending: bool,
+    shutting_down: bool,
     closed: bool,
 }
 
 struct Shared {
     tx: Mutex<Tx>,
-    /// Signalled when an acknowledgment opens the window or on close.
+    /// Signalled when an acknowledgment opens the window, IN recycling finishes,
+    /// or on close.
     window: Condvar,
     sec: Mutex<Option<Security>>,
-    out_link: Arc<Mutex<Link>>,
+    dialer: ChannelDialer,
+    out_link: Mutex<Arc<Mutex<Link>>>,
+    pending_out_link: Mutex<Option<Arc<Mutex<Link>>>>,
 }
 
 impl Shared {
+    fn shutdown_out_links(&self) {
+        let out = lock(&self.out_link).clone();
+        let _ = lock(&out).sock.shutdown(Shutdown::Both);
+        if let Some(pending) = lock(&self.pending_out_link).take() {
+            let _ = lock(&pending).sock.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn fail_in_recycle(&self, tx: &mut Tx, err: Error) {
+        if let InRecycle::WaitA4(pending) = std::mem::replace(&mut tx.in_recycle, InRecycle::Idle) {
+            let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
+        }
+        if let Some((pending_rx, _)) = tx.next_in_rx.take() {
+            let _ = lock(&pending_rx).sock.shutdown(Shutdown::Both);
+        }
+        if tx.in_recycle_err.is_none() {
+            tx.in_recycle_err = Some(err);
+        }
+        tx.closed = true;
+        let _ = lock(&tx.link).sock.shutdown(Shutdown::Both);
+        self.window.notify_all();
+        self.shutdown_out_links();
+    }
+
+    fn maybe_start_in_recycle(self: &Arc<Self>, tx: &mut Tx) {
+        if tx.closed || tx.shutting_down || !matches!(tx.in_recycle, InRecycle::Idle) {
+            return;
+        }
+        tx.in_recycle = InRecycle::Connecting { early_a4: None };
+        let pred_cookie = tx.in_cookie;
+        let shared = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("rdp-gateway-in-recycle".into())
+            .spawn(move || {
+                let succ_cookie: Cookie = crate::crypto::random();
+                let a1 = rts::in_r1_a1(&shared.dialer.vc, &pred_cookie, &succ_cookie);
+                let deadline = Instant::now() + CHANNEL_RECYCLE_TIMEOUT;
+                let res = shared.dialer.open_channel(
+                    "RPC_IN_DATA",
+                    shared.dialer.in_channel_lifetime,
+                    &a1,
+                    deadline,
+                );
+                let mut tx = lock(&shared.tx);
+                match res {
+                    Ok((link, inbound)) => {
+                        if tx.closed {
+                            let _ = lock(&link).sock.shutdown(Shutdown::Both);
+                            tx.in_recycle = InRecycle::Idle;
+                            return;
+                        }
+                        let pending = PendingIn {
+                            link,
+                            inbound,
+                            cookie: succ_cookie,
+                            lifetime_left: (shared.dialer.in_channel_lifetime as u64)
+                                .saturating_sub(a1.len() as u64),
+                        };
+                        match std::mem::replace(&mut tx.in_recycle, InRecycle::Idle) {
+                            InRecycle::Connecting { early_a4: None } => {
+                                tx.in_recycle = InRecycle::WaitA4(pending);
+                            }
+                            InRecycle::Connecting { early_a4: Some(a4) } => {
+                                if let Err(e) = shared.complete_in_recycle(&mut tx, pending, a4) {
+                                    shared.fail_in_recycle(&mut tx, e);
+                                }
+                            }
+                            _ => {
+                                let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        shared.fail_in_recycle(&mut tx, e);
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            self.fail_in_recycle(tx, Error::Io(e));
+        }
+    }
+
+    /// Completes IN channel recycling (MS-RPCH 3.2.2.5.5): sends `IN_R1/A5` on
+    /// the predecessor IN channel, switches `Tx` and error polling to the
+    /// successor, closes the predecessor write side cleanly, and flushes any
+    /// deferred RTS control PDUs on the successor.
+    fn complete_in_recycle(&self, tx: &mut Tx, pending: PendingIn, a4: InA4) -> Result<()> {
+        if tx.closed {
+            let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
+            return Err(closed());
+        }
+        let a5 = rts::in_r1_a5(&pending.cookie);
+        if let Err(e) = Self::send_raw(tx, &a5) {
+            let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
+            return Err(e);
+        }
+        let old_link = std::mem::replace(&mut tx.link, pending.link.clone());
+        tx.in_cookie = pending.cookie;
+        tx.bytes_sent = 0;
+        tx.lifetime_left = pending.lifetime_left;
+        tx.last_send = Instant::now();
+        if let Some(w) = a4.receive_window {
+            tx.in_receive_window = w;
+        }
+        tx.window = tx.in_receive_window;
+        if let Some(t) = a4.connection_timeout_ms {
+            tx.keepalive_period = keepalive_period(t);
+        }
+        if let Some((unadopted, _)) = tx.next_in_rx.replace((pending.link, pending.inbound)) {
+            let _ = lock(&unadopted).sock.shutdown(Shutdown::Both);
+        }
+        close_in_write(&old_link);
+
+        while let Some(pdu) = tx.deferred_rts.pop_front() {
+            Self::send_raw(tx, &pdu)?;
+        }
+        if let Some(ack) = tx.deferred_out_ack.take() {
+            Self::send_raw(tx, &rts::flow_control_ack(rts::FD_OUT_PROXY, ack))?;
+        }
+        trace!("RPC IN channel recycled cleanly");
+        self.window.notify_all();
+        Ok(())
+    }
+
     /// Sends one PDU on the IN channel.
     fn send_raw(tx: &mut Tx, pdu: &[u8]) -> Result<()> {
         if tx.closed {
@@ -227,8 +550,7 @@ impl Shared {
         }
         if pdu.len() as u64 > tx.lifetime_left {
             return Err(Error::ConnectionLost(
-                "the RD Gateway RPC IN channel is used up (channel recycling is not supported)"
-                    .into(),
+                "the RD Gateway RPC IN channel lifetime was exhausted".into(),
             ));
         }
         lock(&tx.link).send(pdu)?;
@@ -237,22 +559,83 @@ impl Shared {
         Ok(())
     }
 
-    /// Sends an RPC PDU (bind, rpc_auth_3) under flow control.
+    /// Sends an RPC PDU (bind, rpc_auth_3, request) under flow control.
     fn send_rpc(tx: &mut Tx, pdu: &[u8]) -> Result<()> {
         tx.window = tx.window.saturating_sub(pdu.len() as u32);
         tx.bytes_sent += pdu.len() as u64;
         Self::send_raw(tx, pdu)
     }
 
-    /// An RTS PDU (no flow control).
-    fn send_rts(&self, pdu: &[u8]) -> Result<()> {
-        Self::send_raw(&mut lock(&self.tx), pdu)
+    /// Sends an OUT recycling RTS PDU on the IN channel without blocking `Rx`;
+    /// queues on `deferred_rts` if IN recycling must finish first.
+    fn send_rts_control(self: &Arc<Self>, pdu: &[u8]) -> Result<()> {
+        let mut tx = lock(&self.tx);
+        if let Some(err) = tx.in_recycle_err.as_ref() {
+            return Err(clone_error(err));
+        }
+        if tx.closed {
+            return Err(closed());
+        }
+        if tx.lifetime_left >= pdu.len() as u64 + IN_A5_LEN {
+            Self::send_raw(&mut tx, pdu)?;
+            if tx.lifetime_left <= tx.recycle_margin {
+                self.maybe_start_in_recycle(&mut tx);
+            }
+        } else {
+            tx.deferred_rts.push_back(pdu.to_vec());
+            self.maybe_start_in_recycle(&mut tx);
+        }
+        Ok(())
+    }
+
+    /// Sends an OUT flow control acknowledgment without blocking `Rx`; keeps
+    /// only the newest ack if IN recycling must finish first.
+    fn send_out_ack(self: &Arc<Self>, ack: rts::Ack) -> Result<()> {
+        let pdu = rts::flow_control_ack(rts::FD_OUT_PROXY, ack);
+        let mut tx = lock(&self.tx);
+        if let Some(err) = tx.in_recycle_err.as_ref() {
+            return Err(clone_error(err));
+        }
+        if tx.closed {
+            return Err(closed());
+        }
+        if tx.lifetime_left >= pdu.len() as u64 + IN_A5_LEN + OUT_A7_MAX_LEN {
+            Self::send_raw(&mut tx, &pdu)?;
+            if tx.lifetime_left <= tx.recycle_margin {
+                self.maybe_start_in_recycle(&mut tx);
+            }
+        } else {
+            tx.deferred_out_ack = Some(ack);
+            self.maybe_start_in_recycle(&mut tx);
+        }
+        Ok(())
+    }
+
+    /// Sends an idle Ping if due and returns the current keep-alive period.
+    fn send_ping(self: &Arc<Self>) -> Result<Duration> {
+        let mut tx = lock(&self.tx);
+        if tx.closed {
+            return Err(closed());
+        }
+        let period = tx.keepalive_period;
+        if tx.last_send.elapsed() >= period {
+            let pdu = rts::ping();
+            if tx.lifetime_left >= pdu.len() as u64 + tx.control_reserve {
+                Self::send_raw(&mut tx, &pdu)?;
+                if tx.lifetime_left <= tx.recycle_margin {
+                    self.maybe_start_in_recycle(&mut tx);
+                }
+            } else {
+                self.maybe_start_in_recycle(&mut tx);
+            }
+        }
+        Ok(period)
     }
 
     /// Makes a call: one sealed request fragment. With `wait`, waits for
-    /// the inbound proxy's window; without, a full window is an error.
-    /// Returns the call id.
-    fn call(&self, opnum: u16, stub: &[u8], wait: bool) -> Result<u32> {
+    /// the inbound proxy's window and IN channel recycling; without, a full
+    /// window or busy channel is an error. Returns the call id.
+    fn call(self: &Arc<Self>, opnum: u16, stub: &[u8], wait: bool) -> Result<u32> {
         let len = dce::CALL_HEADER_LEN
             + stub.len()
             + (16 - stub.len() % 16) % 16
@@ -263,15 +646,29 @@ impl Shared {
             return proto(format!("RPC request of {len} bytes"));
         }
         let until = Instant::now() + WINDOW_WAIT;
-        while (tx.window as usize) < len {
+        loop {
+            if let Some(err) = tx.in_recycle_err.as_ref() {
+                return Err(clone_error(err));
+            }
             if tx.closed {
                 return Err(closed());
             }
+            let lifetime_ok = tx.lifetime_left >= len as u64 + tx.control_reserve;
+            if !lifetime_ok && wait {
+                self.maybe_start_in_recycle(&mut tx);
+            }
+            let window_ok = (tx.window as usize) >= len;
+            if lifetime_ok && window_ok {
+                break;
+            }
             let left = until.saturating_duration_since(Instant::now());
             if !wait || left.is_zero() {
-                return Err(Error::ConnectionLost(
-                    "the RD Gateway did not open its RPC receive window".into(),
-                ));
+                let msg = if !lifetime_ok {
+                    "the RD Gateway did not finish RPC IN channel recycling"
+                } else {
+                    "the RD Gateway did not open its RPC receive window"
+                };
+                return Err(Error::ConnectionLost(msg.into()));
             }
             tx = self
                 .window
@@ -296,38 +693,130 @@ impl Shared {
         };
         debug_assert_eq!(pdu.len(), len);
         Self::send_rpc(&mut tx, &pdu)?;
+        if tx.lifetime_left <= tx.recycle_margin {
+            self.maybe_start_in_recycle(&mut tx);
+        }
         Ok(call_id)
     }
 
     fn close(&self) {
-        lock(&self.tx).closed = true;
+        let mut links = Vec::new();
+        {
+            let mut tx = lock(&self.tx);
+            tx.shutting_down = true;
+            tx.closed = true;
+            links.push(tx.link.clone());
+            if let InRecycle::WaitA4(pending) =
+                std::mem::replace(&mut tx.in_recycle, InRecycle::Idle)
+            {
+                links.push(pending.link);
+            }
+            if let Some((link, _)) = tx.next_in_rx.take() {
+                links.push(link);
+            }
+        }
         self.window.notify_all();
+        for link in links {
+            let _ = lock(&link).sock.shutdown(Shutdown::Both);
+        }
+        self.shutdown_out_links();
     }
 }
 
 /// How long the OUT channel may still deliver after the IN channel ended.
 const IN_CLOSED_GRACE: Duration = Duration::from_secs(2);
 
+struct PendingOut {
+    link: Arc<Mutex<Link>>,
+    inbound: Inbound,
+    cookie: Cookie,
+}
+
+enum OutRecycle {
+    Idle,
+    /// `OUT_R1/A3` sent on successor OUT; waiting for `OUT_R1/A6` or `OUT_R2/A6`.
+    WaitA6(PendingOut),
+    /// `OUT_R1/A7` sent on IN; waiting for `OUT_R1/A10` on predecessor OUT.
+    WaitA10(PendingOut),
+    /// `OUT_R2/A7` sent on IN and `OUT_R2/C1` on successor OUT; waiting for `OUT_R2/B3`.
+    WaitB3(PendingOut),
+}
+
 /// The OUT channel side: PDUs from the outbound proxy, RTS handled here.
 struct Rx {
     shared: Arc<Shared>,
+    out_link: Arc<Mutex<Link>>,
     out: Inbound,
     /// The IN channel's receive side: only errors and TLS records arrive.
     inn: Inbound,
     in_link: Arc<Mutex<Link>>,
-    /// RPC bytes received on the OUT channel (3.2.1.1.5.1.3).
+    /// RPC bytes received on the current OUT channel (3.2.1.1.5.1.3).
     received: u64,
     /// Receiver AvailableWindow (3.2.1.1.5.1.2).
     available: u32,
     out_cookie: Cookie,
+    out_recycle: OutRecycle,
     /// Responses unsealed while waiting for another call.
     early: VecDeque<dce::Response>,
 }
 
+impl Drop for Rx {
+    fn drop(&mut self) {
+        match std::mem::replace(&mut self.out_recycle, OutRecycle::Idle) {
+            OutRecycle::Idle => {}
+            OutRecycle::WaitA6(p) | OutRecycle::WaitA10(p) | OutRecycle::WaitB3(p) => {
+                let _ = lock(&p.link).sock.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
 impl Rx {
+    fn poll_pending_in(tx: &mut Tx) -> Result<()> {
+        let InRecycle::WaitA4(pending) = &mut tx.in_recycle else {
+            return Ok(());
+        };
+        while let Ok(chunk) = pending.inbound.rx.try_recv() {
+            pending
+                .inbound
+                .take(&pending.link, chunk)
+                .map_err(|e| match e {
+                    Error::ConnectionLost(_) => Error::ConnectionLost(
+                        "RD Gateway closed the successor RPC IN channel".into(),
+                    ),
+                    e => e,
+                })?;
+        }
+        if !pending.inbound.plain.is_empty()
+            && let Some(r) = http::parse_response(&pending.inbound.plain)?
+        {
+            return Err(channel_error(&r));
+        }
+        if pending.inbound.eof {
+            return Err(Error::ConnectionLost(
+                "RD Gateway closed the successor RPC IN channel".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks the IN channel without blocking: an HTTP response there is an
     /// error, its end the end of the virtual connection.
     fn poll_in(&mut self) -> Result<()> {
+        {
+            let mut tx = lock(&self.shared.tx);
+            if let Some(err) = tx.in_recycle_err.as_ref() {
+                return Err(clone_error(err));
+            }
+            if let Some((link, inbound)) = tx.next_in_rx.take() {
+                self.in_link = link;
+                self.inn = inbound;
+            }
+            if let Err(e) = Self::poll_pending_in(&mut tx) {
+                self.shared.fail_in_recycle(&mut tx, clone_error(&e));
+                return Err(e);
+            }
+        }
         while let Ok(chunk) = self.inn.rx.try_recv() {
             self.inn.take(&self.in_link, chunk).map_err(|e| match e {
                 Error::ConnectionLost(_) => {
@@ -360,15 +849,26 @@ impl Rx {
                     && !self.out.eof
                     && let Ok(chunk) = self.out.rx.recv_timeout(IN_CLOSED_GRACE)
                 {
-                    return self.out.take(&self.shared.out_link, chunk);
+                    return self.out.take(&self.out_link, chunk);
                 }
                 return Err(e);
             }
             if self.out.eof {
+                if let Some(err) = lock(&self.shared.tx).in_recycle_err.as_ref() {
+                    return Err(clone_error(err));
+                }
                 return Err(closed());
             }
             let chunk = match deadline {
-                None => self.out.rx.recv().map_err(|_| closed())?,
+                None => match self.out.rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if let Some(err) = lock(&self.shared.tx).in_recycle_err.as_ref() {
+                            return Err(clone_error(err));
+                        }
+                        return Err(closed());
+                    }
+                },
                 Some(d) => {
                     let left = d.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -381,11 +881,22 @@ impl Rx {
                     {
                         Ok(c) => c,
                         Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => return Err(closed()),
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if let Some(err) = lock(&self.shared.tx).in_recycle_err.as_ref() {
+                                return Err(clone_error(err));
+                            }
+                            return Err(closed());
+                        }
                     }
                 }
             };
-            return self.out.take(&self.shared.out_link, chunk);
+            if let Err(e) = self.out.take(&self.out_link, chunk) {
+                if let Some(err) = lock(&self.shared.tx).in_recycle_err.as_ref() {
+                    return Err(clone_error(err));
+                }
+                return Err(e);
+            }
+            return Ok(());
         }
     }
 
@@ -429,9 +940,27 @@ impl Rx {
         }
     }
 
-    /// RTS PDUs outside the connection setup: flow control
-    /// acknowledgments for the IN channel (3.2.1.5.1.2), pings, and channel
-    /// recycling, which ends the stream.
+    /// Switches `Rx` from the predecessor OUT channel to the authenticated
+    /// successor and reads its `HTTP 200` response header (MS-RPCH 3.2.2.5.8,
+    /// 3.2.2.5.10).
+    fn switch_out_channel(&mut self, pending: PendingOut) -> Result<()> {
+        let _ = lock(&self.out_link).sock.shutdown(Shutdown::Both);
+        *lock(&self.shared.out_link) = pending.link.clone();
+        *lock(&self.shared.pending_out_link) = None;
+        lock(&self.shared.tx).deferred_out_ack = None;
+        self.out_link = pending.link;
+        self.out = pending.inbound;
+        self.out_cookie = pending.cookie;
+        self.received = 0;
+        self.available = RECEIVE_WINDOW;
+        self.out_response(Instant::now() + CHANNEL_RECYCLE_TIMEOUT)?;
+        trace!("RPC OUT channel recycled cleanly");
+        Ok(())
+    }
+
+    /// RTS PDUs outside the connection setup: flow control acknowledgments
+    /// for the IN channel (3.2.1.5.1.2), IN and OUT channel recycling
+    /// (3.2.1.5.3.2–.5), and pings.
     fn on_rts(&mut self, pdu: &[u8]) -> Result<()> {
         let r = Rts::parse(pdu)?;
         if let Some(ack) = r.ack() {
@@ -447,11 +976,108 @@ impl Rx {
                 ))
             })?;
             self.shared.window.notify_all();
+        } else if r.is_in_r1_a4() || r.is_in_r2_a4() {
+            // MS-RPCH 3.2.2.5.5: IN_R1/A4 or IN_R2/A4 on the OUT channel.
+            let a4 = InA4 {
+                receive_window: r.receive_window(),
+                connection_timeout_ms: r.connection_timeout(),
+            };
+            let mut tx = lock(&self.shared.tx);
+            match std::mem::replace(&mut tx.in_recycle, InRecycle::Idle) {
+                InRecycle::WaitA4(pending) => {
+                    self.shared.complete_in_recycle(&mut tx, pending, a4)?;
+                }
+                InRecycle::Connecting { early_a4: None } => {
+                    tx.in_recycle = InRecycle::Connecting { early_a4: Some(a4) };
+                }
+                state => {
+                    tx.in_recycle = state;
+                    return proto("unexpected IN_R1/A4 or IN_R2/A4 RTS PDU");
+                }
+            }
+        } else if r.is_out_r1_a2() {
+            // MS-RPCH 3.2.2.5.6: OUT_R1/A2 or OUT_R2/A2 on the OUT channel.
+            if !matches!(self.out_recycle, OutRecycle::Idle) {
+                return proto("unexpected OUT_R1/A2 RTS PDU");
+            }
+            let succ_cookie: Cookie = crate::crypto::random();
+            let a3 = rts::out_r1_a3(
+                &self.shared.dialer.vc,
+                &self.out_cookie,
+                &succ_cookie,
+                RECEIVE_WINDOW,
+            );
+            let deadline = Instant::now() + CHANNEL_RECYCLE_TIMEOUT;
+            let (link, inbound) = self.shared.dialer.open_channel(
+                "RPC_OUT_DATA",
+                OUT_RECYCLE_CONTENT_LENGTH,
+                &a3,
+                deadline,
+            )?;
+            *lock(&self.shared.pending_out_link) = Some(link.clone());
+            self.out_recycle = OutRecycle::WaitA6(PendingOut {
+                link,
+                inbound,
+                cookie: succ_cookie,
+            });
+        } else if r.is_out_r1_a6() {
+            // MS-RPCH 3.2.2.5.7: OUT_R1/A6 -> send OUT_R1/A7 on IN channel.
+            let OutRecycle::WaitA6(pending) =
+                std::mem::replace(&mut self.out_recycle, OutRecycle::Idle)
+            else {
+                return proto("unexpected OUT_R1/A6 RTS PDU");
+            };
+            if let Err(e) = self
+                .shared
+                .send_rts_control(&rts::out_r1_a7(&pending.cookie))
+            {
+                self.out_recycle = OutRecycle::WaitA10(pending);
+                return Err(e);
+            }
+            self.out_recycle = OutRecycle::WaitA10(pending);
+        } else if r.is_out_r2_a6() {
+            // MS-RPCH 3.2.2.5.9: OUT_R2/A6 -> send OUT_R2/A7 on IN and OUT_R2/C1 on successor OUT.
+            let OutRecycle::WaitA6(pending) =
+                std::mem::replace(&mut self.out_recycle, OutRecycle::Idle)
+            else {
+                return proto("unexpected OUT_R2/A6 RTS PDU");
+            };
+            if let Err(e) = self
+                .shared
+                .send_rts_control(&rts::out_r2_a7(&pending.cookie))
+            {
+                self.out_recycle = OutRecycle::WaitB3(pending);
+                return Err(e);
+            }
+            let c1_res = lock(&pending.link).send(&rts::out_r2_c1());
+            if let Err(e) = c1_res {
+                self.out_recycle = OutRecycle::WaitB3(pending);
+                return Err(e.into());
+            }
+            self.out_recycle = OutRecycle::WaitB3(pending);
+        } else if r.is_out_r1_a10() {
+            // MS-RPCH 3.2.2.5.8: OUT_R1/A10 -> send OUT_R1/A11 on successor OUT and switch.
+            let OutRecycle::WaitA10(pending) =
+                std::mem::replace(&mut self.out_recycle, OutRecycle::Idle)
+            else {
+                return proto("unexpected OUT_R1/A10 RTS PDU");
+            };
+            if let Err(e) = lock(&pending.link).send(&rts::out_r1_a11()) {
+                let _ = lock(&pending.link).sock.shutdown(Shutdown::Both);
+                *lock(&self.shared.pending_out_link) = None;
+                return Err(e.into());
+            }
+            self.switch_out_channel(pending)?;
+        } else if r.is_out_r2_b3() {
+            // MS-RPCH 3.2.2.5.10: OUT_R2/B3 -> switch to successor OUT.
+            let OutRecycle::WaitB3(pending) =
+                std::mem::replace(&mut self.out_recycle, OutRecycle::Idle)
+            else {
+                return proto("unexpected OUT_R2/B3 RTS PDU");
+            };
+            self.switch_out_channel(pending)?;
         } else if r.flags & rts::FLAG_RECYCLE_CHANNEL != 0 {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "the RD Gateway recycles its RPC OUT channel; channel recycling is not supported",
-            )));
+            return proto(format!("unexpected recycling RTS PDU {r:?}"));
         } else if r.flags & rts::FLAG_PING == 0 {
             trace!("ignoring RTS PDU flags {:#x} {:?}", r.flags, r.commands);
         }
@@ -469,8 +1095,7 @@ impl Rx {
                 available_window: RECEIVE_WINDOW,
                 channel_cookie: self.out_cookie,
             };
-            self.shared
-                .send_rts(&rts::flow_control_ack(rts::FD_OUT_PROXY, ack))?;
+            self.shared.send_out_ack(ack)?;
             self.available = RECEIVE_WINDOW;
         }
         Ok(())
@@ -525,6 +1150,8 @@ impl Rx {
     /// AUTHENTICATE.
     fn bind(&mut self, gw: &GatewayConfig, client_name: &str, deadline: Instant) -> Result<()> {
         let (user, domain) = split_user(gw);
+        // Inner DCE/RPC runs over the virtual connection behind rpcproxy.dll,
+        // not directly over TLS.
         let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
         let level = dce::AUTHN_LEVEL_PKT_PRIVACY;
         let bind = dce::bind(1, dce::TSPROXY, level, &ntlm.negotiate());
@@ -584,6 +1211,58 @@ pub(crate) fn open(
     verify: Option<&crate::client::CertificateCheck>,
     trusted: Option<Vec<u8>>,
 ) -> Result<Tunnel> {
+    open_with_lifetime_inner(
+        out_sock,
+        in_sock,
+        gw,
+        tls,
+        target,
+        deadline,
+        verify,
+        trusted,
+        IN_CHANNEL_LIFETIME,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_with_lifetime(
+    out_sock: TcpStream,
+    in_sock: TcpStream,
+    gw: &GatewayConfig,
+    tls: bool,
+    target: &Target,
+    deadline: Instant,
+    verify: Option<&crate::client::CertificateCheck>,
+    trusted: Option<Vec<u8>>,
+    in_channel_lifetime: u32,
+) -> Result<Tunnel> {
+    open_with_lifetime_inner(
+        out_sock,
+        in_sock,
+        gw,
+        tls,
+        target,
+        deadline,
+        verify,
+        trusted,
+        in_channel_lifetime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_lifetime_inner(
+    out_sock: TcpStream,
+    in_sock: TcpStream,
+    gw: &GatewayConfig,
+    tls: bool,
+    target: &Target,
+    deadline: Instant,
+    verify: Option<&crate::client::CertificateCheck>,
+    trusted: Option<Vec<u8>>,
+    in_channel_lifetime: u32,
+) -> Result<Tunnel> {
+    let peer_addr = out_sock.peer_addr().ok();
     let out_rx = spawn_socket_reader(out_sock.try_clone()?);
     let in_rx = spawn_socket_reader(in_sock.try_clone()?);
     let out_link = Arc::new(Mutex::new(Link {
@@ -609,6 +1288,8 @@ pub(crate) fn open(
         deadline,
         verify,
         trusted,
+        peer_addr,
+        in_channel_lifetime,
     );
     if r.is_err() {
         // Ends the socket reader threads.
@@ -628,6 +1309,8 @@ fn setup(
     deadline: Instant,
     verify: Option<&crate::client::CertificateCheck>,
     trusted: Option<Vec<u8>>,
+    peer_addr: Option<SocketAddr>,
+    in_channel_lifetime: u32,
 ) -> Result<Tunnel> {
     let budget = deadline.saturating_duration_since(Instant::now());
     let mut deadline = deadline;
@@ -683,6 +1366,7 @@ fn setup(
             &mut out_in,
             gw,
             name,
+            certificate.as_deref(),
             "RPC_OUT_DATA",
             OUT_CONTENT_LENGTH,
             &a1,
@@ -693,7 +1377,7 @@ fn setup(
     let b1 = rts::conn_b1(
         &vc,
         &in_cookie,
-        IN_CHANNEL_LIFETIME,
+        in_channel_lifetime,
         CLIENT_KEEPALIVE,
         &association,
     );
@@ -704,8 +1388,9 @@ fn setup(
             &mut in_in,
             gw,
             name,
+            certificate.as_deref(),
             "RPC_IN_DATA",
-            IN_CHANNEL_LIFETIME,
+            in_channel_lifetime,
             &b1,
             &session,
             deadline,
@@ -719,24 +1404,47 @@ fn setup(
             max_xmit: dce::MAX_FRAG as usize,
             bytes_sent: 0,
             window: 0,
-            lifetime_left: (IN_CHANNEL_LIFETIME as u64).saturating_sub(b1.len() as u64),
+            in_receive_window: 0,
+            lifetime_left: (in_channel_lifetime as u64).saturating_sub(b1.len() as u64),
+            control_reserve: in_control_reserve(in_channel_lifetime),
+            recycle_margin: in_recycle_margin(in_channel_lifetime),
+            keepalive_period: Duration::from_secs(150),
             last_send: Instant::now(),
             in_cookie,
+            in_recycle: InRecycle::Idle,
+            in_recycle_err: None,
+            next_in_rx: None,
+            deferred_rts: VecDeque::new(),
+            deferred_out_ack: None,
             msg_pending: false,
+            shutting_down: false,
             closed: false,
         }),
         window: Condvar::new(),
         sec: Mutex::new(None),
-        out_link,
+        dialer: ChannelDialer {
+            gw: gw.clone(),
+            peer_addr,
+            client_name: name.to_string(),
+            tls,
+            certificate: certificate.clone(),
+            vc,
+            session,
+            in_channel_lifetime,
+        },
+        out_link: Mutex::new(out_link.clone()),
+        pending_out_link: Mutex::new(None),
     });
     let mut rx = Rx {
         shared: shared.clone(),
+        out_link,
         out: out_in,
         inn: in_in,
         in_link,
         received: 0,
         available: RECEIVE_WINDOW,
         out_cookie,
+        out_recycle: OutRecycle::Idle,
         early: VecDeque::new(),
     };
 
@@ -760,7 +1468,13 @@ fn setup(
         .connection_timeout()
         .or(a3.connection_timeout())
         .unwrap_or(120_000);
-    lock(&shared.tx).window = c2.receive_window().unwrap_or(0);
+    {
+        let mut tx = lock(&shared.tx);
+        let win = c2.receive_window().unwrap_or(0);
+        tx.in_receive_window = win;
+        tx.window = win;
+        tx.keepalive_period = keepalive_period(timeout_ms);
+    }
     trace!(
         "RPC virtual connection open: in-proxy window {:?}, timeout {timeout_ms} ms",
         c2.receive_window()
@@ -859,12 +1573,16 @@ fn setup(
         ),
     )?;
 
-    let period = Duration::from_millis(timeout_ms as u64 / 2)
-        .clamp(Duration::from_secs(10), Duration::from_secs(150));
+    let period = lock(&shared.tx).keepalive_period;
     let stop = keepalive(shared.clone(), period);
     let chunk = {
         let tx = lock(&shared.tx);
-        tx.max_xmit.saturating_sub(SEND_OVERHEAD).min(tsg::SEND_MAX)
+        let max_in_pdu = (in_channel_lifetime as usize)
+            .saturating_sub(128 + in_control_reserve(in_channel_lifetime) as usize);
+        tx.max_xmit
+            .min((max_in_pdu / 2).max(SEND_OVERHEAD + 64))
+            .saturating_sub(SEND_OVERHEAD)
+            .clamp(1, tsg::SEND_MAX)
     };
     Ok(Tunnel {
         stream: GatewayStream::Rpc(RpcStream {
@@ -891,20 +1609,15 @@ fn setup(
 
 /// Sends a Ping on the IN channel when nothing else went out for `period`
 /// (MS-RPCH 3.2.2.6.1). Ends when the returned sender is dropped.
-fn keepalive(shared: Arc<Shared>, period: Duration) -> Sender<()> {
+fn keepalive(shared: Arc<Shared>, mut period: Duration) -> Sender<()> {
     let (stop, rx) = channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("rdp-gateway-keepalive".into())
         .spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(period) {
-                let mut tx = lock(&shared.tx);
-                if tx.closed {
-                    return;
-                }
-                if tx.last_send.elapsed() >= period
-                    && Shared::send_raw(&mut tx, &rts::ping()).is_err()
-                {
-                    return;
+                match shared.send_ping() {
+                    Ok(next) => period = next,
+                    Err(_) => return,
                 }
             }
         });
@@ -970,7 +1683,11 @@ impl ByteStream for RpcStream {
         if !self.closed {
             self.closed = true;
             self.stop = None;
-            let pending = lock(&self.shared.tx).msg_pending;
+            let pending = {
+                let mut tx = lock(&self.shared.tx);
+                tx.shutting_down = true;
+                tx.msg_pending
+            };
             if pending {
                 let stub =
                     tsg::make_tunnel_call(&self.tunnel, tsg::TSG_TUNNEL_CANCEL_ASYNC_MSG_REQUEST);
@@ -984,9 +1701,6 @@ impl ByteStream for RpcStream {
                 .call(tsg::OP_CLOSE_TUNNEL, &tsg::close(&self.tunnel), false);
         }
         self.shared.close();
-        let _ = lock(&self.shared.out_link).sock.shutdown(Shutdown::Both);
-        let link = lock(&self.shared.tx).link.clone();
-        let _ = lock(&link).sock.shutdown(Shutdown::Both);
     }
 }
 

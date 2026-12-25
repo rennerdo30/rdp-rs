@@ -8,6 +8,9 @@
 use std::path::PathBuf;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|v| v == "macos") {
+        build_macos();
+    }
     let ico = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
         .join("assets/remora.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
@@ -104,4 +107,67 @@ fn icon_res(ico: &[u8]) -> Option<Vec<u8>> {
     }
     entry(&mut res, RT_GROUP_ICON, 1, 0x1030, LANG_EN_US, &group);
     Some(res)
+}
+
+fn build_macos() {
+    use std::process::Command;
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let source = "src/macos/native.m";
+    println!("cargo:rerun-if-changed={source}");
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => panic!("unsupported macOS architecture"),
+    };
+    let object = out.join("remora-macos.o");
+    assert!(
+        Command::new("xcrun")
+            .args([
+                "clang",
+                "-c",
+                "-fobjc-arc",
+                "-fblocks",
+                "-O2",
+                "-arch",
+                arch,
+                "-mmacosx-version-min=14.0",
+                source,
+                "-o"
+            ])
+            .arg(&object)
+            .status()
+            .expect("Xcode Command Line Tools are required")
+            .success(),
+        "macOS native adapter failed to compile"
+    );
+    let archive = out.join("libremora_macos.a");
+    assert!(
+        Command::new("ar")
+            .arg("crs")
+            .arg(&archive)
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success()
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=remora_macos");
+    for framework in [
+        "AppKit",
+        "AVFoundation",
+        "AudioToolbox",
+        "CoreAudio",
+        "CoreMedia",
+        "CoreVideo",
+        "VideoToolbox",
+        "Security",
+        "Foundation",
+        "GSS",
+        "PCSC",
+        "QuartzCore",
+        "Carbon",
+        "ApplicationServices",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }

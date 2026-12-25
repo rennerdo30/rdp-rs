@@ -18,6 +18,7 @@
 //! Legacy RDP security and plaintext are refused at negotiation. Over TLS
 //! alone the password arrives in the Client Info PDU inside TLS.
 
+pub mod cliprdr;
 pub mod connect;
 pub mod credssp;
 pub mod input;
@@ -28,6 +29,7 @@ pub mod session;
 pub mod spnego;
 pub mod transport;
 
+pub use cliprdr::{HostClipboard, ServerCliprdr};
 pub use credssp::{CredsspServer, NlaLogon, ServerStep};
 pub use input::ClientInput;
 pub use ntlm::ServerNames;

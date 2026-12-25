@@ -397,9 +397,26 @@ pub fn tcp_rtt(sock: &std::net::TcpStream) -> Option<Duration> {
         .then(|| Duration::from_micros(info.RttUs as u64))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn tcp_rtt(_sock: &std::net::TcpStream) -> Option<Duration> {
     None
+}
+
+#[cfg(target_os = "macos")]
+pub fn tcp_rtt(sock: &std::net::TcpStream) -> Option<Duration> {
+    use std::os::fd::AsRawFd;
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+    let ok = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONNECTION_INFO,
+            (&mut info as *mut libc::tcp_connection_info).cast(),
+            &mut len,
+        )
+    };
+    (ok == 0 && info.tcpi_srtt > 0).then(|| Duration::from_millis(info.tcpi_srtt.into()))
 }
 
 #[cfg(test)]

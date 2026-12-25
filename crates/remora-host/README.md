@@ -2,8 +2,9 @@
 
 An RDP server written from the Microsoft Open Specifications, on the `rdp`
 crate's server module. Remora (or our `rdp` client) connects to it and sees
-the machine's desktop, with keyboard and mouse. This is the bare minimum
-version: no clipboard, no audio, one monitor, one client at a time.
+the machine's desktop, with keyboard and mouse. This is an early version: no
+sound, one monitor, one client at a time, and a shared clipboard (text and
+images, `--clipboard`) on macOS only.
 
 ## What works
 
@@ -18,8 +19,10 @@ version: no clipboard, no audio, one monitor, one client at a time.
   or not) are answered after a delay that doubles per failure (1 s up to
   30 s), and after 5 failures in a minute the address is refused for the
   rest of that minute.
-- The desktop as uncompressed 32 bpp fast-path bitmap updates of the 64 x 64
-  tiles that changed, at most 30 per second; Refresh Rect and Suppress Output.
+- The desktop as 32 bpp fast-path bitmap updates of the 64 x 64 tiles that
+  changed, at most 30 per second; Refresh Rect and Suppress Output. The tiles
+  are compressed (planar codec, lossless); `compression = "none"` in
+  `host.toml` sends them raw.
 - Keyboard (scancodes and Unicode) and mouse (move, five buttons, vertical
   and horizontal wheel), fast-path and slow-path.
 - Backends: `--demo` (a test pattern that shows the input it receives, on any
@@ -80,10 +83,10 @@ Never on the Mac you work at: the client's input goes to that desktop.
      refuses to start. The first refusal also makes macOS show its prompt;
      allow it there or in the settings, then start the host again (macOS
      applies the grant to programs started afterwards).
-   - **Accessibility** (needed for input): without it the host starts, says
-     so, and clients can watch but their keyboard and mouse input is dropped.
-     The host looks again every few seconds and logs when the grant arrived,
-     so no restart is needed.
+   - **Accessibility** (needed for input): the host requests permission to
+     post keyboard and mouse events at startup. Clients can watch while
+     permission is missing. Approve the request on the Mac. Restart the host
+     if macOS does not apply the new permission to the running process.
 3. `remora-host set-password`, then `remora-host run` (port 3390, all
    interfaces). It prints the fingerprint and a warning that it is reachable
    from the network. The first time, macOS may ask whether `remora-host` may
@@ -125,7 +128,17 @@ into the old picture size until the client reconnects. No input for the login wi
 the user's session); the pointer shape is not sent (the client draws its own pointer);
 Caps Lock follows the client, Scroll, Num and Kana Lock mean nothing on a Mac;
 the Windows keys are Command and Alt is Option (Apple's own mapping for PC
-keyboards). Nothing here runs as a LaunchAgent or daemon yet.
+keyboards).
+
+### Menu bar status on macOS
+
+Run `python3 crates/remora-host/macos/install-menu-bar.py` from the checkout
+as the signed-in Mac user with Xcode or the Command Line Tools installed.
+The monitor icon starts at login. Its light fills when Remora Host is
+listening. The menu shows the listening addresses and opens the server log
+folder when one exists. It can start, stop, and restart per-user Remora
+Host LaunchAgents. Stopping or restarting the server disconnects active
+sessions. Quitting the menu bar item closes the indicator.
 
 ## Security model
 

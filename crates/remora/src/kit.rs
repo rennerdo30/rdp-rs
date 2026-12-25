@@ -360,8 +360,7 @@ impl<'a, 'b> Kit<'a, 'b> {
         self.icon(icon, r.x + (r.w - d) / 2, r.y + (r.h - d) / 2, size, color);
     }
 
-    /// The Remora mark, the same as the app icon ([`crate::icon`]): a teal
-    /// tile with the remora whose body is a screen.
+    /// The Remora mark, the same as the app icon ([`crate::icon`]).
     pub fn logo(&mut self, x: i32, y: i32, size: f32) {
         let d = self.p(size).max(1);
         let px = crate::icon::rgba(d as usize);

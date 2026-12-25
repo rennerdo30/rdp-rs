@@ -91,7 +91,11 @@ pub fn local_ports() -> Vec<PortInfo> {
         values.extend(win::device_map(r"HARDWARE\DEVICEMAP\PARALLEL PORTS"));
         port_names(values)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::serial_ports()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 
@@ -99,7 +103,7 @@ pub fn local_ports() -> Vec<PortInfo> {
 #[derive(Default)]
 pub struct WinSerial;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl rdp::SerialBackend for WinSerial {
     fn open(&self, _: &str) -> rdp::rdpdr::serial::PortResult<std::sync::Arc<dyn rdp::SerialPort>> {
         Err(rdp::rdpdr::fscc::STATUS_NOT_SUPPORTED)

@@ -945,10 +945,10 @@ impl Ui {
         })
     }
 
-    /// Keyboard input goes to the session (it has the focus and no helper
-    /// question covers it).
+    /// Keyboard input goes to the session (it has the focus, no helper
+    /// question covers it and Remora is not locked).
     pub fn keys_to_session(&self) -> bool {
-        self.session_focus && !self.helper_modal_open()
+        self.session_focus && !self.helper_modal_open() && !self.screen_locked()
     }
 
     /// The drop target over the active session for `n` hovered files.
@@ -2945,7 +2945,7 @@ fn changed_of(v: &HelperView) -> bool {
 
 fn sample_hello() -> HelloView {
     HelloView {
-        version: "0.1.0".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         os_build: 26100,
         offered: cap::ALL,
         policy: 0,
