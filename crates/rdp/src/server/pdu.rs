@@ -139,6 +139,9 @@ const CAPSTYPE_MULTIFRAGMENTUPDATE: u16 = 26;
 pub const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001;
 const LONG_CREDENTIALS_SUPPORTED: u16 = 0x0004;
 const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
+/// Bitmap Capability Set drawingFlags (2.2.7.1.2): 32 bpp bitmaps may come
+/// without their alpha plane.
+const DRAW_ALLOW_SKIP_ALPHA: u8 = 0x08;
 
 /// Input Capability Set inputFlags (2.2.7.1.6).
 pub const INPUT_FLAG_SCANCODES: u16 = 0x0001;
@@ -293,6 +296,8 @@ pub struct ConfirmActive {
     pub bpp: u16,
     pub width: u16,
     pub height: u16,
+    /// drawingFlags of the Bitmap Capability Set (2.2.7.1.2).
+    pub drawing_flags: u8,
     /// inputFlags of the Input Capability Set (2.2.7.1.6).
     pub input_flags: u16,
     /// MaxRequestSize of the Multifragment Update Capability Set
@@ -304,6 +309,16 @@ impl ConfirmActive {
     /// The client takes fast-path output (FASTPATH_OUTPUT_SUPPORTED).
     pub fn fastpath_output(&self) -> bool {
         self.general_flags & FASTPATH_OUTPUT_SUPPORTED != 0
+    }
+
+    /// Compressed bitmaps may come without TS_CD_HEADER.
+    pub fn no_compression_header(&self) -> bool {
+        self.general_flags & NO_BITMAP_COMPRESSION_HDR != 0
+    }
+
+    /// Compressed 32 bpp bitmaps may come without an alpha plane.
+    pub fn skip_alpha(&self) -> bool {
+        self.drawing_flags & DRAW_ALLOW_SKIP_ALPHA != 0
     }
 }
 
@@ -339,6 +354,10 @@ pub fn parse_confirm_active(body: &[u8]) -> Result<ConfirmActive> {
                 b.skip(6)?;
                 ca.width = b.u16()?;
                 ca.height = b.u16()?;
+                // pad2octets, desktopResizeFlag, bitmapCompressionFlag
+                // (always TRUE) and highColorFlags.
+                b.skip(7)?;
+                ca.drawing_flags = b.u8()?;
                 bitmap = true;
             }
             CAPSTYPE_INPUT => ca.input_flags = b.u16()?,
