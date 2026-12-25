@@ -8,7 +8,9 @@ use std::sync::atomic::AtomicBool;
 
 use remora_host::auth::{self, PasswordAuthenticator, RateLimit, RateLimiter};
 use remora_host::backend::{self, demo};
-use remora_host::{Desktop, Host, HostConfig, HostFileConfig, cert, config, info, paths};
+use remora_host::{
+    CompressionMode, Desktop, Host, HostConfig, HostFileConfig, cert, config, info, paths,
+};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
@@ -221,6 +223,7 @@ fn run(o: &Options) -> Result<(), String> {
 
     let mut host_config = HostConfig::new(tls);
     host_config.clipboard = clipboard_enabled;
+    host_config.compression = file_cfg.compression != CompressionMode::None;
     let host = Host {
         config: host_config,
         auth: Arc::new(password),

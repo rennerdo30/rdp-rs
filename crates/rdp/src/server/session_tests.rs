@@ -10,6 +10,7 @@ fn session() -> ServerSession {
         height: 600,
         requested_protocols: PROTOCOL_SSL | PROTOCOL_HYBRID,
         selected_protocol: PROTOCOL_SSL,
+        compression: true,
     })
 }
 
@@ -181,7 +182,8 @@ fn full_sequence_reaches_active_and_reports_input() {
         y: 0,
         w: 64,
         h: 64,
-    }]);
+    }])
+    .unwrap();
     let out = s.take_output();
     assert!(!out.is_empty() && out.iter().all(|p| p[0] == 0x00));
 
@@ -303,6 +305,7 @@ fn out_of_order_pdus_are_errors() {
         height: 600,
         requested_protocols: PROTOCOL_SSL,
         selected_protocol: PROTOCOL_HYBRID,
+        compression: true,
     });
     let kb = crate::KeyboardInfo::default();
     let settings = crate::gcc::ClientSettings {
@@ -323,4 +326,123 @@ fn out_of_order_pdus_are_errors() {
     };
     let initial = mcs::connect_initial(&crate::gcc::conference_create_request(&settings));
     assert!(s.handle(&x224::data(&initial)).is_err());
+}
+
+/// Where the capability set of type `ty` starts in a Confirm Active PDU.
+fn capability(confirm: &[u8], ty: u16, len: u16) -> usize {
+    let head = [ty.to_le_bytes(), len.to_le_bytes()].concat();
+    let at: Vec<usize> = (0..confirm.len() - 4)
+        .filter(|&i| confirm[i..i + 4] == head)
+        .collect();
+    assert_eq!(at.len(), 1, "capability set {ty}");
+    at[0]
+}
+
+/// The bitmap flags of what a session sends for one flat and one noisy tile
+/// to a client whose Confirm Active went through `edit`, and whether any
+/// update was fragmented.
+fn bitmap_flags(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, bool) {
+    let mut s = session();
+    s.cfg.compression = compression;
+    let _ = up_to_logon(&mut s);
+    s.accept_logon().unwrap();
+    let out = io_out(&mut s);
+    let (_, body) = crate::pdu::split_share_control(&out[1]).unwrap()[0];
+    let share = crate::pdu::parse_demand_active(body).unwrap().share_id;
+    let kb = crate::KeyboardInfo::default();
+    let mut confirm =
+        crate::pdu::confirm_active_with(share, USER, (800, 600), &kb, 32, false, None);
+    edit(&mut confirm);
+    s.handle(&io(&confirm)).unwrap();
+    s.handle(&io(&crate::pdu::share_data(
+        share,
+        USER,
+        39,
+        &crate::pdu::font_list(),
+    )))
+    .unwrap();
+    assert!(s.is_active());
+    s.take_output();
+
+    let mut seed = 1u32;
+    let px: Vec<u8> = (0..128 * 64 * 4)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            // The left tile is flat.
+            if i / 4 % 128 < 64 { 0x40 } else { seed as u8 }
+        })
+        .collect();
+    let tile = |x| Tile {
+        pixels: &px,
+        stride: 128 * 4,
+        image_width: 128,
+        image_height: 64,
+        x,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    s.send_tiles(&[tile(0), tile(64)]).unwrap();
+    let pdus = s.take_output();
+    assert!(pdus.iter().all(|p| p.len() <= 0x3FFF));
+
+    let mut fb = crate::Framebuffer::new(128, 64);
+    let mut reassembler = crate::fastpath::Reassembler::default();
+    let mut bulk = Decompressor::default();
+    let mut flags = Vec::new();
+    for p in &pdus {
+        for (_, data) in reassembler.feed(p, &mut bulk).unwrap() {
+            crate::codec::draw_bitmap_update(&data, &mut fb, &mut Vec::new()).unwrap();
+            let mut at = 4;
+            while at < data.len() {
+                let field = |o: usize| u16::from_le_bytes([data[at + o], data[at + o + 1]]);
+                flags.push(field(14));
+                at += 18 + usize::from(field(16));
+            }
+        }
+    }
+    let want: Vec<u32> = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_le_bytes(*p) & 0x00FF_FFFF)
+        .collect();
+    assert!(fb.pixels == want, "the picture arrives as it was");
+    (flags, pdus.iter().any(|p| p[3] >> 4 != 0))
+}
+
+#[test]
+fn bitmaps_are_sent_the_way_the_client_takes_them() {
+    const COMPRESSED: u16 = 0x0001;
+    const NO_HEADER: u16 = 0x0400;
+    let as_is = |_: &mut Vec<u8>| {};
+    let (flags, _) = bitmap_flags(true, as_is);
+    assert_eq!(flags[0], COMPRESSED | NO_HEADER);
+    // extraFlags of the General Capability Set without
+    // NO_BITMAP_COMPRESSION_HDR: TS_CD_HEADER comes with the data.
+    let (flags, _) = bitmap_flags(true, |c| {
+        let at = capability(c, 1, 24) + 14;
+        c[at + 1] &= !0x04;
+    });
+    assert_eq!(flags[0], COMPRESSED);
+    // drawingFlags of the Bitmap Capability Set without
+    // DRAW_ALLOW_SKIP_ALPHA: still compressed, with an alpha plane (the
+    // decoded picture is compared above).
+    let (flags, _) = bitmap_flags(true, |c| {
+        let at = capability(c, 2, 28) + 23;
+        assert_eq!(c[at], 0x08);
+        c[at] = 0;
+    });
+    assert_eq!(flags[0], COMPRESSED | NO_HEADER);
+    // Compression switched off: a 64 x 64 bitmap needs two fragments, unless
+    // the client sent no Multifragment Update Capability Set (type 26).
+    let (flags, fragmented) = bitmap_flags(false, as_is);
+    assert!(flags == [0, 0] && fragmented);
+    let (flags, fragmented) = bitmap_flags(false, |c| {
+        let at = capability(c, 26, 8);
+        c[at] = 0xFF;
+    });
+    assert!(flags == [0; 4] && !fragmented, "{flags:?} {fragmented}");
 }

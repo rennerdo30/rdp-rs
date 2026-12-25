@@ -123,6 +123,10 @@ impl Drop for TestHost {
 }
 
 fn start_host(name: &str) -> TestHost {
+    start_host_with(name, true)
+}
+
+fn start_host_with(name: &str, compression: bool) -> TestHost {
     let dir = std::env::temp_dir().join(format!("remora-host-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let id = cert::load_or_create(&dir, &cert::FileModeOnly).unwrap();
@@ -131,6 +135,7 @@ fn start_host(name: &str) -> TestHost {
     let mut config = HostConfig::new(tls);
     config.handshake_timeout = Duration::from_secs(15);
     config.write_timeout = Duration::from_secs(10);
+    config.compression = compression;
     let host = Host {
         config,
         auth: Arc::new(PasswordAuthenticator::from_hash(&hash).unwrap()),
@@ -316,6 +321,26 @@ fn client_sees_the_desktop_and_its_input_arrives() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(host.log.lock().unwrap()[expected.len()..], released);
+}
+
+/// The same picture arrives with compression on and off, in far fewer bytes
+/// with it.
+#[test]
+fn compression_shrinks_the_picture() {
+    let want = expected_picture();
+    let received = [true, false].map(|compression| {
+        let host = start_host_with(&format!("compression-{compression}"), compression);
+        let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+        poll_until(&mut client, "the first full frame", |c| {
+            c.is_active() && c.framebuffer().pixels == want
+        });
+        let bytes = client.stats().bytes_in;
+        client.disconnect();
+        bytes
+    });
+    let raw = u64::from(W) * u64::from(H) * 4;
+    assert!(received[1] > raw, "uncompressed: {received:?}");
+    assert!(received[0] < raw / 5, "compressed: {received:?}");
 }
 
 #[test]

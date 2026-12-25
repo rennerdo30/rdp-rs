@@ -46,6 +46,8 @@ pub struct HostConfig {
     pub write_timeout: Duration,
     /// Whether bidirectional clipboard sharing (`cliprdr`) is enabled.
     pub clipboard: bool,
+    /// Whether the picture is compressed (`compression` in `host.toml`).
+    pub compression: bool,
 }
 
 impl HostConfig {
@@ -56,9 +58,14 @@ impl HostConfig {
             handshake_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             clipboard: false,
+            compression: true,
         }
     }
 }
+
+/// How soon to look at the screen again when nothing had changed: a change
+/// is on its way after this and not after a whole frame's time.
+const QUIET_LOOK: Duration = Duration::from_millis(5);
 
 /// The screen and input of the machine, and the last picture sent. It
 /// outlives sessions: the next client starts from the same capturer.
@@ -283,9 +290,11 @@ fn serve(
         height,
         requested_protocols: request.requested_protocols.unwrap_or(0),
         selected_protocol: selected,
+        compression: cfg.compression,
     });
     let interval = Duration::from_secs(1) / cfg.max_fps.max(1);
     let mut next_tick = Instant::now();
+    let mut next_clipboard = Instant::now();
     let mut pending = Pending::default();
     let mut clip = ServerCliprdr::new(cfg.clipboard);
     let mut mouse = Pointer {
@@ -395,15 +404,24 @@ fn serve(
         }
         flush(&mut s, &mut t)?;
         if s.is_active() && Instant::now() >= next_tick {
-            next_tick = Instant::now() + interval;
-            if cfg.clipboard && s.has_channel("cliprdr") {
-                for msg in clip.tick(desk.clipboard.as_mut()) {
-                    s.send_channel("cliprdr", &msg);
+            let start = Instant::now();
+            if start >= next_clipboard {
+                next_clipboard = start + interval;
+                if cfg.clipboard && s.has_channel("cliprdr") {
+                    for msg in clip.tick(desk.clipboard.as_mut()) {
+                        s.send_channel("cliprdr", &msg);
+                    }
                 }
             }
-            if !pending.suppressed {
-                send_picture(&mut s, desk, &mut pending).map_err(SessionError::Capture)?;
-            }
+            let sent = !pending.suppressed && send_picture(&mut s, desk, &mut pending)?;
+            // At most `max_fps` pictures, but a still screen is watched
+            // more closely than that.
+            next_tick = start
+                + if sent || pending.suppressed {
+                    interval
+                } else {
+                    QUIET_LOOK.min(interval)
+                };
             flush(&mut s, &mut t)?;
         }
     }
@@ -425,7 +443,12 @@ struct Pending {
 }
 
 /// Captures what changed and queues it, with any area the client asked for.
-fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> io::Result<()> {
+/// False when there was nothing to send.
+fn send_picture(
+    s: &mut ServerSession,
+    desk: &mut Desktop,
+    p: &mut Pending,
+) -> Result<bool, SessionError> {
     let (w, h) = desk.capturer.size();
     let first = desk.shadow.is_none();
     let shadow = desk.shadow.get_or_insert_with(|| Shadow::new(w, h));
@@ -435,7 +458,11 @@ fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> i
     } else {
         Duration::ZERO
     };
-    let mut cells = match desk.capturer.next_frame(wait)? {
+    let frame = desk
+        .capturer
+        .next_frame(wait)
+        .map_err(SessionError::Capture)?;
+    let mut cells = match frame {
         Some(frame) => shadow.apply(&frame),
         None => Vec::new(),
     };
@@ -447,10 +474,11 @@ fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> i
         cells.sort_by_key(|c| (c.y, c.x));
         cells.dedup();
     }
-    if !cells.is_empty() {
-        s.send_tiles(&shadow.tiles(&cells));
+    if cells.is_empty() {
+        return Ok(false);
     }
-    Ok(())
+    s.send_tiles(&shadow.tiles(&cells))?;
+    Ok(true)
 }
 
 /// The last pointer position given to the sink, and the desktop bounds.

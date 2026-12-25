@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Remora Host sends a compressed picture.** Changed areas are now compressed without loss: a full 1080p desktop of windows and text takes 0.7 MB instead of 8.3 MB. The compression setting in `host.toml` was read but had no effect. What a key press changes shows after about 5 ms instead of up to 41 ms on a fast network, and packets stay within the size Windows' own Remote Desktop client accepts (RDP-107).
 - **Much faster picture.** H.264 pictures are turned into screen pixels 12 times faster at 4K (30 ms to 3 ms each) and 23 times faster in AVC444, the sharp-text mode (133 ms to 6 ms, which used to limit a 4K session to 7 pictures per second). The graphics pipeline's decompression is 11 times faster. Keys, clicks and mouse moves leave at once instead of waiting up to 5 ms, and a finished picture is shown as soon as it is decoded (RDP-121).
 
 ## 1.1.0-beta.2

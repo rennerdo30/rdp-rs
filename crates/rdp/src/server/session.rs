@@ -18,6 +18,7 @@ use crate::channel::{CHANNEL_OPTION_SHOW_PROTOCOL, DEFAULT_MAX_MESSAGE, Defragme
 use crate::compress::Decompressor;
 use crate::error::{Error, Result, proto};
 use crate::pdu::{self, PDUTYPE_CONFIRMACTIVE, PDUTYPE_DATA};
+use crate::server_ext::bitmap::{self, BitmapOptions};
 use crate::trace;
 use crate::x224;
 
@@ -45,6 +46,9 @@ pub struct SessionConfig {
     /// The protocol the Connection Confirm selected; the client's core data
     /// MUST name the same (3.3.5.3.3).
     pub selected_protocol: u32,
+    /// Compress bitmaps (every client takes them, 2.2.7.1.2). Off sends
+    /// about ten times as much.
+    pub compression: bool,
 }
 
 /// What the host must act on.
@@ -104,9 +108,8 @@ pub struct ServerSession {
     channels: Vec<StaticChannelState>,
     bulk: Decompressor,
     confirm: Option<ConfirmActive>,
-    /// Update size limit: the client's MaxRequestSize, or one fast-path
-    /// PDU's worth when it sent none (2.2.7.2.6).
-    max_update: usize,
+    /// How this client takes bitmaps, from its Confirm Active.
+    bitmaps: BitmapOptions,
     out: Vec<Vec<u8>>,
 }
 
@@ -120,7 +123,7 @@ impl ServerSession {
             channels: Vec::new(),
             bulk: Decompressor::default(),
             confirm: None,
-            max_update: output::MAX_FRAGMENT,
+            bitmaps: BitmapOptions::default(),
             out: Vec::new(),
         }
     }
@@ -374,11 +377,17 @@ impl ServerSession {
                             "the client takes no fast-path output".into(),
                         ));
                     }
-                    // The reassembly buffer bounds one update (2.2.7.2.6).
-                    self.max_update = ca
-                        .max_request_size
-                        .map_or(output::MAX_FRAGMENT, |m| (m as usize).min(1 << 20))
-                        .max(output::bitmap_data_len(64, 64) + 4);
+                    // One update is at most a 64 x 64 bitmap in two
+                    // fragments; a smaller reassembly buffer (2.2.7.2.6)
+                    // counts as none.
+                    let room = ca.max_request_size.unwrap_or(0) as usize;
+                    self.bitmaps = BitmapOptions {
+                        planar_rle: self.cfg.compression,
+                        no_compression_hdr: ca.no_compression_header(),
+                        skip_alpha: ca.skip_alpha(),
+                        fragments: room >= bitmap::MAX_UPDATE,
+                        ..BitmapOptions::default()
+                    };
                     trace!("server: confirm active {ca:?}");
                     self.confirm = Some(ca);
                     self.state = State::Finalizing;
@@ -430,14 +439,16 @@ impl ServerSession {
         r.clip(self.cfg.width, self.cfg.height)
     }
 
-    /// Queues bitmap updates for the tiles (fast-path, uncompressed 32 bpp).
+    /// Queues bitmap updates for the tiles (fast-path, 32 bpp, compressed
+    /// where that is smaller).
     /// Nothing is sent before the session is active.
-    pub fn send_tiles(&mut self, tiles: &[Tile]) {
+    pub fn send_tiles(&mut self, tiles: &[Tile]) -> Result<()> {
         if !matches!(self.state, State::Active) {
-            return;
+            return Ok(());
         }
         self.out
-            .extend(output::bitmap_updates(tiles, self.max_update));
+            .extend(bitmap::encode_bitmap_updates(tiles, self.bitmaps)?);
+        Ok(())
     }
 
     /// Queues the system default pointer.
