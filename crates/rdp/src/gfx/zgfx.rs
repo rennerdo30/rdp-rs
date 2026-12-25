@@ -74,6 +74,52 @@ const LITERAL_TOKENS: [(u32, u32, u8); 25] = [
     (0b11111111, 8, 0x66),
 ];
 
+/// What the next bits of a compressed segment start with.
+#[derive(Clone, Copy)]
+enum Token {
+    /// No token has this prefix (3.1.9.1.2.3).
+    Reserved,
+    /// A literal byte with a short code.
+    Literal(u8),
+    /// A match: how many distance bits follow, and the base distance.
+    Match(u8, u32),
+}
+
+/// The longest prefix in [`MATCH_TOKENS`] and [`LITERAL_TOKENS`].
+const PREFIX_BITS: u32 = 8;
+
+/// Token and prefix length by the next [`PREFIX_BITS`] bits. Codes that
+/// start with 0 are plain literals and are not looked up here.
+static TOKENS: [(Token, u8); 1 << PREFIX_BITS] = token_table();
+
+const fn token_table() -> [(Token, u8); 1 << PREFIX_BITS] {
+    let mut t = [(Token::Reserved, 0); 1 << PREFIX_BITS];
+    let mut i = 0;
+    while i < MATCH_TOKENS.len() {
+        let (code, len, value_bits, base) = MATCH_TOKENS[i];
+        fill(&mut t, code, len, Token::Match(value_bits as u8, base));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < LITERAL_TOKENS.len() {
+        let (code, len, literal) = LITERAL_TOKENS[i];
+        fill(&mut t, code, len, Token::Literal(literal));
+        i += 1;
+    }
+    t
+}
+
+/// Sets every entry whose first `len` bits are `code`.
+const fn fill(t: &mut [(Token, u8); 1 << PREFIX_BITS], code: u32, len: u32, token: Token) {
+    let free = PREFIX_BITS - len;
+    let first = (code << free) as usize;
+    let mut i = 0;
+    while i < 1 << free {
+        t[first + i] = (token, len as u8);
+        i += 1;
+    }
+}
+
 /// MSB-first bit reader over a compressed segment, bounded by the bit count
 /// from the trailer.
 struct Bits<'a> {
@@ -83,25 +129,44 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
-    fn bit(&mut self) -> Result<u32> {
-        if self.pos >= self.end {
-            return proto("zgfx: bit stream overrun");
-        }
-        let b = (self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1;
-        self.pos += 1;
-        Ok(b as u32)
+    /// The next 32 bits; past the end of the data they read as 0. Nothing
+    /// is consumed, so [`Bits::take`] is what checks the bounds.
+    #[inline(always)]
+    fn peek(&self) -> u32 {
+        let at = self.pos >> 3;
+        let word = match self.data.get(at..at + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().expect("eight bytes")),
+            None => {
+                let mut last = [0; 8];
+                let rest = self.data.get(at..).unwrap_or(&[]);
+                last[..rest.len()].copy_from_slice(rest);
+                u64::from_be_bytes(last)
+            }
+        };
+        ((word << (self.pos & 7)) >> 32) as u32
     }
 
-    fn bits(&mut self, n: u32) -> Result<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()?;
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> Result<()> {
+        self.pos += n as usize;
+        if self.pos > self.end {
+            return proto("zgfx: bit stream overrun");
         }
+        Ok(())
+    }
+
+    /// The next `n` bits (1 to 32).
+    #[inline(always)]
+    fn bits(&mut self, n: u32) -> Result<u32> {
+        let v = self.peek() >> (32 - n);
+        self.take(n)?;
         Ok(v)
     }
 }
 
 /// Decompressor state: the history ring, kept for the life of the channel.
+/// It holds what earlier messages decoded to; the message being decoded is
+/// its own newest history, in the output buffer.
 pub struct Zgfx {
     history: Vec<u8>,
     /// Next write offset in `history`.
@@ -125,24 +190,39 @@ impl Zgfx {
         }
     }
 
-    fn push(&mut self, b: u8, out: &mut Vec<u8>) {
+    /// Appends a decoded message to the history.
+    fn remember(&mut self, out: &[u8]) {
+        if out.is_empty() {
+            return;
+        }
         if self.history.is_empty() {
             self.history = vec![0; HISTORY_SIZE];
         }
-        self.history[self.cursor] = b;
-        self.cursor = (self.cursor + 1) % HISTORY_SIZE;
-        self.filled = (self.filled + 1).min(HISTORY_SIZE);
-        out.push(b);
+        // Only the newest HISTORY_SIZE bytes can ever be referred to.
+        let new = &out[out.len().saturating_sub(HISTORY_SIZE)..];
+        let first = new.len().min(HISTORY_SIZE - self.cursor);
+        let (head, tail) = new.split_at(first);
+        self.history[self.cursor..self.cursor + first].copy_from_slice(head);
+        self.history[..tail.len()].copy_from_slice(tail);
+        self.cursor = (self.cursor + new.len()) % HISTORY_SIZE;
+        self.filled = (self.filled + new.len()).min(HISTORY_SIZE);
     }
 
     /// Decodes one RDP_SEGMENTED_DATA structure into the original bytes.
     pub fn decompress(&mut self, msg: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let r = self.message(msg, &mut out);
+        // What was decoded before an error is history all the same.
+        self.remember(&out);
+        r.map(|()| out)
+    }
+
+    fn message(&self, msg: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let Some((&descriptor, rest)) = msg.split_first() else {
             return proto("zgfx: empty message");
         };
-        let mut out = Vec::new();
         match descriptor {
-            SEGMENTED_SINGLE => self.segment(rest, &mut out)?,
+            SEGMENTED_SINGLE => self.segment(rest, out)?,
             SEGMENTED_MULTIPART => {
                 let mut r = crate::cursor::Reader::new(rest);
                 let count = r.u16()?;
@@ -154,7 +234,7 @@ impl Zgfx {
                 for _ in 0..count {
                     let size = r.u32()? as usize;
                     let seg = r.bytes(size)?;
-                    self.segment(seg, &mut out)?;
+                    self.segment(seg, out)?;
                     if out.len() > total {
                         return proto("zgfx: segments exceed uncompressedSize");
                     }
@@ -168,11 +248,11 @@ impl Zgfx {
             }
             d => return proto(format!("zgfx: descriptor {d:#04x}")),
         }
-        Ok(out)
+        Ok(())
     }
 
     /// One RDP8_BULK_ENCODED_DATA segment (2.2.5.3).
-    fn segment(&mut self, seg: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn segment(&self, seg: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let Some((&header, data)) = seg.split_first() else {
             return proto("zgfx: empty segment");
         };
@@ -183,9 +263,7 @@ impl Zgfx {
             if data.len() > MAX_SEGMENT_OUTPUT {
                 return proto("zgfx: raw segment over 65535 bytes");
             }
-            for &b in data {
-                self.push(b, out);
-            }
+            out.extend_from_slice(data);
             return Ok(());
         }
         let Some((&trailer, stream)) = data.split_last() else {
@@ -211,80 +289,92 @@ impl Zgfx {
     }
 
     /// Decodes one token (3.1.9.1.2.3).
-    fn token(&mut self, bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
-        if bits.bit()? == 0 {
-            let b = bits.bits(8)? as u8;
-            self.push(b, out);
+    #[inline(always)]
+    fn token(&self, bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
+        let next = bits.peek();
+        if next >> 31 == 0 {
+            // 0 and the byte itself.
+            bits.take(9)?;
+            out.push((next >> 23) as u8);
             return Ok(());
         }
-        let mut code = 1u32;
-        for len in 2..=8u32 {
-            code = (code << 1) | bits.bit()?;
-            if len < 5 {
-                continue;
+        let (token, len) = TOKENS[(next >> (32 - PREFIX_BITS)) as usize];
+        let len = u32::from(len);
+        match token {
+            Token::Literal(b) => {
+                bits.take(len)?;
+                out.push(b);
+                Ok(())
             }
-            if let Some(&(_, _, lit)) = LITERAL_TOKENS
-                .iter()
-                .find(|&&(p, l, _)| l == len && p == code)
-            {
-                self.push(lit, out);
-                return Ok(());
-            }
-            if let Some(&(p, _, value_bits, base)) = MATCH_TOKENS
-                .iter()
-                .find(|&&(p, l, _, _)| l == len && p == code)
-            {
-                let distance = (base + bits.bits(value_bits)?) as usize;
-                if distance == 0 && p == 0b10001 {
-                    return self.unencoded(bits, out);
+            Token::Match(value_bits, base) => {
+                // The prefix and its value are at most 29 bits.
+                let value_bits = u32::from(value_bits);
+                bits.take(len + value_bits)?;
+                let value = (next << len) >> (32 - value_bits);
+                match (base + value) as usize {
+                    0 => unencoded(bits, out),
+                    distance => self.copy_match(distance, bits, out),
                 }
-                return self.copy_match(distance, bits, out);
             }
+            Token::Reserved => proto(format!(
+                "zgfx: reserved token {:#b}",
+                next >> (32 - PREFIX_BITS)
+            )),
         }
-        proto(format!("zgfx: reserved token {code:#b}"))
     }
 
-    /// Distance 0: a 15-bit count, then that many bytes on a byte boundary.
-    fn unencoded(&mut self, bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
-        let count = bits.bits(15)? as usize;
-        let byte = bits.pos.div_ceil(8);
-        let after = (byte + count) * 8;
-        if after > bits.end {
-            return proto("zgfx: unencoded run past the segment end");
+    fn copy_match(&self, distance: usize, bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
+        let ones = bits.peek().leading_ones();
+        if ones > 14 {
+            return proto("zgfx: match length prefix too long");
         }
-        for i in 0..count {
-            let b = bits.data[byte + i];
-            self.push(b, out);
-        }
-        bits.pos = after;
-        Ok(())
-    }
-
-    fn copy_match(&mut self, distance: usize, bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
-        let mut ones = 0u32;
-        while bits.bit()? == 1 {
-            ones += 1;
-            if ones > 14 {
-                return proto("zgfx: match length prefix too long");
-            }
-        }
+        bits.take(ones + 1)?;
         let length = if ones == 0 {
             3
         } else {
             (1usize << (ones + 1)) + bits.bits(ones + 1)? as usize
         };
-        if distance == 0 || distance > self.filled {
+        if distance > (self.filled + out.len()).min(HISTORY_SIZE) {
             return proto(format!("zgfx: match distance {distance} outside history"));
         }
         if length > MAX_SEGMENT_OUTPUT {
             return proto("zgfx: match longer than a segment");
         }
-        // Byte by byte: an overlapping match replicates (Example 3, 4.2.1.1.3).
-        for _ in 0..length {
-            let from = (self.cursor + HISTORY_SIZE - distance) % HISTORY_SIZE;
-            let b = self.history[from];
-            self.push(b, out);
+        let mut left = length;
+        // The part that lies before this message, in the ring.
+        if distance > out.len() {
+            let back = distance - out.len();
+            let mut from = (self.cursor + HISTORY_SIZE - back) % HISTORY_SIZE;
+            let mut old = back.min(left);
+            left -= old;
+            while old > 0 {
+                let n = old.min(HISTORY_SIZE - from);
+                out.extend_from_slice(&self.history[from..from + n]);
+                old -= n;
+                from = 0;
+            }
+        }
+        // The rest is in this message's output. A match longer than its
+        // distance repeats itself (Example 3, 4.2.1.1.3).
+        while left > 0 {
+            let from = out.len() - distance;
+            let n = left.min(distance);
+            out.extend_from_within(from..from + n);
+            left -= n;
         }
         Ok(())
     }
+}
+
+/// Distance 0: a 15-bit count, then that many bytes on a byte boundary.
+fn unencoded(bits: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
+    let count = bits.bits(15)? as usize;
+    let byte = bits.pos.div_ceil(8);
+    let after = (byte + count) * 8;
+    if after > bits.end {
+        return proto("zgfx: unencoded run past the segment end");
+    }
+    out.extend_from_slice(&bits.data[byte..byte + count]);
+    bits.pos = after;
+    Ok(())
 }

@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rdp::{Damage, H264Decoder, Yuv420Frame};
+#[cfg(windows)]
+use rdp::H264Decoder;
+use rdp::gfx::yuv::{ChromaRows, Matrix, convert_row};
+use rdp::{Damage, Yuv420Frame};
 
 use crate::helper::{HelperHandle, StreamPiece};
 use crate::session::Shared;
@@ -131,22 +134,22 @@ pub const AUD: [u8; 6] = [0, 0, 0, 1, 9, 0xf0];
 
 /// YCbCr in BT.709 limited range (16-235) to 0x00RRGGBB: the stream's
 /// colours, as the helper converts them (not RDP's full-range formula).
-pub fn rgb709(y: u8, u: u8, v: u8) -> u32 {
-    let c = 298 * (i32::from(y) - 16);
-    let d = i32::from(u) - 128;
-    let e = i32::from(v) - 128;
-    let clamp = |x: i32| ((x + 128) >> 8).clamp(0, 255) as u32;
-    let r = clamp(c + 459 * e);
-    let g = clamp(c - 55 * d - 136 * e);
-    let b = clamp(c + 541 * d);
-    r << 16 | g << 8 | b
-}
+const BT709: Matrix = Matrix {
+    black: 16,
+    y: 298,
+    rv: 459,
+    gu: 55,
+    gv: 136,
+    bu: 541,
+    round: 128,
+};
 
 /// Copies the changed rectangles of a decoded picture into `fb` (clipped
 /// to both) and returns them as damage.
 pub fn paint(frame: &Yuv420Frame, rects: &[[u16; 4]], fb: &mut rdp::Framebuffer) -> Vec<Damage> {
     let (w, h) = (frame.width.min(fb.width), frame.height.min(fb.height));
     let mut damage = Vec::new();
+    let mut chroma = ChromaRows::default();
     for r in rects {
         let (x0, y0) = (r[0] as usize, r[1] as usize);
         let (x1, y1) = ((x0 + r[2] as usize).min(w), (y0 + r[3] as usize).min(h));
@@ -154,15 +157,8 @@ pub fn paint(frame: &Yuv420Frame, rects: &[[u16; 4]], fb: &mut rdp::Framebuffer)
             continue;
         }
         for y in y0..y1 {
-            let row = &mut fb.pixels[y * fb.width..y * fb.width + fb.width];
-            for (x, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
-                let (cx, cy) = (x / 2, y / 2);
-                *px = rgb709(
-                    frame.y[y * frame.y_stride + x],
-                    frame.chroma(false, cx, cy),
-                    frame.chroma(true, cx, cy),
-                );
-            }
+            let out = &mut fb.pixels[y * fb.width + x0..y * fb.width + x1];
+            convert_row(&BT709, frame, &mut chroma, y, x0, x1, out);
         }
         damage.push(Damage {
             x: x0,
@@ -263,12 +259,17 @@ fn run(
     stop: &AtomicBool,
     times: &Mutex<StageTimes>,
 ) {
+    #[cfg(windows)]
     let mut decoder = match crate::h264_mf::MfH264::new() {
         Ok(d) => d,
         Err(e) => {
             rdp::trace!("stream: no H.264 decoder: {e}");
             return;
         }
+    };
+    #[cfg(target_os = "macos")]
+    let Some(mut decoder) = (crate::macos::h264_factory())() else {
+        return;
     };
     let mut asm = Assembler::default();
     let mut shown = 0u64;
@@ -417,22 +418,22 @@ mod tests {
             let g = [got >> 16 & 0xff, got >> 8 & 0xff, got & 0xff];
             g.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2)
         };
-        assert!(near(rgb709(235, 128, 128), [255, 255, 255]));
-        assert!(near(rgb709(16, 128, 128), [0, 0, 0]));
+        assert!(near(BT709.pixel(235, 128, 128), [255, 255, 255]));
+        assert!(near(BT709.pixel(16, 128, 128), [0, 0, 0]));
         assert!(
-            near(rgb709(63, 102, 240), [255, 0, 0]),
+            near(BT709.pixel(63, 102, 240), [255, 0, 0]),
             "{:06x}",
-            rgb709(63, 102, 240)
+            BT709.pixel(63, 102, 240)
         );
         assert!(
-            near(rgb709(173, 42, 26), [0, 255, 0]),
+            near(BT709.pixel(173, 42, 26), [0, 255, 0]),
             "{:06x}",
-            rgb709(173, 42, 26)
+            BT709.pixel(173, 42, 26)
         );
         assert!(
-            near(rgb709(32, 240, 118), [0, 0, 255]),
+            near(BT709.pixel(32, 240, 118), [0, 0, 255]),
             "{:06x}",
-            rgb709(32, 240, 118)
+            BT709.pixel(32, 240, 118)
         );
     }
 
@@ -469,7 +470,7 @@ mod tests {
         let mut fb = rdp::Framebuffer::new(6, 3);
         // One inside, one cut by the picture's edge, one outside.
         let d = paint(&frame, &[[1, 1, 2, 1], [4, 0, 9, 9], [7, 3, 1, 1]], &mut fb);
-        let grey = rgb709(200, 128, 128);
+        let grey = BT709.pixel(200, 128, 128);
         assert_eq!(fb.pixels[6 + 1], grey);
         assert_eq!(fb.pixels[6 + 2], grey);
         assert_eq!(fb.pixels[0], 0);

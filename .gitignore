@@ -6,3 +6,6 @@
 /*.png
 # Agent worktrees
 /.claude/
+# Python bytecode
+__pycache__/
+*.pyc

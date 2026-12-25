@@ -1158,16 +1158,27 @@ fn a_damaged_or_unwritable_attempt_log_fails_closed() {
     let mut r = Rig::new("unwritable-log");
     let attempts = r.dir.join("helper-attempts.json");
     std::fs::write(&attempts, b"{}").unwrap();
-    let mut ro = std::fs::metadata(&attempts).unwrap().permissions();
+    // Unix can atomically replace a read-only file in a writable directory.
+    // Deny writes to the parent there so the temporary-file write fails too.
+    #[cfg(unix)]
+    let readonly_target = r.dir.clone();
+    #[cfg(not(unix))]
+    let readonly_target = attempts.clone();
+    let original = std::fs::metadata(&readonly_target).unwrap().permissions();
+    let mut ro = original.clone();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ro.set_mode(0o500);
+    }
+    #[cfg(not(unix))]
     ro.set_readonly(true);
-    std::fs::set_permissions(&attempts, ro.clone()).unwrap();
+    std::fs::set_permissions(&readonly_target, ro).unwrap();
     r.handle.set_pairing_policy(Some(attempts.clone()), None);
     r.handle.set_transport_protocol(1);
     grind_once(&mut r, &StaticKey::generate().unwrap()).unwrap();
     assert_eq!(r.handle.state(), HelperState::PairingBlocked);
-    #[allow(clippy::permissions_set_readonly_false)]
-    ro.set_readonly(false);
-    std::fs::set_permissions(&attempts, ro).unwrap();
+    std::fs::set_permissions(&readonly_target, original).unwrap();
 }
 
 /// Review 2 item 15: a pin store locked by another process does not hold

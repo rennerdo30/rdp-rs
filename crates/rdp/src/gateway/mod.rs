@@ -87,6 +87,17 @@ impl GatewayConfig {
             transport: GatewayTransport::Auto,
         }
     }
+
+    pub(crate) fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
+impl Drop for GatewayConfig {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 /// The password never appears in debug output.
@@ -169,17 +180,14 @@ pub(crate) struct Target<'a> {
 
 /// A TCP connection to the gateway.
 fn tcp(gw: &GatewayConfig, deadline: Instant) -> Result<TcpStream> {
-    let addr = (gw.host.as_str(), gw.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| Error::Protocol(format!("cannot resolve gateway {}", gw.host)))?;
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
+    if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let sock = TcpStream::connect_timeout(&addr, left)?;
-    sock.set_nodelay(true)?;
-    Ok(sock)
+    let addrs: Vec<std::net::SocketAddr> = (gw.host.as_str(), gw.port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return proto(format!("cannot resolve gateway {}", gw.host));
+    }
+    crate::transport::connect_addrs(&addrs, deadline)
 }
 
 fn not_offered(status: u16) -> Error {
@@ -265,7 +273,14 @@ fn open_ws(
             }
             deadline = Instant::now() + budget;
         }
-        if let Some(status) = upgrade(&link, &mut inbound, gw, client_name, deadline)? {
+        if let Some(status) = upgrade(
+            &link,
+            &mut inbound,
+            gw,
+            client_name,
+            certificate.as_deref(),
+            deadline,
+        )? {
             return Ok((certificate, Some(status)));
         }
         create_tunnel(
@@ -573,10 +588,14 @@ fn upgrade(
     inbound: &mut Inbound,
     gw: &GatewayConfig,
     client_name: &str,
+    certificate: Option<&[u8]>,
     deadline: Instant,
 ) -> Result<Option<u16>> {
     let (user, domain) = split_user(gw);
     let mut ntlm = Ntlm::new(&user, &domain, &gw.password, client_name);
+    if let Some(cert) = certificate {
+        ntlm = ntlm.with_tls_certificate(cert);
+    }
     let key = ws::base64_encode(&crate::crypto::random::<16>());
     let connection_id = http::random_guid();
     let request = |token: &[u8]| {

@@ -30,6 +30,9 @@
       if (!r) return;
       link('setup', asset(r, /^remora-.*-setup\.exe$/i));
       link('zip', asset(r, /^remora-.*-windows-x64\.zip$/i));
+      link('macos-dmg', asset(r, /^remora-.*-macos-arm64\.dmg$/i) || asset(r, /^remora-.*-macos-universal\.dmg$/i));
+      link('macos-pkg', asset(r, /^remora-.*-macos-arm64\.pkg$/i) || asset(r, /^remora-.*-macos-universal\.pkg$/i));
+      link('macos-zip', asset(r, /^remora-.*-macos-arm64\.zip$/i) || asset(r, /^remora-.*-macos-universal\.zip$/i));
       link('sums', asset(r, /^SHA256SUMS\.txt$/));
       var date = new Date(r.published_at);
       if (isNaN(date)) return;

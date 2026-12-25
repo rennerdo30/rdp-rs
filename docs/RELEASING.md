@@ -5,9 +5,10 @@ Every release needs the owner's yes. CI builds and tests the packages and prepar
 ## What is released
 
 - **Remora for Windows (x64):** a per-user setup and a portable zip.
-- **The server helper (x64):** `remora-agent-<version>-windows-x64.exe`, to copy onto a server as `remora-agent.exe` (also in the zip; the setup installs Remora only). Listed in `SHA256SUMS.txt`; no updater reads it.
+- **The server helper (x64):** `remora-agent-<version>-windows-x64.exe`, to copy onto a server as `remora-agent.exe` (also in the portable zip, and offered in the setup as the optional **Server helper** component `SecHelper`, preselected on Windows Server or inside a remote session, `/COMPONENTS=helper` or `/COMPONENTS=app,helper`). Listed in `SHA256SUMS.txt` and downloaded by Remora's in-app helper updater (`crates/remora-update`), so keep the asset name.
 - **crates.io:** `rdp-proto` (the protocol library), `remora-link`, `remora-update` and `remora-client` (the app; `cargo install remora-client` installs `remora`). A separate manual step; see [crates.io](#cratesio).
-- **Not packaged:** macOS and Linux. The `rdp` protocol library builds and is tested there in CI, but Remora, the client, is a Windows program today (window chrome, clipboard, printers, smart cards and sound use Windows APIs) and is neither built nor tested there, so the release has no archives for them.
+- **Remora for macOS (arm64):** `remora-<version>-macos-arm64.dmg` (drag-to-Applications), `remora-<version>-macos-arm64.pkg` (macOS Installer) and `remora-<version>-macos-arm64.zip` (portable bundle & in-app self-updater payload). Built via the reusable [`.github/workflows/macos-package.yml`](../.github/workflows/macos-package.yml) workflow and `installer/macos.json`; see [`MACOS-PACKAGING.md`](MACOS-PACKAGING.md). Uses ad-hoc signing until Apple Developer ID secrets are configured.
+- **Linux:** protocol library tests and client compilation only; no packaged client.
 
 ## Versions
 
@@ -28,14 +29,14 @@ There is one version for the whole workspace: `version` under `[workspace.packag
    ```
 3. **The release workflow runs** ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):
    - It checks that the tag matches the workspace version.
-   - It builds `remora-<version>-setup.exe` (per-user NSIS 3.13 setup), its legacy copy `rdpc-<version>-setup.exe` (see below), `remora-<version>-windows-x64.zip` (Remora and the helper) and `remora-agent-<version>-windows-x64.exe`.
-   - It runs the installer lifecycle test on the disposable runner: install, reinstall, a running Remora blocks setup, the update from the published rdpc 0.1.0-beta.1 (including a running rdpc and partly removed rdpc installs), uninstall leaves nothing.
+   - It builds `remora-<version>-setup.exe` (per-user NSIS 3.13 setup), its legacy copy `rdpc-<version>-setup.exe` (see below), `remora-<version>-windows-x64.zip` (Remora and the helper), `remora-agent-<version>-windows-x64.exe`, and the macOS packages `remora-<version>-macos-arm64.dmg`, `remora-<version>-macos-arm64.pkg` and `remora-<version>-macos-arm64.zip`.
+   - It runs the Windows installer lifecycle test (`scripts/test-installer.ps1`) and macOS installer lifecycle test (`scripts/test-macos-installer.py`) on disposable runners.
    - Every package carries `LICENSE.txt` (both licence texts) and `THIRD-PARTY-NOTICES.txt` (cargo-about, `about.toml`).
    - It checks that the legacy copy is byte-identical, writes one `SHA256SUMS.txt` over all packages and creates a **draft** release with the changelog section as notes.
    - Rerunning it (Actions → release → Run workflow, with the tag) refreshes a draft and never touches a published release.
 4. **The owner reviews the draft and publishes it.** Only then do installed copies see the update.
 
-The setup's file name `remora-<version>-setup.exe` and `SHA256SUMS.txt` are the contract with the in-app updater (`crates/remora-update`); keep both names.
+The setup/archive file names (`remora-<version>-setup.exe`, `remora-<version>-macos-arm64.zip`, `remora-<version>-macos-x64.zip`) and `SHA256SUMS.txt` are the contract with the in-app updater (`crates/remora-update`); keep those names.
 
 ### Legacy asset for rdpc (keep until the owner drops it)
 
@@ -58,7 +59,7 @@ A taskbar button pinned to rdpc points at the removed `rdpc.exe`; the user pins 
 
 Four crates go out in dependency order: `rdp-proto`, `remora-link`, `remora-update`, then `remora-client`. `remora-agent` and `remora-host` are not published. Every upload needs the owner's yes; a crates.io version can never be overwritten, only yanked.
 
-**From the owner's PC (how 0.1.0-beta.11 went out).** The owner's `cargo login` credentials there (`%USERPROFILE%\.cargo\credentials.toml`) are used by cargo directly; nobody reads or copies them. From a clean checkout of the tag, outside the main checkout:
+**From the owner's PC.** The owner's `cargo login` credentials there (`%USERPROFILE%\.cargo\credentials.toml`) are used by cargo directly; nobody reads or copies them. From a clean checkout of the tag, outside the main checkout:
 ```sh
 git worktree add <dir> vX.Y.Z
 cd <dir>
@@ -71,7 +72,7 @@ cargo publish --locked --no-verify -p rdp-proto -p remora-link -p remora-update 
 - **Names:** `rdp` and `remora` on crates.io belong to other projects. The packages are `rdp-proto` and `remora-client`; the library is still `rdp` in code and the program is still `remora.exe`.
 - **Versions:** the published crates depend on each other at exactly the workspace version, in `[workspace.dependencies]` of the root `Cargo.toml`. Change those three `version = "=…"` entries together with the workspace version; cargo refuses a mismatch.
 - **Prereleases:** a plain `cargo install remora-client` skips them; a beta needs `--version`.
-- **After a publication:** the `cargo install … --version` command in the main README, `docs/INSTALL.md` and the website's download section names the published version; update all three (the website then needs a Pages deploy).
+- **After a publication:** stable releases install directly with `cargo install remora-client --locked`; if publishing a prerelease, update the `--version` pin in the main README, `docs/INSTALL.md` and the website's download section (the website then needs a Pages deploy).
 - **The workflow checks** that the tag matches the workspace version and is on `main`, and that each crate's `LICENSE-MIT` and `LICENSE-APACHE` match the repository's (crates cannot ship files from outside their folder, so each has a copy). Then `cargo package` builds every crate from its packaged sources without a token. Only the last step, `cargo publish --no-verify`, gets the token.
 - **What ships:** `include` in each crate's `Cargo.toml`: `src`, `Cargo.toml`, the crate's `README.md` and the two licence files; the app also ships `build.rs` and its icon. `cargo package --list -p <crate>` shows it.
 
@@ -82,15 +83,15 @@ One-time setup by the owner for the CI route (agents never create secrets):
 
 ## Updates in the app
 
-Updates need two things: a **published** release (drafts are invisible) and a copy **installed by the setup** (`%LOCALAPPDATA%\Programs\Remora`). Portable copies and development builds only name the release page.
+Updates need two things: a **published** release (drafts are invisible) and an **installed copy** (`%LOCALAPPDATA%\Programs\Remora` on Windows; `/Applications/Remora.app` or `~/Applications/Remora.app` on macOS). Portable copies and development builds only name the release page.
 
-- The check runs on a worker thread, never on the UI thread, at most once a day, when the connection manager opens. The time of the last check is kept in `%LOCALAPPDATA%\rdp-rs\update-check`; a failed check also waits a day.
-- A newer release shows as an **Update to X.Y.Z** button in the status bar; **Ctrl+Shift+U** does the same. Nothing downloads until then. With sessions open, the first request says how many will close; the second goes ahead.
-- **Settings → Updates:** switch the daily check off, **Check now**, and the channel: **Automatic** (the default: follows the installed version), **Stable** or **Beta**. Settings live in `%APPDATA%\rdp-rs\settings.json`. Portable copies and development builds never check; **Check now** names the release page instead.
+- The check runs on a worker thread, never on the UI thread, at most once a day, when the connection manager opens. The time of the last check is kept in `%LOCALAPPDATA%\rdp-rs\update-check` (Windows) or `~/Library/Application Support/rdp-rs/update-check` (macOS); a failed check also waits a day.
+- A newer release shows as an **Update to X.Y.Z** button in the status bar; **Ctrl+Shift+U** (or **Cmd+Shift+U** on macOS) does the same. Nothing downloads until then. With sessions open, the first request says how many will close; the second goes ahead.
+- **Settings → Updates:** switch the daily check off, **Check now**, and the channel: **Automatic** (the default: follows the installed version), **Stable** or **Beta**. Portable copies and development builds never check; **Check now** names the release page instead.
 - Installing an update:
-  1. Remora downloads `SHA256SUMS.txt` and the setup;
-  2. it checks the setup's SHA-256 and writes it into a fresh temporary folder, checks it again on disk, and starts it with `/S /UPDATE`;
-  3. Remora closes, and the setup waits for it (up to 30 s), installs and starts Remora again.
+  1. Remora downloads `SHA256SUMS.txt` and the platform package (`remora-<version>-setup.exe` on Windows, `remora-<version>-macos-<arch>.zip` on macOS);
+  2. it checks the SHA-256, writes the package into a fresh temporary folder and checks it again on disk;
+  3. on Windows it starts the setup with `/S /UPDATE`, which waits up to 30 s for Remora to exit, installs and restarts it; on macOS it unpacks with `ditto`, verifies `CFBundleIdentifier` and `codesign`, spawns a detached helper that waits up to 30 s for Remora to exit, atomically swaps the `.app` bundle (with rollback on error) and relaunches via `open`.
 - **Channels:** a prerelease build follows **beta** (newest published release, prerelease or stable); a stable build follows **stable**. Drafts, downgrades and releases without both assets are never offered.
 - **Fetched URLs:** only GitHub's API for `rennerdo30/rdp-rs` and its release downloads, over HTTPS, with the user agent `Remora/<version>`.
   - Windows: WinHTTP, so the system proxy settings apply.

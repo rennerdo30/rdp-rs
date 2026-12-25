@@ -848,9 +848,14 @@ impl Ui {
         // The helper's pairing question covers the session, toolbar too.
         let asking = tab.helper.pairing().is_some();
         let (host, state, name) = (tab.host.clone(), tab.state.clone(), tab.name.clone());
-        let (spanned, apps, live) = (tab.spanned, tab.remote_app.is_some(), tab.live.clone());
+        let (spanned, detached, apps, live) = (
+            tab.spanned,
+            tab.detached,
+            tab.remote_app.is_some(),
+            tab.live.clone(),
+        );
         let connected = matches!(state, TabState::Connected { .. });
-        let picture = connected && !spanned && !apps;
+        let picture = connected && !spanned && !detached && !apps;
 
         let mut area = content;
         // The panel sits beside a running session only: docked, or the
@@ -915,6 +920,28 @@ impl Ui {
                     Hit::Unspan(id),
                 );
             }
+            TabState::Connected { .. } if detached => {
+                let y = self.state_card(
+                    cv,
+                    te,
+                    f,
+                    area,
+                    Icon::Window,
+                    Tone::Accent,
+                    "This session is in a separate window",
+                    "Close that window or click below to bring it back into this tab.",
+                );
+                let b = Button::primary("Re-attach window").icon(Icon::Monitor);
+                let bw = self.btn_w(te, f, &b);
+                self.btn(
+                    cv,
+                    te,
+                    f,
+                    Rect::new(area.x + (area.w - bw) / 2, y, bw, p(36.0)),
+                    &b,
+                    Hit::Reattach(id),
+                );
+            }
             TabState::Connected { .. } if apps => self.paint_apps_tab(cv, te, f, area, id),
             TabState::Connected { .. } => {
                 self.session_area = Some((id, area));
@@ -924,16 +951,17 @@ impl Ui {
                 }
             }
             TabState::Connecting => {
-                let cert = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.cert.clone());
-                match (cert, live.reconnect) {
-                    (Some(cp), _) => {
+                let tab_ref = self.tabs.iter().find(|t| t.id == id);
+                let cert = tab_ref.and_then(|t| t.cert.clone());
+                let passphrase = tab_ref.and_then(|t| t.ssh_passphrase.clone());
+                match (cert, passphrase, live.reconnect) {
+                    (Some(cp), _, _) => {
                         self.paint_cert_prompt(cv, te, f, area, id, &cp.host.clone(), &cp)
                     }
-                    (None, Some((n, of))) if live.has_frame => {
+                    (None, Some(sp), _) => {
+                        self.paint_ssh_passphrase_prompt(cv, te, f, area, id, &sp)
+                    }
+                    (None, None, Some((n, of))) if live.has_frame => {
                         // The last picture, dimmed, under the reconnect card.
                         self.session_area = Some((id, area));
                         let step = live
@@ -999,12 +1027,12 @@ impl Ui {
             return;
         };
         let (name, recording, apps) = (t.name.clone(), t.recording, t.remote_app.is_some());
-        let spanned = t.spanned;
+        let (spanned, detached) = (t.spanned, t.detached);
         let mut items = vec![(
             ToolItem::new(Tool::Panel, Icon::PanelRight).on(self.panel_visible()),
             Hit::Drawer,
         )];
-        if !apps && !spanned {
+        if !apps && !spanned && !detached {
             let icon = if self.fullscreen {
                 Icon::ExitFullscreen
             } else {
@@ -1056,7 +1084,38 @@ impl Ui {
         } else {
             "Keep toolbar shown"
         };
-        let menu = vec![
+        let mut menu = Vec::new();
+        if !apps {
+            menu.push(MenuItem {
+                icon: Icon::Keyboard,
+                label: "Send Ctrl+Alt+End",
+                hit: Hit::CtrlAltEnd(id),
+            });
+            menu.push(MenuItem {
+                icon: Icon::Copy,
+                label: "Copy screenshot",
+                hit: Hit::CopyScreenshot(id),
+            });
+            menu.push(MenuItem {
+                icon: Icon::Download,
+                label: "Save screenshot…",
+                hit: Hit::SaveScreenshot(id),
+            });
+            if detached {
+                menu.push(MenuItem {
+                    icon: Icon::Monitor,
+                    label: "Re-attach window",
+                    hit: Hit::Reattach(id),
+                });
+            } else if !spanned {
+                menu.push(MenuItem {
+                    icon: Icon::Window,
+                    label: "Detach window",
+                    hit: Hit::Detach(id),
+                });
+            }
+        }
+        menu.extend([
             MenuItem {
                 icon: Icon::Pin,
                 label: pin,
@@ -1081,7 +1140,7 @@ impl Ui {
                 label: "Close tab",
                 hit: Hit::CloseTab(id),
             },
-        ];
+        ]);
         let more = *pill.buttons.last().unwrap_or(&pill.rect);
         let mw = p(236.0);
         let mh = p(8.0) * 2 + menu.len() as i32 * p(34.0);
@@ -2395,6 +2454,23 @@ pub fn sample_toolbar(shown: bool, menu: bool, fullscreen: bool) -> Ui {
     m
 }
 
+/// Snapshot sample: inline SSH jump-host key passphrase prompt (retry state).
+pub fn sample_ssh_passphrase() -> Ui {
+    let mut m = sample(false);
+    let id = m.tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    m.open_tab(id, "Prod-DB01".into(), "db01.corp.example".into(), true);
+    m.open_ssh_passphrase(
+        id,
+        SshPassphrasePrompt {
+            host: "bastion.corp.example".into(),
+            port: crate::ssh_tunnel::PORT,
+            key_file: std::path::PathBuf::from(r"C:\Users\alice\.ssh\id_ed25519"),
+            retry: true,
+        },
+    );
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2569,5 +2645,66 @@ mod tests {
         let g = sample_live(true);
         assert_eq!(g.steps()[0], ConnectStep::Gateway);
         assert_eq!(g.index(Some(&ConnectStep::SignIn)), Some(2));
+    }
+
+    #[test]
+    fn session_menu_and_detached_state_expose_qol_actions() {
+        let mut m = sample_toolbar(true, true, false);
+        let Some(_) = painted(&mut m, 1200, 800) else {
+            return;
+        };
+        let menu_hits_of = |ui: &Ui| -> Vec<Hit> {
+            let l = ui.toolbar.layout.as_ref().expect("toolbar layout");
+            menu_rows(ui.scale, l.menu_rect, l.menu.len())
+                .into_iter()
+                .filter_map(|r| ui.overlay_hit(r.x + 4, r.y + 4))
+                .collect()
+        };
+        let menu_hits = menu_hits_of(&m);
+        for h in [
+            Hit::CtrlAltEnd(1),
+            Hit::CopyScreenshot(1),
+            Hit::SaveScreenshot(1),
+            Hit::Detach(1),
+        ] {
+            assert!(menu_hits.contains(&h), "missing {h:?} in {menu_hits:?}");
+        }
+        assert!(!menu_hits.contains(&Hit::Reattach(1)));
+        assert!(matches!(
+            m.activate(Hit::CtrlAltEnd(1)),
+            Some(Action::CtrlAltEnd(1))
+        ));
+        assert!(matches!(
+            m.activate(Hit::CopyScreenshot(1)),
+            Some(Action::CopyScreenshot(1))
+        ));
+        assert!(matches!(
+            m.activate(Hit::SaveScreenshot(1)),
+            Some(Action::SaveScreenshot { id: 1, .. })
+        ));
+        assert!(matches!(
+            m.activate(Hit::Detach(1)),
+            Some(Action::Detach(1))
+        ));
+
+        // Detached state replaces Detach with Re-attach in both state card and menu.
+        m.tab_mut(1).unwrap().detached = true;
+        m.toolbar.menu = true;
+        let Some(_) = painted(&mut m, 1200, 800) else {
+            return;
+        };
+        let detached_menu = menu_hits_of(&m);
+        assert!(
+            m.hits.iter().any(|(_, x)| *x == Hit::Reattach(1)),
+            "missing Reattach hit in state card"
+        );
+        assert!(
+            detached_menu.contains(&Hit::Reattach(1)),
+            "missing Reattach hit in menu"
+        );
+        assert!(
+            !detached_menu.contains(&Hit::Detach(1)),
+            "Detach hit must not be offered while detached"
+        );
     }
 }

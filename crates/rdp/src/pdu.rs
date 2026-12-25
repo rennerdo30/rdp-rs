@@ -53,6 +53,11 @@ pub fn parse_heartbeat(data: &[u8]) -> Option<Heartbeat> {
     })
 }
 
+/// Maximum byte length of `AlternateShell` and `WorkingDir` in `TS_INFO_PACKET`,
+/// including the mandatory UTF-16LE null terminator (MS-RDPBCGR 2.2.1.11.1.1).
+pub const MAX_SHELL_FIELD_BYTES: usize = 512;
+
+#[derive(Default)]
 pub struct ClientInfo<'a> {
     pub domain: &'a str,
     pub user: &'a str,
@@ -67,6 +72,15 @@ pub struct ClientInfo<'a> {
     pub compression: Option<u8>,
     /// RemoteApp: INFO_RAIL instead of INFO_MAXIMIZESHELL (MS-RDPERP 3.2.5.1.3).
     pub rail: bool,
+    /// Path to an alternate shell executable instead of the default desktop
+    /// shell (MS-RDPBCGR 2.2.1.11.1.1 `AlternateShell`). `None` or `Some("")`
+    /// sends only the mandatory null terminator (`cbAlternateShell = 0`);
+    /// ignored when `rail` is true.
+    pub alternate_shell: Option<&'a str>,
+    /// Initial working directory for `alternate_shell` (MS-RDPBCGR 2.2.1.11.1.1
+    /// `WorkingDir`). `None` or `Some("")` sends only the mandatory null
+    /// terminator (`cbWorkingDir = 0`); ignored when `rail` is true.
+    pub working_dir: Option<&'a str>,
 }
 
 /// Client Info PDU (TS_INFO_PACKET with extended info), preceded by the basic security header.
@@ -98,9 +112,43 @@ pub fn client_info_assistance(ci: &ClientInfo, auth_id: &str, password: Option<&
     )
 }
 
+/// Encodes an optional `AlternateShell` or `WorkingDir` string as UTF-16LE with
+/// its mandatory 2-byte null terminator, capped at [`MAX_SHELL_FIELD_BYTES`]
+/// (512 bytes total, `cb*` <= 510) on scalar boundaries (MS-RDPBCGR 2.2.1.11.1.1).
+fn encode_shell_field(value: Option<&str>) -> Vec<u8> {
+    let Some(s) = value.filter(|s| !s.is_empty()) else {
+        return utf16le_z("");
+    };
+    let max_data_bytes = MAX_SHELL_FIELD_BYTES - 2;
+    let mut out = Vec::with_capacity((s.len() * 2 + 2).min(MAX_SHELL_FIELD_BYTES));
+    let mut unit = [0u16; 2];
+    for ch in s.chars().take_while(|&c| c != '\0') {
+        let encoded = ch.encode_utf16(&mut unit);
+        let needed = encoded.len() * 2;
+        if out.len() + needed > max_data_bytes {
+            break;
+        }
+        for u in encoded.iter().copied() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
 /// `password`: UTF-16LE with its null terminator.
 fn client_info_with(ci: &ClientInfo, password: &[u8]) -> Vec<u8> {
-    client_info_fields(ci, password, &utf16le_z(""), &utf16le_z(""))
+    // MS-RDPERP 3.2.5.1.3: RemoteApp uses INFO_RAIL and launches the program
+    // over the `rail` channel rather than TS_INFO_PACKET shell fields.
+    let (shell, dir) = if ci.rail {
+        (utf16le_z(""), utf16le_z(""))
+    } else {
+        (
+            encode_shell_field(ci.alternate_shell),
+            encode_shell_field(ci.working_dir),
+        )
+    };
+    client_info_fields(ci, password, &shell, &dir)
 }
 
 /// `password`, `shell`, `dir`: UTF-16LE with their null terminators.
@@ -896,6 +944,8 @@ mod tests {
             performance_flags: 0,
             compression: None,
             rail: false,
+            alternate_shell: None,
+            working_dir: None,
         };
         let fields = |pdu: &[u8]| -> Vec<String> {
             let mut at = 22; // security header, CodePage, flags, 5 lengths
@@ -932,6 +982,8 @@ mod tests {
                 performance_flags: 0,
                 compression,
                 rail: false,
+                alternate_shell: None,
+                working_dir: None,
             })
         };
         let flags = |pdu: &[u8]| u32::from_le_bytes(pdu[8..12].try_into().unwrap());
@@ -1039,5 +1091,130 @@ mod tests {
             "share control"
         );
         assert_eq!(parse_heartbeat(&[0x00, 0x40, 0, 0]), None, "too short");
+    }
+
+    #[test]
+    fn client_info_encodes_alternate_shell_and_working_dir() {
+        let ci = ClientInfo {
+            domain: "D",
+            user: "u",
+            password: "p",
+            alternate_shell: Some(r"C:\Tools\app.exe"),
+            working_dir: Some(r"C:\Tools"),
+            ..Default::default()
+        };
+        let pdu = client_info(&ci);
+        let flags = u32::from_le_bytes(pdu[8..12].try_into().unwrap());
+        assert_eq!(flags & 0x8020, 0x0020, "INFO_MAXIMIZESHELL, no INFO_RAIL");
+
+        let cb_domain = u16::from_le_bytes([pdu[12], pdu[13]]) as usize;
+        let cb_user = u16::from_le_bytes([pdu[14], pdu[15]]) as usize;
+        let cb_pass = u16::from_le_bytes([pdu[16], pdu[17]]) as usize;
+        let cb_shell = u16::from_le_bytes([pdu[18], pdu[19]]) as usize;
+        let cb_dir = u16::from_le_bytes([pdu[20], pdu[21]]) as usize;
+        assert_eq!((cb_domain, cb_user, cb_pass), (2, 2, 2));
+        assert_eq!(cb_shell, r"C:\Tools\app.exe".len() * 2);
+        assert_eq!(cb_dir, r"C:\Tools".len() * 2);
+
+        let shell_off = 22 + (cb_domain + 2) + (cb_user + 2) + (cb_pass + 2);
+        assert_eq!(
+            &pdu[shell_off..shell_off + cb_shell + 2],
+            &utf16le_z(r"C:\Tools\app.exe")
+        );
+        let dir_off = shell_off + cb_shell + 2;
+        assert_eq!(&pdu[dir_off..dir_off + cb_dir + 2], &utf16le_z(r"C:\Tools"));
+        let ext_off = dir_off + cb_dir + 2;
+        assert_eq!(
+            u16::from_le_bytes([pdu[ext_off], pdu[ext_off + 1]]),
+            2,
+            "TS_EXTENDED_INFO_PACKET AF_INET follows WorkingDir"
+        );
+
+        // None and Some("") encode identically with cb* = 0 and mandatory NUL.
+        let none_pdu = client_info(&ClientInfo {
+            domain: "D",
+            user: "u",
+            password: "p",
+            ..Default::default()
+        });
+        let empty_pdu = client_info(&ClientInfo {
+            domain: "D",
+            user: "u",
+            password: "p",
+            alternate_shell: Some(""),
+            working_dir: Some(""),
+            ..Default::default()
+        });
+        assert_eq!(none_pdu, empty_pdu);
+        assert_eq!(&none_pdu[18..22], &[0, 0, 0, 0]);
+
+        // RemoteApp (INFO_RAIL) suppresses AlternateShell and WorkingDir.
+        let rail_pdu = client_info(&ClientInfo { rail: true, ..ci });
+        let rail_flags = u32::from_le_bytes(rail_pdu[8..12].try_into().unwrap());
+        assert_eq!(
+            rail_flags & 0x8020,
+            0x8000,
+            "INFO_RAIL, no INFO_MAXIMIZESHELL"
+        );
+        assert_eq!(&rail_pdu[18..22], &[0, 0, 0, 0]);
+
+        // client_info_redirected preserves AlternateShell and WorkingDir.
+        let redir = client_info_redirected(&ci, &[0xAA, 0xBB, 0x00, 0x00]);
+        assert_eq!(
+            u16::from_le_bytes([redir[18], redir[19]]) as usize,
+            cb_shell
+        );
+        assert_eq!(u16::from_le_bytes([redir[20], redir[21]]) as usize, cb_dir);
+
+        // client_info_assistance keeps MS-RA 2.2.7.2 invitation fields.
+        let assist = client_info_assistance(&ci, "inv-id", Some("inv-pw"));
+        assert_eq!(
+            u16::from_le_bytes([assist[18], assist[19]]),
+            ("inv-pw".len() * 2) as u16
+        );
+        assert_eq!(
+            u16::from_le_bytes([assist[20], assist[21]]),
+            ("inv-id".len() * 2) as u16
+        );
+    }
+
+    #[test]
+    fn client_info_caps_shell_and_working_dir_at_512_bytes() {
+        let exact = "a".repeat(255);
+        let over = "b".repeat(300);
+        let pdu = client_info(&ClientInfo {
+            alternate_shell: Some(&exact),
+            working_dir: Some(&over),
+            ..Default::default()
+        });
+        let cb_shell = u16::from_le_bytes([pdu[18], pdu[19]]) as usize;
+        let cb_dir = u16::from_le_bytes([pdu[20], pdu[21]]) as usize;
+        assert_eq!(cb_shell, MAX_SHELL_FIELD_BYTES - 2);
+        assert_eq!(cb_dir, MAX_SHELL_FIELD_BYTES - 2);
+        let shell_off = 22 + 2 + 2 + 2;
+        assert_eq!(
+            &pdu[shell_off + cb_shell..shell_off + cb_shell + 2],
+            &[0, 0]
+        );
+        let dir_off = shell_off + cb_shell + 2;
+        assert_eq!(&pdu[dir_off + cb_dir..dir_off + cb_dir + 2], &[0, 0]);
+
+        // A trailing surrogate pair (🦀 = 4 UTF-16LE bytes) at byte 508 must not
+        // split mid-pair or exceed 510 data bytes.
+        let mut boundary = "x".repeat(254);
+        boundary.push('🦀');
+        let pdu = client_info(&ClientInfo {
+            alternate_shell: Some(&boundary),
+            ..Default::default()
+        });
+        let cb = u16::from_le_bytes([pdu[18], pdu[19]]) as usize;
+        assert_eq!(cb, 508);
+        let units: Vec<u16> = pdu[shell_off..shell_off + cb]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "x".repeat(254));
     }
 }

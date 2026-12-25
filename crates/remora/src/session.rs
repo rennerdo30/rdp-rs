@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -105,12 +105,18 @@ pub struct Worker {
     /// taken for the new one's (RDP-55).
     pub serial: u64,
     pub tx: Sender<Cmd>,
+    /// Ends the session's wait for the server once it is connected, so that
+    /// a command is handled at once.
+    waker: Arc<OnceLock<rdp::Waker>>,
     pub shared: Arc<Mutex<Shared>>,
     /// True while a Frame event is in flight, so the worker sends at most one.
     pub notified: Arc<AtomicBool>,
     pub thread: Option<JoinHandle<()>>,
     /// The session recording, while one runs; the worker hands it every update.
     recorder: Arc<Mutex<Option<Recorder>>>,
+    /// Shared PCM tap slot on the session's `rdpsnd` / `AUDIO_PLAYBACK_DVC`
+    /// output backends, attached while an audio-enabled recorder runs.
+    audio_tap: Option<crate::audio::AudioTap>,
 }
 
 impl Worker {
@@ -125,8 +131,14 @@ impl Worker {
             let s = self.shared.lock().unwrap();
             r.frame(&s.fb);
         }
+        let tap = recorder.as_ref().and_then(Recorder::audio_tap);
         let mut slot = self.recorder.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::replace(&mut *slot, recorder)
+        let old = std::mem::replace(&mut *slot, recorder);
+        drop(slot);
+        if let Some(audio_tap) = &self.audio_tap {
+            crate::audio::set_audio_tap(audio_tap, tap);
+        }
+        old
     }
 
     /// True while a recording runs.
@@ -139,7 +151,14 @@ impl Worker {
     }
 
     pub fn close(&mut self) {
-        let _ = self.tx.send(Cmd::Close);
+        self.command(Cmd::Close);
+    }
+
+    fn command(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+        if let Some(w) = self.waker.get() {
+            w.wake();
+        }
     }
 
     /// Whether an event carrying this serial came from this worker.
@@ -149,7 +168,7 @@ impl Worker {
 
     pub fn send(&self, events: Vec<InputEvent>) {
         if !events.is_empty() {
-            let _ = self.tx.send(Cmd::Input(events));
+            self.command(Cmd::Input(events));
         }
     }
 }
@@ -174,21 +193,31 @@ pub fn spawn(
     }));
     let notified = Arc::new(AtomicBool::new(false));
     let recorder = Arc::new(Mutex::new(None));
-    let (s, n, r) = (shared.clone(), notified.clone(), recorder.clone());
+    let audio_tap = crate::controls::take_channel_audio_tap(&channels);
+    let waker = Arc::new(OnceLock::new());
+    let wake = waker.clone();
+    let (s, n, r, tap) = (
+        shared.clone(),
+        notified.clone(),
+        recorder.clone(),
+        audio_tap.clone(),
+    );
     // Shared with the connection's progress callback, which runs on the
     // same thread while `connect_with` blocks.
     let emit: Emit = Arc::new(Mutex::new(emit));
     let thread = std::thread::Builder::new()
         .name("rdp-session".into())
-        .spawn(move || run(cfg, channels, rx, s, n, r, emit))
+        .spawn(move || run(cfg, channels, rx, s, n, r, tap, emit, wake))
         .expect("spawn session thread");
     Worker {
         serial,
         tx,
+        waker,
         shared,
         notified,
         thread: Some(thread),
         recorder,
+        audio_tap,
     }
 }
 
@@ -199,6 +228,17 @@ fn copy_rect(src: &Framebuffer, dst: &mut Framebuffer, d: Damage) {
     }
 }
 
+struct ClearAudioTap(Option<crate::audio::AudioTap>);
+
+impl Drop for ClearAudioTap {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            crate::audio::set_audio_tap(slot, None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut cfg: Config,
     mut channels: Vec<Box<dyn StaticChannel>>,
@@ -206,14 +246,21 @@ fn run(
     shared: Arc<Mutex<Shared>>,
     notified: Arc<AtomicBool>,
     recorder: Arc<Mutex<Option<Recorder>>>,
+    audio_tap: Option<crate::audio::AudioTap>,
     shared_emit: Emit,
+    waker: Arc<OnceLock<rdp::Waker>>,
 ) {
+    let _clear_audio_tap = ClearAudioTap(audio_tap);
     let emit = |ev| (shared_emit.lock().unwrap_or_else(|p| p.into_inner()))(ev);
     // The graphics pipeline decodes AVC420 with Media Foundation; the
     // client asks for a decoder only when cfg.graphics is Gfx.
     #[cfg(windows)]
     if cfg.h264.is_none() {
         cfg.h264 = Some(crate::h264_mf::factory());
+    }
+    #[cfg(target_os = "macos")]
+    if cfg.h264.is_none() {
+        cfg.h264 = Some(crate::macos::h264_factory());
     }
     // Steps go to the UI; the last one reached explains a failure.
     let reached = Arc::new(Mutex::new(None::<rdp::ConnectStep>));
@@ -242,6 +289,7 @@ fn run(
             return emit(failed(&e, step));
         }
     };
+    let _ = waker.set(client.waker());
     {
         let fb = client.framebuffer();
         let mut s = shared.lock().unwrap();
@@ -391,14 +439,24 @@ fn redirect_target(next: &Config) -> String {
 }
 
 pub fn key_event(ev: &winit::event::KeyEvent) -> Option<InputEvent> {
+    #[cfg(not(target_os = "macos"))]
     use winit::platform::scancode::PhysicalKeyExtScancode;
-    let code = ev.physical_key.to_scancode()?;
-    // Windows reports extended keys with an E0 prefix in the high byte.
-    let extended = code & 0xFF00 == 0xE000;
-    let scancode = (code & 0xFF) as u8;
-    if scancode == 0 {
-        return None;
-    }
+    #[cfg(target_os = "macos")]
+    let (scancode, extended) = match ev.physical_key {
+        winit::keyboard::PhysicalKey::Code(key) => crate::macos::keys::scancode(key)?,
+        _ => return None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (scancode, extended) = {
+        let code = ev.physical_key.to_scancode()?;
+        // Windows reports extended keys with an E0 prefix in the high byte.
+        let extended = code & 0xFF00 == 0xE000;
+        let scancode = (code & 0xFF) as u8;
+        if scancode == 0 {
+            return None;
+        }
+        (scancode, extended)
+    };
     Some(InputEvent::Key {
         scancode,
         extended,
@@ -419,6 +477,24 @@ pub fn ctrl_alt_del() -> Vec<InputEvent> {
         k(0x38, false, true),
         k(0x53, true, true),
         k(0x53, true, false),
+        k(0x38, false, false),
+        k(0x1D, false, false),
+    ]
+}
+
+/// Ctrl+Alt+End as Set 1 make/break scancodes (extended `0x4F` for End), opening
+/// the remote Windows Security screen inside an RDP session (MS-RDPBCGR 2.2.8.1.1.3.1.1.1).
+pub fn ctrl_alt_end() -> Vec<InputEvent> {
+    let k = |scancode, extended, down| InputEvent::Key {
+        scancode,
+        extended,
+        down,
+    };
+    vec![
+        k(0x1D, false, true),
+        k(0x38, false, true),
+        k(0x4F, true, true),
+        k(0x4F, true, false),
         k(0x38, false, false),
         k(0x1D, false, false),
     ]
@@ -487,7 +563,12 @@ fn local_toggles() -> Option<u8> {
 }
 
 /// winit does not tell the lock states: the remote keeps its own.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn local_toggles() -> Option<u8> {
+    Some(crate::macos::lock_state())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn local_toggles() -> Option<u8> {
     None
 }
@@ -561,5 +642,70 @@ mod tests {
             w.close();
             w.thread.take().map(|t| t.join());
         }
+    }
+
+    #[test]
+    fn set_recorder_attaches_and_detaches_audio_tap() {
+        let helper = crate::helper::HelperHandle::new();
+        let (channels, _controls) = crate::controls::Controls::build("test-pc", 0, &helper);
+        let mut cfg = Config::new("127.0.0.1", "u", "p");
+        cfg.port = 1;
+        cfg.timeout = Duration::from_secs(2);
+        let mut w = spawn(cfg, channels, |_, _| {});
+        let slot = w
+            .audio_tap
+            .as_ref()
+            .expect("rdpsnd tap slot wired on spawn")
+            .clone();
+        assert!(slot.lock().unwrap().is_none());
+
+        let (rec, rx) = Recorder::test_with_audio_tap();
+        assert!(w.set_recorder(Some(rec)).is_none());
+        let tap = slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("tap attached by set_recorder");
+        tap(
+            &rdp::rdpsnd::PcmFormat {
+                channels: 2,
+                sample_rate: 48_000,
+                bits: 16,
+            },
+            &[1, 2, 3, 4],
+        );
+        assert_eq!(rx.recv_count(), 1);
+
+        let old = w.set_recorder(None);
+        assert!(old.is_some());
+        assert!(slot.lock().unwrap().is_none(), "tap detached cleanly");
+        w.close();
+        w.thread.take().map(|t| t.join());
+    }
+
+    #[test]
+    fn ctrl_alt_end_presses_and_releases_in_reverse_order() {
+        let seq: Vec<(u8, bool, bool)> = ctrl_alt_end()
+            .into_iter()
+            .map(|e| match e {
+                InputEvent::Key {
+                    scancode,
+                    extended,
+                    down,
+                } => (scancode, extended, down),
+                _ => panic!("expected Key event"),
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (0x1D, false, true),
+                (0x38, false, true),
+                (0x4F, true, true),
+                (0x4F, true, false),
+                (0x38, false, false),
+                (0x1D, false, false),
+            ]
+        );
     }
 }

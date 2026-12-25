@@ -52,7 +52,7 @@ zeroize = "1.9"
 # Import from mRemoteNG and RDCMan: XML without DTD entity expansion, and
 # mRemoteNG's password scheme (PBKDF2-HMAC-SHA1 from ring, AES-256-GCM with a
 # 16-byte nonce).
-quick-xml = "0.42"
+quick-xml = "0.43"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 ring = "0.17"
 # WHATWG URL parsing for the helper's link requests (re-serialized, ASCII
@@ -60,20 +60,32 @@ ring = "0.17"
 url = "2.5.8"
 # RDP through an SSH jump host (RDP-88): pure-Rust SSH with ring for its
 # crypto (no C toolchain beyond ring's), on a small tokio runtime per tunnel.
-russh = { version = "0.65.2", default-features = false, features = ["ring", "rsa"] }
+# Since 0.66 every algorithm is a feature: this list is what Remora offers a
+# jump host (checked by `offers_the_algorithms_common_servers_need`).
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # The system folder picker (IFileOpenDialog) for shared folders.
 rfd = { version = "0.18.0", default-features = false }
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Devices_Communication",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
-    "Win32_Media",
-    "Win32_Media_Audio",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
@@ -105,8 +117,11 @@ windows-sys = { version = "0.61.2", features = [
 # graphics pipeline); windows-sys has no COM vtables.
 # OLE for the server's clipboard on this PC's clipboard (a data object with
 # virtual files, fetched on paste).
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -118,10 +133,11 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]` of the data object and its streams expands to windows-core.
-windows-core = "0.62.2"
+windows-core = "0.101.0"
 
 [dev-dependencies]
 # Keys for the in-process SSH jump host in the tunnel tests.

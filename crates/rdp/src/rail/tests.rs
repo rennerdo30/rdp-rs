@@ -1019,6 +1019,8 @@ fn client_info_sets_info_rail() {
             performance_flags: 0,
             compression: None,
             rail,
+            alternate_shell: None,
+            working_dir: None,
         });
         u32::from_le_bytes(pdu[8..12].try_into().unwrap())
     };

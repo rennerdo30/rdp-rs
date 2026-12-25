@@ -17,6 +17,8 @@ fn client_info_credentials_are_read() {
         performance_flags: 0,
         compression: None,
         rail: false,
+        alternate_shell: None,
+        working_dir: None,
     });
     let c = parse_client_info(&pdu).unwrap();
     assert_eq!(
@@ -101,6 +103,8 @@ fn confirm_active_from_the_client_is_read() {
     assert_eq!(ca.originator, crate::pdu::SERVER_CHANNEL_ID);
     assert_eq!((ca.width, ca.height, ca.bpp), (1280, 800, 32));
     assert!(ca.fastpath_output());
+    assert!(ca.no_compression_header());
+    assert!(ca.skip_alpha());
     assert_eq!(ca.input_flags, 0x003D);
     assert_eq!(
         ca.max_request_size,

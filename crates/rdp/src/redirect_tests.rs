@@ -223,6 +223,8 @@ fn redirected_client_info_carries_the_blob() {
         performance_flags: 0,
         compression: None,
         rail: false,
+        alternate_shell: None,
+        working_dir: None,
     };
     let blob = [0x02, 0x00, 0x00, 0x80, 0x44, 0x53, 0x48, 0x4c, 0x00, 0x00];
     let pdu = pdu::client_info_redirected(&info, &blob);
@@ -407,6 +409,7 @@ fn test_identity() -> (Vec<u8>, Vec<u8>) {
 fn server_config() -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let (cert, key) = test_identity();
+    #[allow(deprecated)] // rdp-proto intentionally uses the `ring` crypto provider
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

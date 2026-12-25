@@ -81,9 +81,16 @@ pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 /// Marks `file` as coming from the Internet (`file:Zone.Identifier`), so
 /// SmartScreen and Office's Protected View treat it like a download.
 pub fn mark_of_the_web(file: &Path) -> std::io::Result<()> {
-    let mut ads = file.as_os_str().to_owned();
-    ads.push(":Zone.Identifier");
-    std::fs::write(PathBuf::from(ads), ZONE_IDENTIFIER)
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::quarantine(file)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut ads = file.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        std::fs::write(PathBuf::from(ads), ZONE_IDENTIFIER)
+    }
 }
 
 /// Whether the volume of `dir` keeps named streams (where the
@@ -217,7 +224,11 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         };
         (ok != 0).then_some(free)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::free_space(dir)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = dir;
         None
@@ -273,9 +284,13 @@ pub fn open_web_url(url: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        Err("opening links needs Windows".into())
+        crate::macos::open_web(u.as_str())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("Opening links is unavailable on this platform".into())
     }
 }
 

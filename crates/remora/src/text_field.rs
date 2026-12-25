@@ -109,6 +109,21 @@ impl TextField {
         self.all = !self.text.is_empty();
         self.caret = self.text.chars().count();
     }
+
+    /// What Ctrl+C copies: the whole line (the field has no partial
+    /// selection). Secrets and empty fields copy nothing.
+    pub fn copy_text(&self) -> Option<&str> {
+        (!self.secret && !self.text.is_empty()).then_some(self.text.as_str())
+    }
+
+    /// Ctrl+X: the whole line, and the field is cleared. Secrets are
+    /// never cut (they would land on the clipboard).
+    pub fn cut(&mut self) -> Option<String> {
+        self.copy_text()?;
+        self.all = false;
+        self.caret = 0;
+        Some(std::mem::take(&mut self.text))
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +157,26 @@ mod tests {
         let mut f = TextField::secret();
         f.insert("hunter2");
         assert_eq!(f.display(), "•••••••");
+    }
+
+    #[test]
+    fn copy_and_cut_take_the_whole_line() {
+        let mut f = TextField::new("host.corp");
+        f.left();
+        assert_eq!(f.copy_text(), Some("host.corp"));
+        assert_eq!(f.cut().as_deref(), Some("host.corp"));
+        assert!(f.text.is_empty());
+        assert_eq!(f.caret, 0);
+        assert_eq!(f.copy_text(), None);
+        assert_eq!(f.cut(), None);
+    }
+
+    #[test]
+    fn secrets_are_never_copied_or_cut() {
+        let mut f = TextField::secret();
+        f.insert("hunter2");
+        assert_eq!(f.copy_text(), None);
+        assert_eq!(f.cut(), None);
+        assert_eq!(f.text, "hunter2");
     }
 }

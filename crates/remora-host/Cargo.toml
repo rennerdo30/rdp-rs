@@ -21,7 +21,7 @@ zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
 # DXGI Desktop Duplication (COM interfaces; windows-sys has no vtables).
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -31,7 +31,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
 ] }
 # SendInput, the virtual screen metrics and DPAPI for the private key.
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Cryptography",

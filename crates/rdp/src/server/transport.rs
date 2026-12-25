@@ -70,6 +70,7 @@ pub type TlsConfig = Arc<ServerConfig>;
 /// rustls server settings for a certificate (DER) and its PKCS#8 private
 /// key (DER), with the ring provider and TLS 1.2 and 1.3.
 pub fn tls_config(certificate: Vec<u8>, private_key_pkcs8: Vec<u8>) -> Result<TlsConfig> {
+    #[allow(deprecated)] // rdp-proto intentionally uses the `ring` crypto provider
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key_pkcs8));
     let config = ServerConfig::builder_with_provider(provider)

@@ -9,7 +9,9 @@ use std::sync::atomic::AtomicBool;
 use remora_host::auth::{self, PasswordAuthenticator, RateLimit, RateLimiter};
 use remora_host::backend::{self, demo};
 use remora_host::host::NlaIdentity;
-use remora_host::{Desktop, Host, HostConfig, cert, info, paths};
+use remora_host::{
+    CompressionMode, Desktop, Host, HostConfig, HostFileConfig, cert, config, info, paths,
+};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
@@ -22,10 +24,12 @@ Usage:
       Clients log on with this password and any user name.
       --password-file takes the file's first line instead (scripted tests).
   remora-host run [--port 3390] [--bind 0.0.0.0] [--demo [WIDTHxHEIGHT]]
-                  [--capture auto|dxgi|gdi] [--data-dir DIR] [--verbose]
-      Serves this machine's desktop (Windows), or with --demo an animated
+                  [--capture auto|dxgi|gdi] [--clipboard | --no-clipboard]
+                  [--data-dir DIR] [--verbose]
+      Serves this machine's desktop, or with --demo an animated
       test pattern that shows the input it receives (any platform; nothing
-      is captured or typed). Needs a password (set-password).
+      is captured or typed). Reads optional host.toml in the data directory;
+      command-line options override it. Needs a password (set-password).
   remora-host fingerprint [--data-dir DIR]
       Prints the SHA-256 fingerprint of the host's TLS certificate (made on
       first use), to compare with what the client shows.
@@ -36,7 +40,7 @@ The data directory defaults to %LOCALAPPDATA%\\rdp-rs\\host (Windows),
 
 struct Options {
     command: String,
-    port: u16,
+    port: Option<u16>,
     bind: Option<IpAddr>,
     demo: Option<(u16, u16)>,
     data_dir: Option<PathBuf>,
@@ -45,6 +49,7 @@ struct Options {
     /// scripted tests (the sandbox test).
     password_file: Option<PathBuf>,
     capture: backend::CaptureMode,
+    clipboard: Option<bool>,
 }
 
 fn parse_size(s: &str) -> Option<(u16, u16)> {
@@ -58,21 +63,24 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let command = it.next().cloned().ok_or("no command")?;
     let mut o = Options {
         command,
-        port: 3390,
+        port: None,
         bind: None,
         demo: None,
         data_dir: None,
         verbose: false,
         password_file: None,
         capture: backend::CaptureMode::Auto,
+        clipboard: None,
     };
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
         match a.as_str() {
             "--port" => {
-                o.port = value("--port")?
-                    .parse()
-                    .map_err(|_| "--port needs a port number")?
+                o.port = Some(
+                    value("--port")?
+                        .parse()
+                        .map_err(|_| "--port needs a port number")?,
+                )
             }
             "--bind" => {
                 o.bind = Some(
@@ -91,6 +99,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     other => return Err(format!("--capture {other:?}: use auto, dxgi or gdi")),
                 }
             }
+            "--clipboard" => o.clipboard = Some(true),
+            "--no-clipboard" => o.clipboard = Some(false),
             "--verbose" | "-v" => o.verbose = true,
             "--demo" => {
                 let size = match it.peek() {
@@ -170,6 +180,8 @@ fn fingerprint(o: &Options) -> Result<(), String> {
 
 fn run(o: &Options) -> Result<(), String> {
     let dir = data_dir(o)?;
+    let file_cfg = HostFileConfig::load_or_default(&config::config_path(&dir))
+        .map_err(|e| format!("cannot load host configuration: {e}"))?;
     let password = match PasswordAuthenticator::load(&dir) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -191,22 +203,30 @@ fn run(o: &Options) -> Result<(), String> {
     };
     let (w, h) = capturer.size();
 
-    let bind = o.bind.unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let addr = SocketAddr::new(bind, o.port);
+    let bind = match o.bind {
+        Some(ip) => ip,
+        None => file_cfg
+            .bind
+            .parse::<IpAddr>()
+            .map_err(|_| format!("invalid bind IP {:?} in host.toml", file_cfg.bind))?,
+    };
+    let port = o.port.unwrap_or(file_cfg.port);
+    let clipboard_enabled = o.clipboard.unwrap_or(file_cfg.clipboard) && o.demo.is_none();
+    let addr = SocketAddr::new(bind, port);
     let listener = TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     info!(
-        "listening on {addr} ({}, {w}x{h})",
+        "listening on {addr} ({}, {w}x{h}, clipboard: {})",
         if o.demo.is_some() {
             "demo pattern"
         } else {
             "this desktop"
-        }
+        },
+        if clipboard_enabled { "on" } else { "off" }
     );
     info!("certificate fingerprint (SHA-256): {}", id.fingerprint());
     if !bind.is_loopback() {
         info!(
-            "WARNING: reachable from the network on port {}. Anyone who reaches it can try the password; allow the port in the firewall only for networks you trust.",
-            o.port
+            "WARNING: reachable from the network on port {port}. Anyone who reaches it can try the password; allow the port in the firewall only for networks you trust."
         );
     }
     // Said once, here: NLA needs the NT hash that `set-password` stores.
@@ -225,14 +245,21 @@ fn run(o: &Options) -> Result<(), String> {
     let nla = NlaIdentity::new(&id.certificate, &cert::host_name())
         .map_err(|e| format!("NLA setup: {e}"))?;
 
+    let mut host_config = HostConfig::new(tls).with_nla(nla);
+    host_config.clipboard = clipboard_enabled;
+    host_config.compression = file_cfg.compression != CompressionMode::None;
     let host = Host {
-        config: HostConfig::new(tls).with_nla(nla),
+        config: host_config,
         auth: Arc::new(password),
         limiter: Arc::new(RateLimiter::new(RateLimit::default())),
     };
+    let desktop = if clipboard_enabled {
+        Desktop::new(capturer, input).with_clipboard(backend::os_clipboard())
+    } else {
+        Desktop::new(capturer, input)
+    };
     let stop = Arc::new(AtomicBool::new(false));
-    host.run(listener, Desktop::new(capturer, input), stop)
-        .map_err(|e| e.to_string())
+    host.run(listener, desktop, stop).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
@@ -266,14 +293,21 @@ mod tests {
 
     #[test]
     fn options_parse() {
-        let o = parse_args(&args("run --port 4000 --demo --bind 127.0.0.1 -v")).unwrap();
+        let o = parse_args(&args(
+            "run --port 4000 --demo --bind 127.0.0.1 --clipboard -v",
+        ))
+        .unwrap();
         assert_eq!(o.command, "run");
-        assert_eq!(o.port, 4000);
+        assert_eq!(o.port, Some(4000));
         assert_eq!(o.demo, Some((1280, 720)));
         assert_eq!(o.bind, Some(IpAddr::from([127, 0, 0, 1])));
+        assert_eq!(o.clipboard, Some(true));
         assert!(o.verbose);
-        let o = parse_args(&args("run --demo 800x600")).unwrap();
-        assert_eq!((o.port, o.demo, o.bind), (3390, Some((800, 600)), None));
+        let o = parse_args(&args("run --demo 800x600 --no-clipboard")).unwrap();
+        assert_eq!(
+            (o.port, o.demo, o.bind, o.clipboard),
+            (None, Some((800, 600)), None, Some(false))
+        );
         assert!(parse_args(&args("run --demo 10x10")).is_err());
         assert!(parse_args(&args("run --port")).is_err());
         assert!(parse_args(&args("run --colour")).is_err());

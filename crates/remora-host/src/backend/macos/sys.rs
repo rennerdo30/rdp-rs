@@ -1,8 +1,7 @@
-//! The few system calls the objc2 crates are not used for: whether the
-//! process may post input (Accessibility, `AXIsProcessTrusted`), the Caps
-//! Lock state (IOKit's IOHIDSystem) and IOKit's power assertions (wake the
-//! display, keep it awake). Kept as minimal extern blocks: the IOKit binding
-//! crate is huge for a handful of functions.
+//! The few system calls the objc2 crates are not used for: the Caps Lock
+//! state (IOKit's IOHIDSystem) and IOKit's power assertions (wake the display,
+//! keep it awake). Kept as minimal extern blocks: the IOKit binding crate is
+//! huge for a handful of functions.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::io;
@@ -38,13 +37,6 @@ const USER_ACTIVE_LOCAL: u32 = 0;
 /// `kIOPMAssertionTypePreventUserIdleDisplaySleep` (`IOPMLib.h`): the
 /// display does not go to sleep from idleness while it is held.
 const PREVENT_USER_IDLE_DISPLAY_SLEEP: &str = "PreventUserIdleDisplaySleep";
-
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    /// Boolean: true when the process may control the computer through the
-    /// Accessibility API (and so post events).
-    fn AXIsProcessTrusted() -> u8;
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -88,14 +80,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// libSystem's task port of this process (`mach_task_self()`).
     static mach_task_self_: MachPort;
-}
-
-/// True when the process is trusted for Accessibility: the input it posts is
-/// delivered. The answer can change while the process runs (the user grants
-/// it in System Settings).
-pub fn process_trusted() -> bool {
-    // SAFETY: no arguments, no preconditions.
-    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 /// True while the main display is asleep (`CGDisplayIsAsleep`; true while
