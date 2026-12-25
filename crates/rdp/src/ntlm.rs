@@ -36,17 +36,33 @@ const CLIENT_FLAGS: u32 = NEGOTIATE_UNICODE
 /// Windows 10.0 build 19041, NTLMSSP revision 15.
 const VERSION: [u8; 8] = [10, 0, 0x61, 0x4A, 0, 0, 0, 0x0F];
 
-const AV_EOL: u16 = 0;
-const AV_FLAGS: u16 = 6;
-const AV_TIMESTAMP: u16 = 7;
+pub(crate) const AV_EOL: u16 = 0;
+pub(crate) const AV_NB_COMPUTER: u16 = 1;
+pub(crate) const AV_NB_DOMAIN: u16 = 2;
+pub(crate) const AV_DNS_COMPUTER: u16 = 3;
+pub(crate) const AV_DNS_DOMAIN: u16 = 4;
+pub(crate) const AV_FLAGS: u16 = 6;
+pub(crate) const AV_TIMESTAMP: u16 = 7;
 const AV_CHANNEL_BINDINGS: u16 = 10;
-const AV_FLAG_MIC_PRESENT: u32 = 0x2;
+pub(crate) const AV_FLAG_MIC_PRESENT: u32 = 0x2;
+
+/// NTOWFv2's input, the NT hash: MD4 of the UTF-16LE password (MS-NLMP
+/// 3.3.1 NTOWFv1). It is password-equivalent for NTLM.
+pub fn nt_hash(password: &str) -> [u8; 16] {
+    md4(&Zeroizing::new(utf16le(password)))
+}
+
+/// NTOWFv2 (MS-NLMP 3.3.2) from the NT hash:
+/// HMAC_MD5(NT hash, UTF-16LE(UPPER(user) + domain)). The user name is
+/// upper-cased, the domain is not.
+pub fn ntowf_v2_from_hash(nt_hash: &[u8; 16], user: &str, domain: &str) -> [u8; 16] {
+    let identity = Zeroizing::new(utf16le(&(user.to_uppercase() + domain)));
+    hmac_md5(nt_hash, &identity)
+}
 
 pub fn ntowf_v2(password: &str, user: &str, domain: &str) -> [u8; 16] {
-    let pw_le = Zeroizing::new(utf16le(password));
-    let nt_hash = Zeroizing::new(md4(&pw_le));
-    let identity = Zeroizing::new(utf16le(&(user.to_uppercase() + domain)));
-    hmac_md5(&*nt_hash, &identity)
+    let hash = Zeroizing::new(nt_hash(password));
+    ntowf_v2_from_hash(&hash, user, domain)
 }
 
 pub struct V2Responses {
@@ -92,7 +108,7 @@ pub fn compute_v2(
     }
 }
 
-fn filetime_now() -> [u8; 8] {
+pub(crate) fn filetime_now() -> [u8; 8] {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -100,7 +116,7 @@ fn filetime_now() -> [u8; 8] {
     ticks.to_le_bytes()
 }
 
-fn parse_av_pairs(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>> {
+pub(crate) fn parse_av_pairs(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut r = Reader::new(data);
     loop {
@@ -118,7 +134,7 @@ fn parse_av_pairs(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>> {
     Ok(out)
 }
 
-fn write_av_pairs(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn write_av_pairs(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (id, v) in pairs {
         out.put_u16(*id);
@@ -150,7 +166,10 @@ fn verify_signature(
     ring::constant_time::verify_slices_are_equal(&got, &want).is_ok()
 }
 
-struct Session {
+/// Signing and sealing state (MS-NLMP 3.4.5). Seen from the client, the
+/// `client_*` keys protect what it sends and the `server_*` keys what it
+/// receives; a server holds the same session with the roles swapped.
+pub(crate) struct Session {
     key_exch: bool,
     client_sign: [u8; 16],
     server_sign: [u8; 16],
@@ -161,6 +180,34 @@ struct Session {
 }
 
 impl Session {
+    /// The keys derived from the exported session key (MS-NLMP 3.4.5.2,
+    /// 3.4.5.3), 128-bit. With `server` the send keys are the
+    /// server-to-client ones.
+    pub(crate) fn from_exported(exported: &[u8; 16], key_exch: bool, server: bool) -> Session {
+        let derive = |magic: &[u8]| {
+            let buf = Zeroizing::new([&exported[..], magic].concat());
+            Zeroizing::new(md5(&buf))
+        };
+        let c_sign = derive(b"session key to client-to-server signing key magic constant\0");
+        let s_sign = derive(b"session key to server-to-client signing key magic constant\0");
+        let c_seal = derive(b"session key to client-to-server sealing key magic constant\0");
+        let s_seal = derive(b"session key to server-to-client sealing key magic constant\0");
+        let (send_sign, recv_sign, send_seal, recv_seal) = if server {
+            (s_sign, c_sign, s_seal, c_seal)
+        } else {
+            (c_sign, s_sign, c_seal, s_seal)
+        };
+        Session {
+            key_exch,
+            client_sign: *send_sign,
+            server_sign: *recv_sign,
+            client_seal: Rc4::new(&*send_seal),
+            server_seal: Rc4::new(&*recv_seal),
+            client_seq: 0,
+            server_seq: 0,
+        }
+    }
+
     fn zeroize_secrets(&mut self) {
         self.client_sign.zeroize();
         self.server_sign.zeroize();
@@ -219,6 +266,14 @@ impl Ntlm {
             channel_bindings: None,
             session: None,
         }
+    }
+
+    /// An established security context without the handshake: the server's
+    /// sealing and signing for CredSSP ([`crate::server::ntlm`]).
+    pub(crate) fn from_session(session: Session) -> Self {
+        let mut n = Ntlm::new("", "", "", "");
+        n.session = Some(session);
+        n
     }
 
     /// Binds this NTLM authentication to the peer's TLS certificate
@@ -352,23 +407,7 @@ impl Ntlm {
         );
         msg[72..88].copy_from_slice(&mic);
 
-        let derive = |magic: &[u8]| {
-            let buf = Zeroizing::new([&exported[..], magic].concat());
-            Zeroizing::new(md5(&buf))
-        };
-        let client_seal_key =
-            derive(b"session key to client-to-server sealing key magic constant\0");
-        let server_seal_key =
-            derive(b"session key to server-to-client sealing key magic constant\0");
-        self.session = Some(Session {
-            key_exch,
-            client_sign: *derive(b"session key to client-to-server signing key magic constant\0"),
-            server_sign: *derive(b"session key to server-to-client signing key magic constant\0"),
-            client_seal: Rc4::new(&*client_seal_key),
-            server_seal: Rc4::new(&*server_seal_key),
-            client_seq: 0,
-            server_seq: 0,
-        });
+        self.session = Some(Session::from_exported(&exported, key_exch, false));
         Ok(msg)
     }
 
@@ -508,27 +547,7 @@ impl Ntlm {
     /// (with `server`) from the server, whose send keys are the client's
     /// receive keys (MS-NLMP 3.4.5).
     pub(crate) fn with_session_key(exported: [u8; 16], server: bool) -> Ntlm {
-        let derive = |magic: &[u8]| md5(&[&exported[..], magic].concat());
-        let c_sign = derive(b"session key to client-to-server signing key magic constant\0");
-        let s_sign = derive(b"session key to server-to-client signing key magic constant\0");
-        let c_seal = derive(b"session key to client-to-server sealing key magic constant\0");
-        let s_seal = derive(b"session key to server-to-client sealing key magic constant\0");
-        let (cs, ss, ce, se) = if server {
-            (s_sign, c_sign, s_seal, c_seal)
-        } else {
-            (c_sign, s_sign, c_seal, s_seal)
-        };
-        let mut n = Ntlm::new("", "", "", "");
-        n.session = Some(Session {
-            key_exch: true,
-            client_sign: cs,
-            server_sign: ss,
-            client_seal: Rc4::new(&ce),
-            server_seal: Rc4::new(&se),
-            client_seq: 0,
-            server_seq: 0,
-        });
-        n
+        Ntlm::from_session(Session::from_exported(&exported, true, server))
     }
 
     /// What a server learns from an AUTHENTICATE_MESSAGE (MS-NLMP 3.2.5.1.2)

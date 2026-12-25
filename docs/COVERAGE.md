@@ -12,7 +12,7 @@ table in the README, which counts what a user sees.
 
 A partly done one counts half. For the server the specifications say little
 about how usable it is, so [its section](#server-remora-host) also has a
-feature list: about **30 %** of what a complete RDP server offers.
+feature list: about **32 %** of what a complete RDP server offers.
 
 **Checked against a real Windows server:** 9 of the client's 26. The others
 have unit tests, most of them with the specification's own example bytes, but
@@ -98,7 +98,7 @@ resize, microphone, touch, cameras.
 |---|---|---|
 | Connection over TLS | ✅ | Self-signed certificate with a protected key |
 | Password sign-in | ✅ | The host's own password (Argon2id), rate limited. No Windows accounts |
-| Network Level Authentication | ◐ | Written, reviewed and confirmed with mstsc, but only in pull request #20, which is not merged and now conflicts |
+| Network Level Authentication | ✅ | CredSSP with NTLMv2 (MS-CSSP, MS-NLMP), confirmed with mstsc |
 | Picture, changed areas only | ✅ | At most 30 pictures per second |
 | Compressed picture | ✅ | Planar, lossless: good for windows and text, poor for video |
 | Keyboard and mouse | ✅ | On macOS not confirmed yet (RDP-94) |
@@ -119,13 +119,12 @@ resize, microphone, touch, cameras.
 | More than one client | — | |
 | Lock screen, UAC prompts, running as a service | — | |
 
-5 done and 3 partly of 22: about 30 %.
+6 done and 2 partly of 22: about 32 %.
 
-**Which clients can use it.** Without NLA, Windows' own Remote Desktop
-Connection (mstsc) cannot sign in: when a server offers only TLS it sends an
-empty user name and password and expects a sign-in screen. Until pull request
-#20 is merged, the host works with Remora and other clients that send the
-password.
+**Which clients can use it.** Remora and Windows' own Remote Desktop
+Connection (mstsc). mstsc needs NLA: to a server that offers only TLS it sends
+an empty user name and password. A password set before NLA existed has no NT
+hash yet; run `remora-host set-password` again to turn NLA on.
 
 **Settings without effect.** `host.toml` accepts `scale`, `cursor` and
 `idle_timeout_secs`, but nothing reads them yet.

@@ -209,6 +209,11 @@ pub struct Config {
     /// while setting it up keeps the session on TCP. Off by default, until
     /// proven against servers.
     pub multitransport: bool,
+    /// Offer NLA (CredSSP, PROTOCOL_HYBRID and PROTOCOL_HYBRID_EX) next to
+    /// TLS, as every Windows client does. On by default; off, only TLS is
+    /// offered and the password goes in the Client Info PDU (tests of a
+    /// server's TLS-only path).
+    pub nla: bool,
     /// Connect to the server's administrative/console session (`/admin`,
     /// MS-RDPBCGR 2.2.1.3.5): sets `REDIRECTED_SESSIONID_FIELD_VALID` with
     /// `RedirectedSessionID = 0` in `TS_UD_CS_CLUSTER` and skips server
@@ -261,6 +266,7 @@ impl Config {
             legacy_security: false,
             assistance: None,
             multitransport: false,
+            nla: true,
             admin_console: false,
             alternate_shell: None,
             working_dir: None,
@@ -1054,6 +1060,7 @@ impl Client {
         // A sharer authenticates the invitation, not the user: no NLA.
         let mut requested = match assistance {
             Some(_) => x224::PROTOCOL_SSL,
+            None if !cfg.nla => x224::PROTOCOL_SSL,
             None => x224::PROTOCOL_SSL | x224::PROTOCOL_HYBRID | x224::PROTOCOL_HYBRID_EX,
         };
         let rdstls = redirection.filter(|r| !r.no_redirect() && r.wants_rdstls());

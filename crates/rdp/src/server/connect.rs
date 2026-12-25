@@ -9,7 +9,7 @@ use crate::cursor::{Put, Reader, le32};
 use crate::der::{DerReader, integer, octet, put_len, seq, tlv};
 use crate::error::{Error, Result, proto};
 use crate::mcs::{put_per_len, read_per_len};
-use crate::x224::{PROTOCOL_SSL, tpkt};
+use crate::x224::{PROTOCOL_HYBRID, PROTOCOL_HYBRID_EX, PROTOCOL_SSL, tpkt};
 
 /// RDP_NEG_FAILURE failureCode (2.2.1.2.2): the server requires TLS
 /// (Enhanced RDP Security) and the client did not offer it.
@@ -81,15 +81,30 @@ pub fn parse_connection_request(frame: &[u8]) -> Result<ConnectionRequest> {
     })
 }
 
-/// Picks the security protocol (3.3.5.3.1). Remora Host speaks TLS only:
-/// PROTOCOL_SSL when the client offers it, also when it offers CredSSP
-/// (HYBRID, HYBRID_EX) next to it, because NLA is not implemented yet.
-/// Anything else, legacy RDP security included, is refused with
-/// SSL_REQUIRED_BY_SERVER; plaintext RDP is never selected.
+/// Picks the security protocol of a host that has no NLA to offer
+/// ([`select_protocol_nla`] with `nla` false).
 pub fn select_protocol(requested: Option<u32>) -> std::result::Result<u32, u32> {
-    match requested {
-        Some(p) if p & PROTOCOL_SSL != 0 => Ok(PROTOCOL_SSL),
-        _ => Err(SSL_REQUIRED_BY_SERVER),
+    select_protocol_nla(requested, false)
+}
+
+/// Picks the security protocol (3.3.5.3.1). With `nla` (the host can run
+/// CredSSP) it is PROTOCOL_HYBRID_EX when the client offers it, else
+/// PROTOCOL_HYBRID; otherwise, or when the client offers neither,
+/// PROTOCOL_SSL when it is offered. Anything else, legacy RDP security
+/// included, is refused with SSL_REQUIRED_BY_SERVER, which also answers a
+/// client that offers only CredSSP to a server without it: 2.2.1.2.2 says
+/// "if only CredSSP was requested then the server only supports TLS".
+/// Plaintext RDP is never selected.
+pub fn select_protocol_nla(requested: Option<u32>, nla: bool) -> std::result::Result<u32, u32> {
+    let offered = requested.unwrap_or(0);
+    if nla && offered & PROTOCOL_HYBRID_EX != 0 {
+        Ok(PROTOCOL_HYBRID_EX)
+    } else if nla && offered & PROTOCOL_HYBRID != 0 {
+        Ok(PROTOCOL_HYBRID)
+    } else if offered & PROTOCOL_SSL != 0 {
+        Ok(PROTOCOL_SSL)
+    } else {
+        Err(SSL_REQUIRED_BY_SERVER)
     }
 }
 

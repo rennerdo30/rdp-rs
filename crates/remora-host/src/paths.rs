@@ -43,14 +43,38 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// Writes a file readable only by its owner (0600 on Unix), through a
 /// temporary file and a rename, so a crash never leaves half a file.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = write_private_tmp(path, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// As [`write_private`], but only when `path` does not exist: the file
+/// appears whole or not at all, and an existing one is never replaced
+/// (`ErrorKind::AlreadyExists`).
+pub fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = write_private_tmp(path, data)?;
+    // A hard link fails when the target exists, atomically.
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    linked
+}
+
+/// Writes `<path>.tmp` with the owner's rights only. A stale one from a
+/// crashed write is removed first, so that its mode never carries over and
+/// 0600 always applies (`mode` only counts when a file is created).
+fn write_private_tmp(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -61,7 +85,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    Ok(tmp)
 }
 
 #[cfg(test)]
@@ -73,6 +97,47 @@ mod tests {
         if let Some(d) = default_data_dir() {
             assert!(d.ends_with(Path::new("rdp-rs").join("host")), "{d:?}");
         }
+    }
+
+    #[test]
+    fn a_stale_temporary_file_does_not_keep_its_rights() {
+        let dir = std::env::temp_dir().join(format!("remora-host-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("secret");
+        let tmp = dir.join("secret.tmp");
+        // What a crashed write left behind, readable by everyone.
+        std::fs::write(&tmp, b"stale").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private(&p, b"fresh").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"fresh");
+        assert!(!tmp.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_private_new_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("remora-host-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("once");
+        write_private_new(&p, b"first").unwrap();
+        let err = write_private_new(&p, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        assert!(!dir.join("once.tmp").exists(), "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
