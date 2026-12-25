@@ -391,6 +391,24 @@ pub struct PollOutcome {
     pub network: Option<NetworkCharacteristics>,
 }
 
+impl PollOutcome {
+    /// Whether the caller has something to show or handle.
+    fn has_news(&self) -> bool {
+        self.updated
+            || self.resized
+            || self.closed.is_some()
+            || self.pointer.is_some()
+            || self.monitors.is_some()
+            || self.network.is_some()
+            || !self.damage.is_empty()
+            || !self.rail.is_empty()
+    }
+}
+
+/// The longest wait for server data within one [`Client::poll`]: the virtual
+/// channels' own work (audio, file transfers, the UDP tunnel) runs between.
+const POLL_STEP: Duration = Duration::from_millis(2);
+
 /// What [`Client::stats`] reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClientStats {
@@ -1474,7 +1492,6 @@ impl Client {
         for req in early.multitransport {
             client.multitransport_request(req)?;
         }
-        client.f.set_read_timeout(Duration::from_millis(2))?;
         Ok(Hop::Done(Box::new(client)))
     }
 
@@ -1767,11 +1784,26 @@ impl Client {
         self.active
     }
 
-    /// Processes server traffic for up to `budget`.
+    /// Ends a running [`Client::poll`] early from another thread, so that
+    /// what was queued for the session (input above all) goes out at once.
+    pub fn waker(&self) -> crate::transport::Waker {
+        self.f.waker()
+    }
+
+    /// Processes server traffic for up to `budget`. Returns earlier when
+    /// there is news for the caller and nothing more has arrived yet, or
+    /// when [`Client::waker`] was used.
     pub fn poll(&mut self, budget: Duration) -> Result<PollOutcome> {
         let mut out = PollOutcome::default();
         let end = Instant::now() + budget;
         loop {
+            let wait = if out.has_news() {
+                Duration::ZERO
+            } else {
+                POLL_STEP.min(end.saturating_duration_since(Instant::now()))
+            };
+            self.f.set_read_timeout(wait)?;
+            let mut quiet = false;
             match self.f.read_frame(None) {
                 Ok(Some(Frame::X224(v))) => {
                     self.last_seen = Instant::now();
@@ -1784,6 +1816,7 @@ impl Client {
                     self.handle_fastpath(&v, &mut out)?
                 }
                 Ok(None) => {
+                    quiet = true;
                     if let Some(limit) = self.heartbeat.and_then(silence_limit)
                         && self.last_seen.elapsed() > limit
                     {
@@ -1819,7 +1852,8 @@ impl Client {
                 self.tick_channels()?;
             }
             self.poll_tunnel(&mut out)?;
-            if out.closed.is_some() || Instant::now() >= end {
+            let woken = self.f.take_woken();
+            if out.closed.is_some() || woken || quiet && out.has_news() || Instant::now() >= end {
                 return Ok(out);
             }
         }

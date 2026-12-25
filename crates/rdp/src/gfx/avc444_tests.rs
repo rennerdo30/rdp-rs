@@ -326,6 +326,42 @@ fn avc444_channel_combines_and_keeps_views() {
     assert_eq!(calls.lock().unwrap().len(), 6);
 }
 
+/// LC 0 with a chroma region over the whole luma region: the 4:2:0 picture
+/// is painted only when no combined one comes out.
+#[test]
+fn avc444_covered_luma_is_shown_even_without_a_chroma_picture() {
+    let luma = avc420(&[(0, 0, 16, 16)], &hex("00 00 00 01 65"));
+    let chroma = avc420(&[(0, 0, 16, 16)], &hex("00 00 00 01 41"));
+    let update = wire(
+        1,
+        CODECID_AVC444,
+        (0, 0, 16, 16),
+        &avc444(0, &luma, &chroma),
+    );
+    let main = frame(16, 16, 90, 128, 128);
+    let combined = yuv_to_rgb(90, 200, 60);
+    let plain = yuv_to_rgb(90, 128, 128);
+    for (aux, want) in [
+        (Some(frame(16, 16, 128, 200, 60)), combined),
+        // The decoder has no picture yet, or one of another size.
+        (None, plain),
+        (Some(frame(32, 16, 128, 200, 60)), plain),
+    ] {
+        let (frames, _, mut ch, h) = scripted();
+        frames.lock().unwrap().push_back(main.clone());
+        frames.lock().unwrap().extend(aux);
+        run(&mut ch, &[update.clone(), end(1)]);
+        let mut fb = crate::Framebuffer::new(32, 16);
+        let mut damage = Vec::new();
+        h.present(&mut fb, &mut damage);
+        // (1, 0) takes U and V from the auxiliary view.
+        assert_eq!(fb.pixels[1], want);
+        assert_eq!(fb.pixels[15 * 32 + 15] >> 24, 0);
+        assert_ne!(fb.pixels[15 * 32 + 15], 0, "painted to the corner");
+        assert_eq!(fb.pixels[16], 0, "outside destRect");
+    }
+}
+
 #[test]
 fn avc444_chroma_without_matching_main_view_is_dropped() {
     let (frames, calls, mut ch, h) = scripted();
