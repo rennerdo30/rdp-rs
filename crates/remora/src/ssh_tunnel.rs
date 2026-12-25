@@ -566,15 +566,13 @@ async fn setup(
         openssh: opts.openssh.clone(),
         pinned: opts.pinned.clone(),
     };
-    let config = Arc::new(client::Config {
-        // A long RDP session: keep the tunnel alive, never time it out.
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 4,
-        inactivity_timeout: None,
-        nodelay: true,
-        ..client::Config::default()
-    });
-    let mut session = match client::connect_stream(config, sock, handler).await {
+    let mut config = client::Config::default();
+    // A long RDP session: keep the tunnel alive, never time it out.
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 4;
+    config.inactivity_timeout = None;
+    config.nodelay = true;
+    let mut session = match client::connect_stream(Arc::new(config), sock, handler).await {
         Ok(s) => s,
         Err(e) => {
             if let Some(reason) = refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
