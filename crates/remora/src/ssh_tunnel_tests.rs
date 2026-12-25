@@ -201,12 +201,11 @@ fn lab_with_key(name: &str, passphrase: Option<&str>) -> Lab {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let config = Arc::new(server::Config {
-                keys: vec![host_key],
-                auth_rejection_time: Duration::from_millis(10),
-                auth_rejection_time_initial: Some(Duration::ZERO),
-                ..server::Config::default()
-            });
+            let mut config = server::Config::default();
+            config.keys = vec![host_key];
+            config.auth_rejection_time = Duration::from_millis(10);
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            let config = Arc::new(config);
             let listener = tokio::net::TcpListener::from_std(ssh).unwrap();
             while let Ok((sock, _)) = listener.accept().await {
                 let config = config.clone();
@@ -299,6 +298,35 @@ fn trusts_a_new_key_once_and_carries_the_stream() {
     echo_through(&c, lab.echo_port).unwrap();
     assert_eq!(asked.lock().unwrap().len(), 1);
     assert_eq!(lab.opened.load(Ordering::SeqCst), 2);
+}
+
+/// russh makes every algorithm a crate feature: a missing one still compiles
+/// but no longer reaches servers that need it.
+#[test]
+fn offers_the_algorithms_common_servers_need() {
+    let offered = russh::Preferred::default();
+    let kex: Vec<&str> = offered.kex.iter().map(AsRef::as_ref).collect();
+    for name in [
+        "mlkem768x25519-sha256",
+        "curve25519-sha256",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+    ] {
+        assert!(kex.contains(&name), "{name} is not in {kex:?}");
+    }
+    let ciphers: Vec<&str> = offered.cipher.iter().map(AsRef::as_ref).collect();
+    for name in [
+        "chacha20-poly1305@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes256-ctr",
+        "aes128-ctr",
+    ] {
+        assert!(ciphers.contains(&name), "{name} is not in {ciphers:?}");
+    }
+    let keys: Vec<&str> = offered.key.iter().map(|k| k.as_str()).collect();
+    for name in ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512"] {
+        assert!(keys.contains(&name), "{name} is not in {keys:?}");
+    }
 }
 
 #[test]

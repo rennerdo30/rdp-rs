@@ -52,7 +52,7 @@ zeroize = "1.9"
 # Import from mRemoteNG and RDCMan: XML without DTD entity expansion, and
 # mRemoteNG's password scheme (PBKDF2-HMAC-SHA1 from ring, AES-256-GCM with a
 # 16-byte nonce).
-quick-xml = "0.42"
+quick-xml = "0.43"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 ring = "0.17"
 # WHATWG URL parsing for the helper's link requests (re-serialized, ASCII
@@ -60,7 +60,18 @@ ring = "0.17"
 url = "2.5.8"
 # RDP through an SSH jump host (RDP-88): pure-Rust SSH with ring for its
 # crypto (no C toolchain beyond ring's), on a small tokio runtime per tunnel.
-russh = { version = "0.65.2", default-features = false, features = ["ring", "rsa"] }
+# Since 0.66 every algorithm is a feature: this list is what Remora offers a
+# jump host (checked by `offers_the_algorithms_common_servers_need`).
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -69,7 +80,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # The system folder picker (IFileOpenDialog) for shared folders.
 rfd = { version = "0.18.0", default-features = false }
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Devices_Communication",
     "Win32_Foundation",
     "Win32_Globalization",
