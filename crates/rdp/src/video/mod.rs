@@ -53,6 +53,7 @@ use crate::dvc::{DvcOut, DynamicChannel};
 use crate::error::Result;
 use crate::framebuffer::{Damage, Framebuffer};
 use crate::gfx::h264::{H264Decoder, H264Factory, Yuv420Frame};
+use crate::gfx::yuv::{ChromaRows, Matrix, convert_row};
 use crate::trace;
 
 use geometry::{Area, GeometryPacket, MappedGeometry};
@@ -109,12 +110,19 @@ pub struct VideoStats {
 /// R = 1.164 (Y - 16) + 1.596 (V - 128)
 /// G = 1.164 (Y - 16) - 0.392 (U - 128) - 0.813 (V - 128)
 /// B = 1.164 (Y - 16) + 2.017 (U - 128)
+const BT601: Matrix = Matrix {
+    black: 16,
+    y: 298,
+    rv: 409,
+    gu: 100,
+    gv: 208,
+    bu: 516,
+    round: 128,
+};
+
+/// One pixel in the colours of MS-RDPEVOR samples, as 0x00RRGGBB.
 pub fn rgb601(y: u8, u: u8, v: u8) -> u32 {
-    let c = 298 * (i32::from(y) - 16);
-    let d = i32::from(u) - 128;
-    let e = i32::from(v) - 128;
-    let clamp = |x: i32| ((x + 128) >> 8).clamp(0, 255) as u32;
-    clamp(c + 409 * e) << 16 | clamp(c - 100 * d - 208 * e) << 8 | clamp(c + 516 * d)
+    BT601.pixel(y, u, v)
 }
 
 /// True when `b` starts with an Annex B start code (00 00 01 or
@@ -178,19 +186,21 @@ pub fn paint_frame(
             ((2 * dx + 1) * sw / (2 * pw)).min(sw - 1)
         })
         .collect();
+    // The picture's rows are converted once and then stretched: a scaled-up
+    // video uses each of them several times.
+    let mut chroma = ChromaRows::default();
+    let mut line = vec![0u32; sw];
+    let mut held = None;
     for y in area.y..area.y + area.h {
         let dy = (y as i64 - py).clamp(0, ph as i64 - 1) as usize;
         let sy = ((2 * dy + 1) * sh / (2 * ph)).min(sh - 1);
+        if held != Some(sy) {
+            convert_row(&BT601, frame, &mut chroma, sy, 0, sw, &mut line);
+            held = Some(sy);
+        }
         let row = &mut fb.pixels[y * fb.width + area.x..y * fb.width + area.x + area.w];
-        let luma = &frame.y[sy * frame.y_stride..];
-        let cy = sy / 2;
         for (px, &sx) in row.iter_mut().zip(&cols) {
-            let cx = sx / 2;
-            *px = rgb601(
-                luma[sx],
-                frame.chroma(false, cx, cy),
-                frame.chroma(true, cx, cy),
-            );
+            *px = line[sx];
         }
     }
 }
