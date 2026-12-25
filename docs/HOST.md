@@ -79,8 +79,10 @@ until the next frame tick, handles them, and at the tick asks the capturer
 for a frame (no wait), copies the damaged 64 x 64 cells into its shadow copy
 and sends only the cells whose pixels changed, plus any area the client asked
 for again. After a picture the next tick is a thirtieth of a second away;
-while nothing changes the host looks again every 5 ms, so what a key press
-changes is on its way at once. Nothing is sent while Suppress
+while the capturer has nothing new the host looks again every 5 ms, so what a
+key press changes is on its way at once. When pictures take longer than their
+interval, waiting input is handled first, for at most one interval (`Pace`).
+Nothing is sent while Suppress
 Output is in force. Input goes to the `InputSink` as it arrives; a button
 event at a new position moves the pointer first. The sink is told when a
 session becomes active (`session_started`, before any input), so that it can
