@@ -10,6 +10,7 @@
 //! - [`pdu`]: the graphics PDUs (2.2.1 - 2.2.4).
 //! - [`surface`]: surfaces, bitmap cache and the output buffer (3.3.1).
 //! - [`h264`]: the H.264 decoder interface and colour conversion (3.3.8.3).
+//! - [`yuv`]: YUV to RGB by rows, for every H.264 picture.
 //! - [`avc444`]: the AVC444 and AVC444v2 view combination (3.3.8.3.2,
 //!   3.3.8.3.3).
 //! - [`clearcodec`]: ClearCodec and its caches (2.2.4.1, 3.3.8.1), with the
@@ -37,6 +38,7 @@ pub mod progressive;
 pub mod rfx;
 pub mod rfx_msg;
 pub mod surface;
+pub mod yuv;
 pub mod zgfx;
 
 #[cfg(test)]
@@ -47,6 +49,10 @@ mod clearcodec_tests;
 mod progressive_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod yuv_tests;
+#[cfg(test)]
+mod zgfx_tests;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -247,6 +253,14 @@ pub fn graphics(h264: Option<Box<dyn H264Decoder>>) -> (GraphicsChannel, GfxHand
 
 fn area(r: &Rect16) -> Area {
     Area::new(r.left as usize, r.top as usize, r.width(), r.height())
+}
+
+/// Whether `outer` covers all of `inner`.
+fn contains(outer: &Rect16, inner: &Rect16) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
 }
 
 impl GraphicsChannel {
@@ -555,7 +569,7 @@ impl GraphicsChannel {
             return Ok(());
         }
         let avc = pdu::parse_avc420(data)?;
-        self.main_view(id, dest, &avc)
+        self.main_view(id, dest, &avc, true).map(|_| ())
     }
 
     /// AVC444 (2.2.4.5) or AVC444v2 (2.2.4.6). A YUV420 subframe paints its
@@ -569,11 +583,21 @@ impl GraphicsChannel {
         }
         match pdu::parse_avc444(data)? {
             pdu::Avc444::Both { luma, chroma } => {
-                self.main_view(id, dest, &luma)?;
-                self.aux_view(id, dest, &chroma, layout)
+                // What the combined picture paints over is not painted as
+                // 4:2:0 first, unless no combined picture comes out.
+                let covered = luma
+                    .regions
+                    .iter()
+                    .all(|l| chroma.regions.iter().any(|c| contains(c, l)));
+                let decoded = self.main_view(id, dest, &luma, !covered)?;
+                let combined = self.aux_view(id, dest, &chroma, layout);
+                if covered && decoded && !matches!(combined, Ok(true)) {
+                    self.paint_main(dest, &luma.regions);
+                }
+                combined.map(|_| ())
             }
-            pdu::Avc444::Luma(luma) => self.main_view(id, dest, &luma),
-            pdu::Avc444::Chroma(chroma) => self.aux_view(id, dest, &chroma, layout),
+            pdu::Avc444::Luma(luma) => self.main_view(id, dest, &luma, true).map(|_| ()),
+            pdu::Avc444::Chroma(chroma) => self.aux_view(id, dest, &chroma, layout).map(|_| ()),
         }
     }
 
@@ -591,17 +615,10 @@ impl GraphicsChannel {
     }
 
     /// A YUV420 picture: painted as 4:2:0 and kept as the main view.
-    fn main_view(&mut self, id: u16, dest: Rect16, avc: &Avc420) -> Result<()> {
+    fn main_view(&mut self, id: u16, dest: Rect16, avc: &Avc420, paint: bool) -> Result<bool> {
         let Some(frame) = self.decode(avc)? else {
-            return Ok(());
+            return Ok(false);
         };
-        self.paint(
-            id,
-            dest,
-            &avc.regions,
-            (frame.width, frame.height),
-            |x, y| frame.rgb(x, y),
-        );
         let old = self.main_view.replace(MainView {
             surface: id,
             x: dest.left,
@@ -611,7 +628,27 @@ impl GraphicsChannel {
         if let Some(old) = old {
             self.recycle(old.frame);
         }
-        Ok(())
+        if paint {
+            self.paint_main(dest, &avc.regions);
+        }
+        Ok(true)
+    }
+
+    /// Paints `regions` from the kept main view as 4:2:0.
+    fn paint_main(&self, dest: Rect16, regions: &[Rect16]) {
+        let Some(MainView { surface, frame, .. }) = &self.main_view else {
+            return;
+        };
+        let mut chroma = yuv::ChromaRows::default();
+        self.paint(
+            *surface,
+            dest,
+            regions,
+            (frame.width, frame.height),
+            |y, x0, x1, out| {
+                yuv::convert_row(&yuv::GRAPHICS, frame, &mut chroma, y, x0, x1, out);
+            },
+        );
     }
 
     /// A Chroma420 picture: combined with the main view of the same
@@ -622,9 +659,9 @@ impl GraphicsChannel {
         dest: Rect16,
         avc: &Avc420,
         layout: avc444::Layout,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(aux) = self.decode(avc)? else {
-            return Ok(());
+            return Ok(false);
         };
         let main = match self.main_view.take() {
             Some(m)
@@ -637,15 +674,23 @@ impl GraphicsChannel {
             other => {
                 self.main_view = other;
                 trace!("gfx: AVC444 chroma subframe without a matching main view dropped");
-                return Ok(());
+                return Ok(false);
             }
         };
-        self.paint(id, dest, &avc.regions, (aux.width, aux.height), |x, y| {
-            avc444::rgb444(&main.frame, &aux, layout, x, y)
-        });
+        let mut rows = avc444::CombinedRows::default();
+        self.paint(
+            id,
+            dest,
+            &avc.regions,
+            (aux.width, aux.height),
+            |y, x0, x1, out| {
+                let (u, v) = rows.row(&main.frame, &aux, layout, y, x0, x1);
+                yuv::GRAPHICS.row(main.frame.luma(y, x0, x1 - x0), u, v, out);
+            },
+        );
         self.main_view = Some(main);
         self.recycle(aux);
-        Ok(())
+        Ok(true)
     }
 
     /// Hands a picture's memory back to the decoder.
@@ -657,38 +702,45 @@ impl GraphicsChannel {
 
     /// Copies the region rectangles (surface coordinates inside `dest`)
     /// from a decoded picture of `size` whose origin is the top-left corner
-    /// of `dest`; `rgb` gives the picture's pixel at (x, y).
+    /// of `dest`; `row(y, x0, x1, out)` writes the picture's pixels
+    /// `x0..x1` of row `y`, straight into the surface.
     fn paint(
         &self,
         id: u16,
         dest: Rect16,
         regions: &[Rect16],
         size: (usize, usize),
-        rgb: impl Fn(usize, usize) -> u32,
+        mut row: impl FnMut(usize, usize, usize, &mut [u32]),
     ) {
         let mut st = self.state();
-        if st.surface(id).is_none() {
+        let Some(surface) = st.surface_mut(id) else {
             trace!("gfx: AVC for unknown surface {id}");
             return;
-        }
+        };
+        let mut painted = Vec::with_capacity(regions.len());
         let (dx, dy) = (dest.left as usize, dest.top as usize);
         for r in regions {
-            // Region ∩ destRect ∩ decoded picture.
+            // Region ∩ destRect ∩ decoded picture ∩ surface.
             let left = r.left.max(dest.left) as usize;
             let top = r.top.max(dest.top) as usize;
-            let right = (r.right.min(dest.right) as usize).min(dx + size.0);
-            let bottom = (r.bottom.min(dest.bottom) as usize).min(dy + size.1);
+            let right = (r.right.min(dest.right) as usize)
+                .min(dx + size.0)
+                .min(surface.width);
+            let bottom = (r.bottom.min(dest.bottom) as usize)
+                .min(dy + size.1)
+                .min(surface.height);
             if right <= left || bottom <= top {
                 continue;
             }
-            let (w, h) = (right - left, bottom - top);
-            let mut px = Vec::with_capacity(w * h);
-            for y in top - dy..bottom - dy {
-                for x in left - dx..right - dx {
-                    px.push(rgb(x, y));
-                }
+            for y in top..bottom {
+                let at = y * surface.width;
+                let out = &mut surface.pixels[at + left..at + right];
+                row(y - dy, left - dx, right - dx, out);
             }
-            st.blit(id, Area::new(left, top, w, h), &px, w);
+            painted.push(Area::new(left, top, right - left, bottom - top));
+        }
+        for a in painted {
+            st.mark(id, a);
         }
     }
 }

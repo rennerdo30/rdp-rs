@@ -414,11 +414,35 @@ impl Reconstructor {
     /// and inverse transforms them into a 64x64 plane of 11.5 fixed-point
     /// samples in `plane`.
     pub fn component(&mut self, coeffs: &[i16], quant: &Quant, layout: &Layout, plane: &mut [i32]) {
+        #[cfg(target_arch = "x86_64")]
+        if super::yuv::avx2() {
+            // SAFETY: the CPU has AVX2, all this function needs.
+            return unsafe { self.component_avx2(coeffs, quant, layout, plane) };
+        }
+        self.component_any(coeffs, quant, layout, plane);
+    }
+
+    /// [`Reconstructor::component_any`] compiled for AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn component_avx2(
+        &mut self,
+        coeffs: &[i16],
+        quant: &Quant,
+        layout: &Layout,
+        plane: &mut [i32],
+    ) {
+        self.component_any(coeffs, quant, layout, plane);
+    }
+
+    #[inline(always)]
+    fn component_any(&mut self, coeffs: &[i16], quant: &Quant, layout: &Layout, plane: &mut [i32]) {
         plane[..COEFFS].copy_from_slice(&self.levels(coeffs, quant, layout, 3)[..COEFFS]);
     }
 
     /// The first `count` inverse levels; returns the last level's output
     /// (LL2, LL1 or the plane, row stride = its width).
+    #[inline(always)]
     pub(crate) fn levels(
         &mut self,
         coeffs: &[i16],
@@ -457,6 +481,7 @@ impl Reconstructor {
     /// One 2-D level: horizontal lifting of (LL, HL) into `lo` and (LH, HH)
     /// into `hi`, then vertical lifting of the rows into `out`
     /// (`len` x `len`, row stride `len`).
+    #[inline(always)]
     fn level(&mut self, lv: Level, hl: usize, lh: usize, hh: usize) {
         let Level { nl, nh, pad, len } = lv;
         let band = &self.band;
@@ -527,6 +552,23 @@ fn high_row<'a>(
 /// B = Y + 1.769905 Cb, clamped to 0..=255. Coefficients carry 14 fraction
 /// bits; inputs are clamped to +-2^15 so nothing overflows.
 pub fn ycbcr_to_rgb(y: &[i32], cb: &[i32], cr: &[i32], out: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    if super::yuv::avx2() {
+        // SAFETY: the CPU has AVX2, all this function needs.
+        return unsafe { ycbcr_avx2(y, cb, cr, out) };
+    }
+    ycbcr_any(y, cb, cr, out);
+}
+
+/// [`ycbcr_any`] compiled for AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn ycbcr_avx2(y: &[i32], cb: &[i32], cr: &[i32], out: &mut [u32]) {
+    ycbcr_any(y, cb, cr, out);
+}
+
+#[inline(always)]
+fn ycbcr_any(y: &[i32], cb: &[i32], cr: &[i32], out: &mut [u32]) {
     const LIM: i32 = 1 << 15;
     const SHIFT: i32 = 14 + 5;
     const ROUND: i32 = 1 << (SHIFT - 1);

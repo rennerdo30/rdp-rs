@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -105,6 +105,9 @@ pub struct Worker {
     /// taken for the new one's (RDP-55).
     pub serial: u64,
     pub tx: Sender<Cmd>,
+    /// Ends the session's wait for the server once it is connected, so that
+    /// a command is handled at once.
+    waker: Arc<OnceLock<rdp::Waker>>,
     pub shared: Arc<Mutex<Shared>>,
     /// True while a Frame event is in flight, so the worker sends at most one.
     pub notified: Arc<AtomicBool>,
@@ -148,7 +151,14 @@ impl Worker {
     }
 
     pub fn close(&mut self) {
-        let _ = self.tx.send(Cmd::Close);
+        self.command(Cmd::Close);
+    }
+
+    fn command(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+        if let Some(w) = self.waker.get() {
+            w.wake();
+        }
     }
 
     /// Whether an event carrying this serial came from this worker.
@@ -158,7 +168,7 @@ impl Worker {
 
     pub fn send(&self, events: Vec<InputEvent>) {
         if !events.is_empty() {
-            let _ = self.tx.send(Cmd::Input(events));
+            self.command(Cmd::Input(events));
         }
     }
 }
@@ -184,6 +194,8 @@ pub fn spawn(
     let notified = Arc::new(AtomicBool::new(false));
     let recorder = Arc::new(Mutex::new(None));
     let audio_tap = crate::controls::take_channel_audio_tap(&channels);
+    let waker = Arc::new(OnceLock::new());
+    let wake = waker.clone();
     let (s, n, r, tap) = (
         shared.clone(),
         notified.clone(),
@@ -195,11 +207,12 @@ pub fn spawn(
     let emit: Emit = Arc::new(Mutex::new(emit));
     let thread = std::thread::Builder::new()
         .name("rdp-session".into())
-        .spawn(move || run(cfg, channels, rx, s, n, r, tap, emit))
+        .spawn(move || run(cfg, channels, rx, s, n, r, tap, emit, wake))
         .expect("spawn session thread");
     Worker {
         serial,
         tx,
+        waker,
         shared,
         notified,
         thread: Some(thread),
@@ -235,6 +248,7 @@ fn run(
     recorder: Arc<Mutex<Option<Recorder>>>,
     audio_tap: Option<crate::audio::AudioTap>,
     shared_emit: Emit,
+    waker: Arc<OnceLock<rdp::Waker>>,
 ) {
     let _clear_audio_tap = ClearAudioTap(audio_tap);
     let emit = |ev| (shared_emit.lock().unwrap_or_else(|p| p.into_inner()))(ev);
@@ -275,6 +289,7 @@ fn run(
             return emit(failed(&e, step));
         }
     };
+    let _ = waker.set(client.waker());
     {
         let fb = client.framebuffer();
         let mut s = shared.lock().unwrap();

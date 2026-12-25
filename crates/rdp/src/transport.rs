@@ -14,7 +14,8 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -38,11 +39,42 @@ fn is_reset(e: &io::Error) -> bool {
     )
 }
 
-/// What the reader thread sends.
+/// What the session waits for: the reader thread's messages, and wake-ups.
 enum Incoming {
     Data(Vec<u8>),
     Closed,
     Failed(io::Error),
+    /// [`Waker::wake`]: nothing arrived, but the session has work to do.
+    Wake,
+}
+
+/// The reader thread's end of the channel. Whatever ends the thread, the
+/// session hears that no more data comes ([`Waker`]s keep the channel open).
+struct ReaderEnd(SyncSender<Incoming>);
+
+impl Drop for ReaderEnd {
+    fn drop(&mut self) {
+        let _ = self.0.send(Incoming::Closed);
+    }
+}
+
+/// Ends the session thread's wait for server data, from any thread: input
+/// is then sent at once and not when the wait runs out
+/// ([`crate::Client::waker`]).
+#[derive(Clone)]
+pub struct Waker {
+    tx: SyncSender<Incoming>,
+    /// A wake-up is in the channel already.
+    pending: Arc<AtomicBool>,
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        // A full channel is data to read, so the session is not waiting.
+        if !self.pending.swap(true, Ordering::AcqRel) && self.tx.try_send(Incoming::Wake).is_err() {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The write side of the byte stream under the RDP connection.
@@ -63,6 +95,11 @@ const READER_QUEUE_CAP: usize = 64;
 /// Bytes from the socket, read on a thread of their own.
 struct Reader {
     rx: Receiver<Incoming>,
+    /// Taken from `rx` behind the data and not handled yet.
+    next: Option<Incoming>,
+    waker: Waker,
+    /// A wake-up arrived since the last [`Framer::take_woken`].
+    woken: bool,
     /// Received bytes not yet consumed (by TLS, which takes them in pieces).
     pending: Vec<u8>,
     /// Read cursor into `pending`.
@@ -75,27 +112,40 @@ struct Reader {
 impl Reader {
     fn spawn(sock: Box<dyn Read + Send>) -> Reader {
         let (tx, rx) = sync_channel(READER_QUEUE_CAP);
+        let reader = Reader::over(tx.clone(), rx);
         std::thread::Builder::new()
             .name("rdp-socket-read".into())
             .spawn(move || {
+                let tx = ReaderEnd(tx);
                 let mut sock = sock;
                 let mut tmp = vec![0u8; 64 * 1024];
                 loop {
                     let msg = match sock.read(&mut tmp) {
-                        Ok(0) => Incoming::Closed,
+                        Ok(0) => return,
                         Ok(n) => Incoming::Data(tmp[..n].to_vec()),
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => Incoming::Failed(e),
                     };
                     let last = !matches!(msg, Incoming::Data(_));
-                    if tx.send(msg).is_err() || last {
+                    if tx.0.send(msg).is_err() || last {
                         return;
                     }
                 }
             })
             .expect("spawn socket reader");
+        reader
+    }
+
+    /// The session's end of the channel `tx` sends on.
+    fn over(tx: SyncSender<Incoming>, rx: Receiver<Incoming>) -> Reader {
         Reader {
             rx,
+            next: None,
+            waker: Waker {
+                tx,
+                pending: Arc::default(),
+            },
+            woken: false,
             pending: Vec::new(),
             pending_off: 0,
             closed: false,
@@ -128,7 +178,8 @@ impl Reader {
         n
     }
 
-    /// Waits up to `wait` for bytes in `pending`. Ok(false): nothing came.
+    /// Waits up to `wait` for bytes in `pending`. Ok(false): nothing came,
+    /// or a [`Waker`] ended the wait.
     fn fill(&mut self, wait: Duration) -> Result<bool> {
         if self.has_pending() {
             return Ok(true);
@@ -136,21 +187,36 @@ impl Reader {
         if self.closed {
             return Err(Error::ConnectionLost("connection closed by server".into()));
         }
-        let msg = match self.rx.recv_timeout(wait) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => return Ok(false),
-            Err(RecvTimeoutError::Disconnected) => Incoming::Closed,
+        let msg = match self.next.take() {
+            Some(m) => m,
+            None => match self.rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => return Ok(false),
+                Err(RecvTimeoutError::Disconnected) => Incoming::Closed,
+            },
         };
         match msg {
             Incoming::Data(d) => {
                 self.pending = d;
                 self.pending_off = 0;
                 // Take whatever else already arrived in the same go.
-                while let Ok(Incoming::Data(more)) = self.rx.try_recv() {
-                    self.pending.extend_from_slice(&more);
+                while let Ok(m) = self.rx.try_recv() {
+                    match m {
+                        Incoming::Data(more) => self.pending.extend_from_slice(&more),
+                        m => {
+                            self.next = Some(m);
+                            break;
+                        }
+                    }
                 }
                 self.received += self.pending.len() as u64;
                 Ok(true)
+            }
+            Incoming::Wake => {
+                // Cleared first: a wake-up from here on is a new one.
+                self.waker.pending.store(false, Ordering::Release);
+                self.woken = true;
+                Ok(false)
             }
             Incoming::Closed => {
                 self.closed = true;
@@ -232,6 +298,16 @@ impl Framer {
             sent: 0,
             tcp: None,
         }
+    }
+
+    /// Ends this framer's waits from other threads.
+    pub fn waker(&self) -> Waker {
+        self.reader.waker.clone()
+    }
+
+    /// Whether a [`Waker`] ended a wait since the last call.
+    pub fn take_woken(&mut self) -> bool {
+        std::mem::take(&mut self.reader.woken)
     }
 
     /// How long one read waits for data before reporting none.
@@ -567,16 +643,88 @@ mod tests {
         panic!("reader thread did not exit after Reader drop");
     }
 
+    /// Longer than any wait that is meant to end early.
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_wake_up_ends_the_wait_without_data() {
+        let (tx, rx) = sync_channel(4);
+        let mut reader = Reader::over(tx, rx);
+        let waker = reader.waker.clone();
+        let start = Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            waker.wake();
+        });
+        assert!(!reader.fill(LONG).unwrap());
+        assert!(start.elapsed() < LONG / 2);
+        assert!(std::mem::take(&mut reader.woken));
+        t.join().unwrap();
+        // One wake-up ends one wait.
+        assert!(!reader.fill(Duration::from_millis(1)).unwrap());
+        assert!(!reader.woken);
+    }
+
+    #[test]
+    fn wake_ups_do_not_pile_up() {
+        let (tx, rx) = sync_channel(4);
+        let mut reader = Reader::over(tx.clone(), rx);
+        for _ in 0..100 {
+            reader.waker.wake();
+        }
+        // Room for the reader thread's data is left.
+        assert!(tx.try_send(Incoming::Data(b"x".to_vec())).is_ok());
+        assert!(!reader.fill(LONG).unwrap());
+        assert!(reader.fill(LONG).unwrap());
+        assert_eq!(reader.unconsumed(), b"x");
+        // A full channel loses the wake-up, but not later ones.
+        for _ in 0..4 {
+            tx.try_send(Incoming::Data(b"y".to_vec())).unwrap();
+        }
+        reader.waker.wake();
+        reader.consume(1);
+        assert!(reader.fill(LONG).unwrap());
+        assert_eq!(reader.unconsumed(), b"yyyy");
+        reader.consume(4);
+        reader.woken = false;
+        reader.waker.wake();
+        assert!(!reader.fill(LONG).unwrap());
+        assert!(reader.woken);
+    }
+
+    #[test]
+    fn what_comes_behind_data_is_not_lost() {
+        let (tx, rx) = sync_channel(8);
+        let mut reader = Reader::over(tx.clone(), rx);
+        tx.send(Incoming::Data(b"ab".to_vec())).unwrap();
+        reader.waker.wake();
+        tx.send(Incoming::Data(b"cd".to_vec())).unwrap();
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        tx.send(Incoming::Failed(reset)).unwrap();
+        assert!(reader.fill(LONG).unwrap());
+        assert_eq!(reader.unconsumed(), b"ab");
+        reader.consume(2);
+        assert!(!reader.fill(LONG).unwrap());
+        assert!(reader.woken);
+        assert!(reader.fill(LONG).unwrap());
+        assert_eq!(reader.unconsumed(), b"cd");
+        reader.consume(2);
+        let e = reader.fill(LONG).unwrap_err();
+        assert!(e.to_string().contains("reset"), "{e}");
+    }
+
+    #[test]
+    fn the_end_of_the_stream_is_heard_while_a_waker_lives() {
+        let mut reader = Reader::spawn(Box::new(io::empty()));
+        let _waker = reader.waker.clone();
+        assert!(matches!(reader.fill(LONG), Err(Error::ConnectionLost(_))));
+    }
+
     #[test]
     fn reader_cursor_consumes_without_shifting_and_resets() {
-        let (_tx, rx) = sync_channel(1);
-        let mut reader = Reader {
-            rx,
-            pending: b"abcdef".to_vec(),
-            pending_off: 0,
-            closed: false,
-            received: 6,
-        };
+        let (tx, rx) = sync_channel(1);
+        let mut reader = Reader::over(tx, rx);
+        reader.pending = b"abcdef".to_vec();
         assert!(reader.has_pending());
         assert_eq!(reader.unconsumed(), b"abcdef");
 

@@ -769,3 +769,81 @@ fn clipboard_disabled_exchanges_nothing() {
     assert!(client_clip.lock().unwrap().writes.is_empty());
     client.disconnect();
 }
+
+/// How long input waits, as a session has it: another thread hands the event
+/// to the thread that polls the client. Prints the time until the host's sink
+/// has it, and until the client shows the picture it caused.
+#[test]
+#[ignore = "a measurement (about 8 s): run with --ignored --nocapture"]
+fn input_latency() {
+    const ROUNDS: usize = 120;
+    let host = start_host("latency");
+    let mut client = Client::connect(&client_config(&host, PASSWORD)).unwrap();
+    let want = expected_picture();
+    poll_until(&mut client, "the first full frame", |c| {
+        c.is_active() && c.framebuffer().pixels == want
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<InputEvent>>();
+    let painted = Arc::new(Mutex::new(None::<Instant>));
+    let shown = painted.clone();
+    let waker = client.waker();
+    let session = std::thread::spawn(move || {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(e) => client.send_input(&e).unwrap(),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            if !client
+                .poll(Duration::from_millis(4))
+                .unwrap()
+                .damage
+                .is_empty()
+            {
+                shown.lock().unwrap().get_or_insert_with(Instant::now);
+            }
+        }
+    });
+    let (mut to_host, mut to_picture) = (Vec::new(), Vec::new());
+    for i in 0..ROUNDS {
+        // Quiet in between, for a time that does not beat with the frames.
+        std::thread::sleep(Duration::from_millis(40 + (i * 7 % 23) as u64));
+        let before = host.log.lock().unwrap().len();
+        *painted.lock().unwrap() = None;
+        let start = Instant::now();
+        tx.send(vec![InputEvent::Key {
+            scancode: 0x1E + (i % 8) as u8,
+            extended: false,
+            down: true,
+        }])
+        .unwrap();
+        waker.wake();
+        while host.log.lock().unwrap().len() == before {
+            assert!(start.elapsed() < Duration::from_secs(5), "input lost");
+            std::thread::yield_now();
+        }
+        to_host.push(start.elapsed());
+        let at = loop {
+            if let Some(t) = *painted.lock().unwrap() {
+                break t;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no picture");
+            std::thread::yield_now();
+        };
+        to_picture.push(at.saturating_duration_since(start));
+    }
+    drop(tx);
+    session.join().unwrap();
+    for (what, mut v) in [("host", to_host), ("picture", to_picture)] {
+        v.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        println!(
+            "input to {what}: median {:.2} ms, 95 % {:.2} ms, worst {:.2} ms",
+            ms(v[v.len() / 2]),
+            ms(v[v.len() * 95 / 100]),
+            ms(v[v.len() - 1])
+        );
+    }
+}
