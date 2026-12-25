@@ -338,10 +338,10 @@ fn capability(confirm: &[u8], ty: u16, len: u16) -> usize {
     at[0]
 }
 
-/// The bitmap flags of what a session sends for one flat and one noisy tile
-/// to a client whose Confirm Active went through `edit`, and whether any
-/// update was fragmented.
-fn bitmap_flags(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, bool) {
+/// What a session sends for one flat and one noisy tile to a client whose
+/// Confirm Active went through `edit`: the flags of each bitmap, the first
+/// byte of the first one's data, and whether any update was fragmented.
+fn bitmaps(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, u8, bool) {
     let mut s = session();
     s.cfg.compression = compression;
     let _ = up_to_logon(&mut s);
@@ -392,6 +392,7 @@ fn bitmap_flags(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, bo
     let mut reassembler = crate::fastpath::Reassembler::default();
     let mut bulk = Decompressor::default();
     let mut flags = Vec::new();
+    let mut first = None;
     for p in &pdus {
         for (_, data) in reassembler.feed(p, &mut bulk).unwrap() {
             crate::codec::draw_bitmap_update(&data, &mut fb, &mut Vec::new()).unwrap();
@@ -399,6 +400,7 @@ fn bitmap_flags(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, bo
             while at < data.len() {
                 let field = |o: usize| u16::from_le_bytes([data[at + o], data[at + o + 1]]);
                 flags.push(field(14));
+                first.get_or_insert(data[at + 18]);
                 at += 18 + usize::from(field(16));
             }
         }
@@ -410,7 +412,8 @@ fn bitmap_flags(compression: bool, edit: impl Fn(&mut Vec<u8>)) -> (Vec<u16>, bo
         .map(|p| u32::from_le_bytes(*p) & 0x00FF_FFFF)
         .collect();
     assert!(fb.pixels == want, "the picture arrives as it was");
-    (flags, pdus.iter().any(|p| p[3] >> 4 != 0))
+    let fragmented = pdus.iter().any(|p| p[3] >> 4 != 0);
+    (flags, first.unwrap(), fragmented)
 }
 
 #[test]
@@ -418,29 +421,29 @@ fn bitmaps_are_sent_the_way_the_client_takes_them() {
     const COMPRESSED: u16 = 0x0001;
     const NO_HEADER: u16 = 0x0400;
     let as_is = |_: &mut Vec<u8>| {};
-    let (flags, _) = bitmap_flags(true, as_is);
-    assert_eq!(flags[0], COMPRESSED | NO_HEADER);
+    // FormatHeader (MS-RDPEGDI 2.2.2.5.1): RLE 0x10, no alpha plane 0x20.
+    let (flags, format, _) = bitmaps(true, as_is);
+    assert_eq!((flags[0], format), (COMPRESSED | NO_HEADER, 0x30));
     // extraFlags of the General Capability Set without
     // NO_BITMAP_COMPRESSION_HDR: TS_CD_HEADER comes with the data.
-    let (flags, _) = bitmap_flags(true, |c| {
+    let (flags, _, _) = bitmaps(true, |c| {
         let at = capability(c, 1, 24) + 14;
         c[at + 1] &= !0x04;
     });
     assert_eq!(flags[0], COMPRESSED);
     // drawingFlags of the Bitmap Capability Set without
-    // DRAW_ALLOW_SKIP_ALPHA: still compressed, with an alpha plane (the
-    // decoded picture is compared above).
-    let (flags, _) = bitmap_flags(true, |c| {
+    // DRAW_ALLOW_SKIP_ALPHA: still compressed, with an alpha plane.
+    let (flags, format, _) = bitmaps(true, |c| {
         let at = capability(c, 2, 28) + 23;
         assert_eq!(c[at], 0x08);
         c[at] = 0;
     });
-    assert_eq!(flags[0], COMPRESSED | NO_HEADER);
+    assert_eq!((flags[0], format), (COMPRESSED | NO_HEADER, 0x10));
     // Compression switched off: a 64 x 64 bitmap needs two fragments, unless
     // the client sent no Multifragment Update Capability Set (type 26).
-    let (flags, fragmented) = bitmap_flags(false, as_is);
+    let (flags, _, fragmented) = bitmaps(false, as_is);
     assert!(flags == [0, 0] && fragmented);
-    let (flags, fragmented) = bitmap_flags(false, |c| {
+    let (flags, _, fragmented) = bitmaps(false, |c| {
         let at = capability(c, 26, 8);
         c[at] = 0xFF;
     });
