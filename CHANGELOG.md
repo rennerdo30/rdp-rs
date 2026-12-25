@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Dependencies upgraded.** The SSH jump host uses russh 0.67.1, which fixes several security advisories (a host key that changes during a session is refused, limits on what a jump host can open), and still offers the same algorithms and passphrase-protected keys. Also quick-xml 0.43 (limits entity expansion in imported files), tokio 1.55 and the Windows bindings 0.101 (RDP-120).
+
 ## 1.1.0-beta.2
 
 - **Fixed: Lock now locks open sessions too.** Locking Remora (the Lock button, the command palette or the idle auto-lock) used to lock only the Connections page: open session tabs stayed in the strip and could be clicked, with their picture and keyboard. Now the unlock card covers the whole window: session tabs leave the strip, no session picture is drawn, no click, key or shortcut (Ctrl+Tab, the palette) reaches a session, full screen ends, and monitor, detached and RemoteApp windows hide. Sessions keep running behind the lock; unlocking with the master password brings back the session that was in front and the hidden windows (RDP-119).
