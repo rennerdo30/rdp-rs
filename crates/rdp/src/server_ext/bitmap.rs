@@ -2,15 +2,13 @@
 //! 2.2.9.1.1.3.1.2) with 32 bpp Planar RLE compression (MS-RDPEGDI 2.2.2.5.1,
 //! 3.1.9) and automatic uncompressed bottom-up fallback.
 
-use crate::codec::planar_enc::encode_bgra_if_smaller;
+use crate::codec::planar_enc::{encode_bgra_if_smaller, encode_bgrx_with_alpha};
 use crate::cursor::Put;
 use crate::error::{Error, Result, proto};
 use crate::fastpath::UPDATETYPE_BITMAP;
+pub use crate::server::output::MAX_FASTPATH_PDU;
 use crate::server::output::{Tile, fastpath_update};
 
-/// Strict 2-byte PER fast-path length cap (`0x3FFF = 16,383` bytes) per
-/// MS-RDPBCGR 2.2.9.1.2 (`fpOutputHeader` + `length1`/`length2` encoding).
-pub const MAX_FASTPATH_PDU: usize = 0x3FFF;
 /// Fixed header bytes before `updateData`: `fpOutputHeader` (1) + `length` (2)
 /// + `updateHeader` (1) + `size` (2) (MS-RDPBCGR 2.2.9.1.2 / 2.2.9.1.2.1).
 pub const FASTPATH_HEADER_LEN: usize = 6;
@@ -26,6 +24,15 @@ pub const BITMAP_COMPRESSION: u16 = 0x0001;
 /// (MS-RDPBCGR 2.2.9.1.1.3.1.2.2, negotiated via General Capability `extraFlags`).
 pub const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
 
+/// `TS_UPDATE_BITMAP_DATA` before its rectangles: `updateType` and
+/// `numberRectangles` (MS-RDPBCGR 2.2.9.1.1.3.1.2).
+const UPDATE_HEADER_LEN: usize = 4;
+/// `TS_BITMAP_DATA` before its data (MS-RDPBCGR 2.2.9.1.1.3.1.2.2).
+const RECT_HEADER_LEN: usize = 18;
+/// The largest update: one uncompressed 64 x 64 bitmap.
+pub const MAX_UPDATE: usize =
+    UPDATE_HEADER_LEN + RECT_HEADER_LEN + MAX_TILE_DIM as usize * MAX_TILE_DIM as usize * 4;
+
 /// Options controlling fast-path bitmap encoding (`TS_FP_UPDATE_BITMAP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitmapOptions {
@@ -33,6 +40,13 @@ pub struct BitmapOptions {
     pub planar_rle: bool,
     /// Omit the 8-byte `TS_CD_HEADER` (`NO_BITMAP_COMPRESSION_HDR` negotiated).
     pub no_compression_hdr: bool,
+    /// Leave the alpha plane out (`DRAW_ALLOW_SKIP_ALPHA`, MS-RDPBCGR
+    /// 2.2.7.1.2); a client without that flag gets an opaque one.
+    pub skip_alpha: bool,
+    /// The client puts fragmented updates together (it sent a Multifragment
+    /// Update Capability Set, MS-RDPBCGR 2.2.7.2.6). Otherwise every update
+    /// fits in one PDU.
+    pub fragments: bool,
     /// Maximum encoded fast-path PDU size in bytes (clamped to `<= MAX_FASTPATH_PDU`).
     pub max_pdu_size: usize,
 }
@@ -42,6 +56,8 @@ impl Default for BitmapOptions {
         Self {
             planar_rle: true,
             no_compression_hdr: true,
+            skip_alpha: true,
+            fragments: true,
             max_pdu_size: MAX_FASTPATH_PDU,
         }
     }
@@ -132,13 +148,19 @@ fn encode_planar_payload(
     h: u16,
     bw: u16,
     required_len: usize,
+    skip_alpha: bool,
 ) -> Option<Vec<u8>> {
+    let encode = if skip_alpha {
+        encode_bgra_if_smaller
+    } else {
+        encode_bgrx_with_alpha
+    };
     let wu = usize::from(w);
     let hu = usize::from(h);
     let bwu = usize::from(bw);
     if bw == w {
         let start = usize::from(tile.y) * tile.stride + usize::from(tile.x) * 4;
-        encode_bgra_if_smaller(&tile.pixels[start..required_len], tile.stride, bwu, hu)
+        encode(&tile.pixels[start..required_len], tile.stride, bwu, hu)
     } else {
         let padded_stride = bwu * 4;
         let row_bytes = wu * 4;
@@ -148,7 +170,7 @@ fn encode_planar_payload(
             let dst = row * padded_stride;
             padded[dst..dst + row_bytes].copy_from_slice(&tile.pixels[src..src + row_bytes]);
         }
-        encode_bgra_if_smaller(&padded, padded_stride, bwu, hu)
+        encode(&padded, padded_stride, bwu, hu)
     }
 }
 
@@ -171,7 +193,7 @@ pub fn put_bitmap_data(
 
     if opts.planar_rle {
         let hdr_len = if opts.no_compression_hdr { 0 } else { 8 };
-        if let Some(comp) = encode_planar_payload(tile, w, h, bw, required_len)
+        if let Some(comp) = encode_planar_payload(tile, w, h, bw, required_len, opts.skip_alpha)
             && hdr_len + comp.len() < uncompressed_len
             && hdr_len + comp.len() <= usize::from(u16::MAX)
         {
@@ -211,7 +233,8 @@ pub fn put_bitmap_data(
 /// `opts.max_pdu_size.min(MAX_FASTPATH_PDU)` bytes (default 16,383 bytes). Tiles
 /// larger than 64x64 are split into 64x64 pieces, multiple compressed tiles are
 /// batched per update packet up to the payload limit, and oversized single
-/// uncompressed rectangles are fragmented via `FASTPATH_FRAGMENT_*`.
+/// uncompressed rectangles are fragmented via `FASTPATH_FRAGMENT_*`, or cut
+/// lower when the client takes no fragments (`opts.fragments`).
 pub fn encode_bitmap_updates_with_stats(
     tiles: &[Tile<'_>],
     opts: BitmapOptions,
@@ -222,6 +245,20 @@ pub fn encode_bitmap_updates_with_stats(
             "max fast-path PDU size {max_pdu} smaller than minimum {}",
             FASTPATH_HEADER_LEN + 1
         ));
+    };
+
+    // How high a piece can be and still fit in one PDU uncompressed.
+    let piece_height = if opts.fragments {
+        MAX_TILE_DIM
+    } else {
+        let row = usize::from(MAX_TILE_DIM) * 4;
+        let rows = max_payload.saturating_sub(UPDATE_HEADER_LEN + RECT_HEADER_LEN) / row;
+        if rows == 0 {
+            return proto(format!(
+                "a {max_pdu}-byte fast-path PDU holds no bitmap row"
+            ));
+        }
+        MAX_TILE_DIM.min(rows as u16)
     };
 
     let mut pdus = Vec::new();
@@ -246,13 +283,13 @@ pub fn encode_bitmap_updates_with_stats(
         if clipped_w == 0 || clipped_h == 0 {
             continue;
         }
-        for dy in (0..clipped_h).step_by(usize::from(MAX_TILE_DIM)) {
+        for dy in (0..clipped_h).step_by(usize::from(piece_height)) {
             for dx in (0..clipped_w).step_by(usize::from(MAX_TILE_DIM)) {
                 let piece = Tile {
                     x: tile.x + dx,
                     y: tile.y + dy,
                     w: (clipped_w - dx).min(MAX_TILE_DIM),
-                    h: (clipped_h - dy).min(MAX_TILE_DIM),
+                    h: (clipped_h - dy).min(piece_height),
                     ..*tile
                 };
                 rect_buf.clear();
@@ -509,9 +546,8 @@ mod tests {
     fn with_cd_header_roundtrip() {
         let px = vec![0x42u8; 64 * 64 * 4];
         let opts = BitmapOptions {
-            planar_rle: true,
             no_compression_hdr: false,
-            max_pdu_size: MAX_FASTPATH_PDU,
+            ..BitmapOptions::default()
         };
         let pdus = encode_bitmap_updates(&[tile_of(&px, 64, 64, 0, 0, 64, 64)], opts).unwrap();
         let mut fb = Framebuffer::new(64, 64);
@@ -551,6 +587,70 @@ mod tests {
             assert!(r.0.is_multiple_of(4));
         }
         assert_fb_matches(&fb, &px, w, h);
+    }
+
+    /// A 150 x 70 picture: flat on the left, noise on the right.
+    fn half_noise(w: u16, h: u16) -> Vec<u8> {
+        let mut state = 0x2545_F491u32;
+        let mut px = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let v = if x < w / 2 { 0x0030_60A0 } else { state };
+                px.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn a_client_that_needs_alpha_gets_an_opaque_plane() {
+        let (w, h) = (150u16, 70u16);
+        let px = half_noise(w, h);
+        let opts = BitmapOptions {
+            skip_alpha: false,
+            ..BitmapOptions::default()
+        };
+        let (pdus, stats) =
+            encode_bitmap_updates_with_stats(&[tile_of(&px, w, h, 0, 0, w, h)], opts).unwrap();
+        assert!(stats.compressed_rectangles >= 2);
+        let mut fb = Framebuffer::new(w.into(), h.into());
+        let rects = decode_through_fastpath(&pdus, &mut fb);
+        assert_fb_matches(&fb, &px, w, h);
+        for (bw, bh, _, flags, body) in rects.iter().filter(|r| r.3 != 0) {
+            assert_eq!(*flags, BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR);
+            // FormatHeader (MS-RDPEGDI 2.2.2.5.1): RLE, and NA not set. The
+            // first plane is alpha: 0xFF in every pixel of the first row.
+            assert_eq!(body[0], 0x10);
+            assert_eq!(body[2], 0xFF, "{bw}x{bh}");
+        }
+    }
+
+    #[test]
+    fn a_client_without_reassembly_gets_single_pdus() {
+        let (w, h) = (150u16, 70u16);
+        let px = half_noise(w, h);
+        for planar_rle in [true, false] {
+            let opts = BitmapOptions {
+                planar_rle,
+                fragments: false,
+                ..BitmapOptions::default()
+            };
+            let pdus = encode_bitmap_updates(&[tile_of(&px, w, h, 0, 0, w, h)], opts).unwrap();
+            // updateHeader, high nibble: FASTPATH_FRAGMENT_SINGLE is 0.
+            assert!(pdus.iter().all(|p| p[3] >> 4 == 0));
+            let mut fb = Framebuffer::new(w.into(), h.into());
+            decode_through_fastpath(&pdus, &mut fb);
+            assert_fb_matches(&fb, &px, w, h);
+        }
+        let too_small = BitmapOptions {
+            fragments: false,
+            max_pdu_size: 200,
+            ..BitmapOptions::default()
+        };
+        assert!(encode_bitmap_updates(&[], too_small).is_err());
     }
 
     #[test]

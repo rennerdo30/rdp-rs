@@ -27,9 +27,15 @@ and its security model for users: `crates/remora-host/README.md`.
 - `input`: fast-path input (2.2.8.1.2) and the slow-path Input Event PDU
   (2.2.8.1.1.3): scancode, Unicode, mouse, extended mouse, relative mouse,
   synchronize.
-- `output`: fast-path output PDUs with fragmentation (2.2.9.1.2), uncompressed
-  32 bpp TS_BITMAP_DATA (rows bottom-up, width padded to four), the default
-  system pointer.
+- `output`: fast-path output PDUs with fragmentation (2.2.9.1.2), at most
+  16,383 bytes each (Windows' client ends the session on larger ones), and
+  the default system pointer.
+- `server_ext::bitmap`: the picture as 32 bpp TS_BITMAP_DATA of at most
+  64 x 64, compressed with the planar codec (MS-RDPEGDI 2.2.2.5.1) or raw
+  where that is smaller. The client's Confirm Active decides the form: with or
+  without TS_CD_HEADER (NO_BITMAP_COMPRESSION_HDR), with an opaque alpha plane
+  unless it sets DRAW_ALLOW_SKIP_ALPHA, and in single PDUs when it sent no
+  Multifragment Update Capability Set.
 - `session`: the state machine. It is fed one complete PDU at a time and
   queues the PDUs to send; it reports `Logon`, `Active`, `Input`, `Refresh`,
   `Output` (Suppress Output) and `Closed`. The host decides the logon.
@@ -69,10 +75,14 @@ cannot drift apart silently.
 ### Core loop
 
 One thread per session owns the TLS connection. It waits for client PDUs
-until the next frame tick (at most 30 per second), handles them, and at the
-tick asks the capturer for a frame (no wait), copies the damaged 64 x 64
-cells into its shadow copy and sends only the cells whose pixels changed,
-plus any area the client asked for again. Nothing is sent while Suppress
+until the next frame tick, handles them, and at the tick asks the capturer
+for a frame (no wait), copies the damaged 64 x 64 cells into its shadow copy
+and sends only the cells whose pixels changed, plus any area the client asked
+for again. After a picture the next tick is a thirtieth of a second away;
+while the capturer has nothing new the host looks again every 5 ms, so what a
+key press changes is on its way at once. When pictures take longer than their
+interval, waiting input is handled first, for at most one interval (`Pace`).
+Nothing is sent while Suppress
 Output is in force. Input goes to the `InputSink` as it arrives; a button
 event at a new position moves the pointer first. The sink is told when a
 session becomes active (`session_started`, before any input), so that it can
@@ -209,9 +219,9 @@ buffers are not).
    the clear and mstsc's NLA requirement is met. Optionally Windows accounts
    through SSPI.
 2. The graphics pipeline (MS-RDPEGFX) with H.264 (Media Foundation, VA-API,
-   VideoToolbox) or a lossless codec; until then a compressed bitmap codec
-   (planar or interleaved RLE) to cut bandwidth.
-3. Clipboard (MS-RDPECLIP) and audio output (MS-RDPEA).
+   VideoToolbox) or a lossless codec. Until then the picture is planar
+   compressed bitmaps, which suit user interfaces but not video or photos.
+3. Audio output (MS-RDPEA).
 4. Several monitors (all outputs, Monitor Layout PDU) and desktop resize.
 5. A Windows service that follows the console session and the secure desktop
    (lock screen, UAC), with input for elevated windows.

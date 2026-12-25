@@ -18,6 +18,7 @@ use rdp::gfx::rfx_msg::RfxDecoder;
 use rdp::gfx::zgfx::Zgfx;
 use rdp::gfx::{GraphicsChannel, graphics};
 use rdp::server::Tile;
+use rdp::server_ext::bitmap::{BitmapOptions, encode_bitmap_updates};
 
 /// Time spent on each measurement.
 const BUDGET: Duration = Duration::from_millis(1500);
@@ -364,20 +365,20 @@ fn main() {
 
     println!("host: the whole picture {w}x{h} for the network");
     let size = |pdus: &[Vec<u8>]| pdus.iter().map(Vec::len).sum::<usize>();
-    let mut bytes = 0;
-    let took = best(|| {
-        bytes = size(&rdp::server::output::bitmap_updates(
-            black_box(&cells),
-            256 * 1024,
-        ));
-    });
-    line(
-        "uncompressed",
-        took,
-        &format!("{:.2} MB", bytes as f64 / 1e6),
-    );
-    let took = best(|| {
-        bytes = size(&rdp::server_ext::bitmap::bitmap_updates_planar(black_box(&cells)).unwrap());
-    });
-    line("planar", took, &format!("{:.2} MB", bytes as f64 / 1e6));
+    for (name, planar_rle, skip_alpha) in [
+        ("uncompressed", false, true),
+        ("planar", true, true),
+        ("planar with an alpha plane", true, false),
+    ] {
+        let opts = BitmapOptions {
+            planar_rle,
+            skip_alpha,
+            ..BitmapOptions::default()
+        };
+        let mut bytes = 0;
+        let took = best(|| {
+            bytes = size(&encode_bitmap_updates(black_box(&cells), opts).unwrap());
+        });
+        line(name, took, &format!("{:.2} MB", bytes as f64 / 1e6));
+    }
 }

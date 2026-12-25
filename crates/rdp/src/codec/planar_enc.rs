@@ -23,6 +23,28 @@ pub fn encode_bgra(pixels: &[u8], stride: usize, w: usize, h: usize) -> Vec<u8> 
     encode_bgra_rle(pixels, stride, w, h).unwrap_or_else(|| encode_bgra_raw(pixels, stride, w, h))
 }
 
+/// [`encode_bgra_rle`] with an opaque alpha plane in front, for a client
+/// whose Bitmap Capability Set lacks DRAW_ALLOW_SKIP_ALPHA (MS-RDPBCGR
+/// 2.2.7.1.2): it cannot be sent three planes. `None` when that is not
+/// smaller than uncompressed 32 bpp.
+pub fn encode_bgrx_with_alpha(pixels: &[u8], stride: usize, w: usize, h: usize) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let colour = encode_bgra_rle(pixels, stride, w, h)?;
+    let mut out = Vec::with_capacity(colour.len() + 4 * h);
+    out.push(FORMAT_RLE);
+    // 0xFF everywhere: absolute values first, then rows without a change.
+    let mut row = vec![0xFF; w];
+    encode_scanline(&row, &mut out);
+    row.fill(0);
+    for _ in 1..h {
+        encode_scanline(&row, &mut out);
+    }
+    out.extend_from_slice(&colour[1..]);
+    (out.len() < w * h * 4 && out.len() <= usize::from(u16::MAX)).then_some(out)
+}
+
 /// Encodes top-down 32 bpp BGRA pixels (`B, G, R, unused/alpha`) as an
 /// RLE-compressed `RDP6_BITMAP_STREAM` (`FORMAT_NA | FORMAT_RLE = 0x30`) per
 /// MS-RDPEGDI 2.2.2.5.1 and 3.1.9.

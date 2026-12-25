@@ -15,8 +15,10 @@ version: no NLA, no clipboard, no audio, one monitor, one client at a time.
   Wrong passwords are answered after a delay that doubles per failure (1 s up
   to 30 s), and after 5 failures in a minute the address is refused for the
   rest of that minute.
-- The desktop as uncompressed 32 bpp fast-path bitmap updates of the 64 x 64
-  tiles that changed, at most 30 per second; Refresh Rect and Suppress Output.
+- The desktop as 32 bpp fast-path bitmap updates of the 64 x 64 tiles that
+  changed, at most 30 per second; Refresh Rect and Suppress Output. The tiles
+  are compressed (planar codec, lossless); `compression = "none"` in
+  `host.toml` sends them raw.
 - Keyboard (scancodes and Unicode) and mouse (move, five buttons, vertical
   and horizontal wheel), fast-path and slow-path.
 - Backends: `--demo` (a test pattern that shows the input it receives, on any

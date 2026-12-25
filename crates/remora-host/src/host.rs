@@ -46,6 +46,8 @@ pub struct HostConfig {
     pub write_timeout: Duration,
     /// Whether bidirectional clipboard sharing (`cliprdr`) is enabled.
     pub clipboard: bool,
+    /// Whether the picture is compressed (`compression` in `host.toml`).
+    pub compression: bool,
 }
 
 impl HostConfig {
@@ -56,7 +58,52 @@ impl HostConfig {
             handshake_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             clipboard: false,
+            compression: true,
         }
+    }
+}
+
+/// How soon to look at the screen again when there was no new picture: a
+/// change is on its way after this and not after a whole frame's time.
+const QUIET_LOOK: Duration = Duration::from_millis(5);
+
+/// When the session looks at the screen, and when the client's input goes
+/// first.
+struct Pace {
+    /// The time between two pictures.
+    interval: Duration,
+    next: Instant,
+    /// Until then waiting input is handled before the next look, however
+    /// late that is: a picture that takes longer than `interval` would
+    /// otherwise let only one input PDU through each time.
+    input_first: Instant,
+}
+
+impl Pace {
+    fn new(max_fps: u32, now: Instant) -> Pace {
+        Pace {
+            interval: Duration::from_secs(1) / max_fps.max(1),
+            next: now,
+            input_first: now,
+        }
+    }
+
+    /// Whether to look now; `waiting`: there may be more input to read.
+    fn due(&self, now: Instant, waiting: bool) -> bool {
+        now >= self.next && (!waiting || now >= self.input_first)
+    }
+
+    /// A look that began at `start` is done. `quiet`: the capturer had no
+    /// new picture, which costs next to nothing; anything else counts
+    /// against the frame rate, sent or not.
+    fn looked(&mut self, start: Instant, now: Instant, quiet: bool) {
+        self.next = start
+            + if quiet {
+                QUIET_LOOK.min(self.interval)
+            } else {
+                self.interval
+            };
+        self.input_first = now + self.interval;
     }
 }
 
@@ -283,9 +330,10 @@ fn serve(
         height,
         requested_protocols: request.requested_protocols.unwrap_or(0),
         selected_protocol: selected,
+        compression: cfg.compression,
     });
-    let interval = Duration::from_secs(1) / cfg.max_fps.max(1);
-    let mut next_tick = Instant::now();
+    let mut pace = Pace::new(cfg.max_fps, Instant::now());
+    let mut next_clipboard = Instant::now();
     let mut pending = Pending::default();
     let mut clip = ServerCliprdr::new(cfg.clipboard);
     let mut mouse = Pointer {
@@ -303,7 +351,7 @@ fn serve(
         }
         let now = Instant::now();
         let deadline = if s.is_active() {
-            next_tick
+            pace.next
         } else {
             if now >= handshake_deadline {
                 return Err(rdp::Error::Timeout.into());
@@ -317,6 +365,7 @@ fn serve(
             }
             Err(e) => return Err(e.into()),
         };
+        let waiting = frame.is_some();
         if let Some(frame) = frame {
             for event in s.handle(&frame)? {
                 match event {
@@ -394,17 +443,19 @@ fn serve(
             }
         }
         flush(&mut s, &mut t)?;
-        if s.is_active() && Instant::now() >= next_tick {
-            next_tick = Instant::now() + interval;
-            if cfg.clipboard && s.has_channel("cliprdr") {
-                for msg in clip.tick(desk.clipboard.as_mut()) {
-                    s.send_channel("cliprdr", &msg);
+        let start = Instant::now();
+        if s.is_active() && pace.due(start, waiting) {
+            if start >= next_clipboard {
+                next_clipboard = start + pace.interval;
+                if cfg.clipboard && s.has_channel("cliprdr") {
+                    for msg in clip.tick(desk.clipboard.as_mut()) {
+                        s.send_channel("cliprdr", &msg);
+                    }
                 }
             }
-            if !pending.suppressed {
-                send_picture(&mut s, desk, &mut pending).map_err(SessionError::Capture)?;
-            }
+            let quiet = !pending.suppressed && !send_picture(&mut s, desk, &mut pending)?;
             flush(&mut s, &mut t)?;
+            pace.looked(start, Instant::now(), quiet);
         }
     }
 }
@@ -425,7 +476,12 @@ struct Pending {
 }
 
 /// Captures what changed and queues it, with any area the client asked for.
-fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> io::Result<()> {
+/// False when the capturer had no new picture and none was asked for.
+fn send_picture(
+    s: &mut ServerSession,
+    desk: &mut Desktop,
+    p: &mut Pending,
+) -> Result<bool, SessionError> {
     let (w, h) = desk.capturer.size();
     let first = desk.shadow.is_none();
     let shadow = desk.shadow.get_or_insert_with(|| Shadow::new(w, h));
@@ -435,7 +491,12 @@ fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> i
     } else {
         Duration::ZERO
     };
-    let mut cells = match desk.capturer.next_frame(wait)? {
+    let frame = desk
+        .capturer
+        .next_frame(wait)
+        .map_err(SessionError::Capture)?;
+    let captured = frame.is_some();
+    let mut cells = match frame {
         Some(frame) => shadow.apply(&frame),
         None => Vec::new(),
     };
@@ -448,9 +509,9 @@ fn send_picture(s: &mut ServerSession, desk: &mut Desktop, p: &mut Pending) -> i
         cells.dedup();
     }
     if !cells.is_empty() {
-        s.send_tiles(&shadow.tiles(&cells));
+        s.send_tiles(&shadow.tiles(&cells))?;
     }
-    Ok(())
+    Ok(captured || !cells.is_empty())
 }
 
 /// The last pointer position given to the sink, and the desktop bounds.
@@ -623,6 +684,40 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_still_screen_is_watched_closely_and_pictures_keep_the_rate() {
+        let t = Instant::now();
+        let mut p = Pace::new(25, t);
+        assert!(p.due(t, false));
+        p.looked(t, t, true);
+        assert!(!p.due(t + 4 * MS, false));
+        assert!(p.due(t + QUIET_LOOK, false));
+        // A picture, sent or found unchanged: a whole frame's time, counted
+        // from when the look began.
+        p.looked(t, t + 10 * MS, false);
+        assert!(!p.due(t + 39 * MS, false));
+        assert!(p.due(t + 40 * MS, false));
+        // Above 200 pictures per second the rate itself is the shorter wait.
+        let mut fast = Pace::new(1000, t);
+        fast.looked(t, t, true);
+        assert!(fast.due(t + MS, false));
+    }
+
+    #[test]
+    fn waiting_input_goes_before_an_overdue_picture_but_not_forever() {
+        let t = Instant::now();
+        let mut p = Pace::new(25, t);
+        // The picture took 100 ms, so the next one is overdue at once.
+        let done = t + 100 * MS;
+        p.looked(t, done, false);
+        assert!(p.due(done, false));
+        assert!(!p.due(done, true));
+        assert!(!p.due(done + 39 * MS, true));
+        assert!(p.due(done + 40 * MS, true));
+    }
 
     #[derive(Default)]
     struct Rec(Vec<String>);

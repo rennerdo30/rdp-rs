@@ -10,7 +10,7 @@
 //! capture itself only runs when the host runs, never in the tests.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -79,6 +79,8 @@ pub struct DuplicationCapturer {
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
+    /// When duplication was last asked for in vain.
+    refused: Option<Instant>,
     staging: Option<ID3D11Texture2D>,
     width: u16,
     height: u16,
@@ -136,6 +138,7 @@ impl DuplicationCapturer {
             context,
             output,
             dupl: None,
+            refused: None,
             staging: None,
             width: (r.right - r.left).clamp(1, 0xFFFF) as u16,
             height: (r.bottom - r.top).clamp(1, 0xFFFF) as u16,
@@ -301,6 +304,9 @@ impl DuplicationCapturer {
     }
 }
 
+/// How long to wait before asking for desktop duplication again.
+const RETRY: Duration = Duration::from_millis(100);
+
 impl Capturer for DuplicationCapturer {
     fn size(&self) -> (u16, u16) {
         (self.width, self.height)
@@ -310,10 +316,18 @@ impl Capturer for DuplicationCapturer {
         if self.dupl.is_none() {
             // After access was lost: try again; the secure desktop may
             // still be up, which is not an error of the session.
-            if self.duplicate().is_err() {
-                std::thread::sleep(timeout.min(Duration::from_millis(100)));
+            let wait = self
+                .refused
+                .map_or(Duration::ZERO, |t| RETRY.saturating_sub(t.elapsed()));
+            if !wait.is_zero() {
+                std::thread::sleep(timeout.min(wait));
                 return Ok(None);
             }
+            if self.duplicate().is_err() {
+                self.refused = Some(Instant::now());
+                return Ok(None);
+            }
+            self.refused = None;
         }
         let dupl = self.dupl.clone().expect("duplication exists");
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
