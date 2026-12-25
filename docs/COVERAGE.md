@@ -2,7 +2,7 @@
 
 An index of the Remote Desktop protocol family against this repository's code,
 specification by specification. Taken from the code on 2026-12-25
-(1.1.0-beta.2 and the changes listed as unreleased), not from the feature
+(version 1.1.0), not from the feature
 table in the README, which counts what a user sees.
 
 | | Specifications | Done | Partly | Missing | Score |
