@@ -4,7 +4,7 @@
 
 ## 1.1.0
 
-- **Much faster picture.** H.264 pictures are turned into screen pixels 12 times faster at 4K (30 ms to 3 ms each) and 23 times faster in AVC444, the sharp-text mode (133 ms to 6 ms, which used to limit a 4K session to 7 pictures per second). The graphics pipeline's decompression is 11 times faster. Keys, clicks and mouse moves leave at once instead of waiting up to 5 ms, and a finished picture is shown as soon as it is decoded (RDP-121).
+- **Faster picture and input.** Large H.264 changes, such as scrolling, switching windows or video, take about half the time to decode: 8 ms instead of 17 ms per picture near 4K in a comparison against Windows 11. Small changes such as typing take as long as before. The step that turns the video into screen colours is 12 to 23 times faster, and the graphics pipeline's decompression 11 times. Keys, clicks and mouse moves leave at once instead of waiting up to 5 ms, and a finished picture is shown as soon as it is decoded (RDP-121).
 - **Remora for macOS.** A native client for Apple Silicon with nearly everything the Windows one does (docs/INSTALL.md names the differences), as `.dmg`, `.pkg` and `.zip`, which updates itself like the Windows one. It is not notarized by Apple yet, so macOS asks before the first start (#43).
 - **Lock really locks.** While Remora is locked, open sessions are out of reach as well: no tabs, no picture, no input. They keep running and come back after unlocking (RDP-119).
 - **Scales when the server will not resize.** In **Resize** mode the picture is scaled to fit the window when the server keeps a size of its own (#43).
