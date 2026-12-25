@@ -43,9 +43,9 @@ with optional audio. No account and no telemetry.
 [Troubleshooting](docs/TROUBLESHOOTING.md) · [Security and privacy](docs/SECURITY.md) ·
 [Install](docs/INSTALL.md)
 
-## RDP coverage: about 91 %
+## RDP coverage: about 87 %
 
-Of the 38 features a full RDP client offers (below), 33 are done and 3 partly (91 %, counting a partial one as half). That covers the everyday desktop: logon with NLA, the picture, keyboard and mouse, clipboard, drives, printers, smart cards, ports, cameras and sound. USB and plug and play devices are missing: they need a driver on this PC to take a device away from Windows.
+Of the 38 features a full RDP client offers (below), 30 are done and 6 partly (87 %, counting a partial one as half). That covers the everyday desktop: logon with NLA, the picture, keyboard and mouse, clipboard, drives, printers, smart cards, ports, cameras and sound. USB and plug and play devices are missing: they need a driver on this PC to take a device away from Windows. [docs/COVERAGE.md](docs/COVERAGE.md) goes through the specifications one by one, for the client and for Remora Host, and says what was checked against a real server.
 
 <details>
 <summary>Feature list</summary>
@@ -65,12 +65,12 @@ Of the 38 features a full RDP client offers (below), 33 are done and 3 partly (9
 |  | Network auto-detect | ✅ | MS-RDPBCGR 2.2.14: "Detect automatically" speed; RTT and bandwidth answered, results in the session panel |
 | Graphics | Bitmap updates (planar, interleaved RLE) | ✅ | MS-RDPBCGR, MS-RDPEGDI |
 |  | Bulk compression (MPPC, NCRUSH, XCRUSH) | ✅ | MS-RDPBCGR 3.1.8, MS-RDPEGDI |
-|  | Drawing orders and glyph cache | ✅ | MS-RDPEGDI: primary, secondary and offscreen orders; glyph, brush and bitmap caches |
-|  | Persistent bitmap cache | ✅ | MS-RDPBCGR 2.2.1.17: kept per server in `%LOCALAPPDATA%\rdp-rs\bitmap-cache`, 100 MB cap |
+|  | Drawing orders and glyph cache | ◐ | MS-RDPEGDI: primary, secondary and offscreen orders; glyph, brush and bitmap caches; off by default (`--drawing-orders`), a Windows server failed with them |
+|  | Persistent bitmap cache | ◐ | MS-RDPBCGR 2.2.1.17: only together with drawing orders; kept per server in `%LOCALAPPDATA%\rdp-rs\bitmap-cache`, 100 MB cap |
 |  | Graphics pipeline: ZGFX, surfaces, ClearCodec, Progressive | ✅ | MS-RDPEGFX |
 |  | H.264 AVC420 | ✅ | MS-RDPEGFX 2.2.4.4 |
 |  | H.264 AVC444 | ✅ | MS-RDPEGFX 2.2.4.5, 2.2.4.6 (AVC444v2) |
-|  | RemoteFX surface bits (RDP 7) | ✅ | MS-RDPRFX, MS-RDPNSC: Set/Stream Surface Bits with RemoteFX and NSCodec, frame acknowledgement |
+|  | RemoteFX surface bits (RDP 7) | ◐ | MS-RDPRFX, MS-RDPNSC: Set/Stream Surface Bits with RemoteFX and NSCodec, frame acknowledgement; off by default (`--surface-commands`), a Windows server failed with them |
 |  | Pointer shapes | ✅ | MS-RDPBCGR 2.2.9.1.1.4 |
 |  | Display Control (resize, scaling) | ✅ | MS-RDPEDISP; plus client-side Smart Sizing (scale to fit) and 1:1 scrollbars |
 |  | Multiple monitors | ✅ | MS-RDPBCGR 2.2.1.3.6: any chosen monitors, one window each |
