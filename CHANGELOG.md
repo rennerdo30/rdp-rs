@@ -3,6 +3,8 @@
 ## Unreleased
 
 - **Much faster picture.** H.264 pictures are turned into screen pixels 12 times faster at 4K (30 ms to 3 ms each) and 23 times faster in AVC444, the sharp-text mode (133 ms to 6 ms, which used to limit a 4K session to 7 pictures per second). The graphics pipeline's decompression is 11 times faster. Keys, clicks and mouse moves leave at once instead of waiting up to 5 ms, and a finished picture is shown as soon as it is decoded (RDP-121).
+- **New icon.** A light remora curled round a screen, on a tile that runs from teal to deep blue, in place of the dark fish with a screen for a body. It is drawn for each size, so it stays readable at 16 pixels in the title bar and the notification area. The app, the setup, the server helper and the website all use it (RDP-122).
+- **Dependencies upgraded.** The SSH jump host uses russh 0.67.1, which fixes several security advisories (a host key that changes during a session is refused, limits on what a jump host can open), and still offers the same algorithms and passphrase-protected keys. Also quick-xml 0.43 (limits entity expansion in imported files), tokio 1.55 and the Windows bindings 0.101 (RDP-120).
 
 ## 1.1.0-beta.2
 
