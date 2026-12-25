@@ -263,14 +263,13 @@ h3 { font-size: 1.1rem; margin: 0 0 8px; }
 .key-part { background: repeating-linear-gradient(135deg, var(--accent) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--accent); margin-left: 8px; }
 
 /* Download */
-.dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+.dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 18px; }
 .dl { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px; }
 .dl p { color: var(--muted); margin: 0 0 18px; }
 .dl .cta { justify-content: flex-start; margin: 0; }
 .dl .cmd { margin: 0; }
 .dl .cmd code { display: block; padding: 10px 12px; user-select: all; }
 .dl .cmd span { white-space: nowrap; }
-.tag { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); margin-left: 6px; vertical-align: 2px; }
 
 /* Footer */
 .foot { border-top: 1px solid var(--line); padding: 36px max(16px, calc((100vw - var(--wrap)) / 2)) 48px; color: var(--faint); font-size: 0.9rem; background: var(--bg); }
