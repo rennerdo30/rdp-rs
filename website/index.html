@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Remora: every remote PC in one window</title>
-  <meta name="description" content="Remora is a free, open-source Remote Desktop client for Windows, written from scratch in Rust. Every connection in one window, live thumbnails, a command palette, live sharing switches and an encrypted password vault.">
+  <meta name="description" content="Remora is a free, open-source Remote Desktop client for Windows and Mac, written from scratch in Rust. Every connection in one window, live thumbnails, a command palette, live sharing switches and an encrypted password vault.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0a0c10" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#eceff3" media="(prefers-color-scheme: light)">
@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" href="assets/icon-180.png">
   <link rel="manifest" href="site.webmanifest">
   <meta property="og:title" content="Remora">
-  <meta property="og:description" content="Every remote PC in one window. A free Remote Desktop client for Windows, written from scratch in Rust.">
+  <meta property="og:description" content="Every remote PC in one window. A free Remote Desktop client for Windows and Mac, written from scratch in Rust.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://remora.renner.dev/">
   <meta property="og:image" content="https://remora.renner.dev/assets/og.jpg">
@@ -43,11 +43,12 @@
   <main id="main">
     <section class="hero" id="top" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="kicker"><span class="pill">1.0</span> Free and open source, for Windows</p>
+        <p class="kicker"><span class="pill">1.1</span> Free and open source, for Windows and Mac</p>
         <h1 id="hero-title">Every remote PC. <em>One calm window.</em></h1>
         <p class="lede">Remora is a Remote Desktop client written from scratch in Rust. Your connections sit in one window, each session in its own tab, and whatever you need is one search away.</p>
         <div class="cta">
           <a class="btn btn-primary" href="#download" data-release="setup">Download for Windows</a>
+          <a class="btn btn-primary" href="#download" data-release="macos-dmg">Download for Mac</a>
           <a class="btn btn-ghost" href="https://github.com/rennerdo30/rdp-rs">View the source</a>
         </div>
         <ul class="facts" aria-label="At a glance">
@@ -198,7 +199,7 @@
       <ul class="grid4">
         <li>
           <h3>Network Level Authentication</h3>
-          <p>Sign-in happens before the server shows anything: CredSSP with NTLMv2, implemented in Remora, or Kerberos through Windows with single sign-on.</p>
+          <p>Sign-in happens before the server shows anything: CredSSP with NTLMv2, implemented in Remora, or Kerberos through Windows or macOS with single sign-on.</p>
         </li>
         <li>
           <h3>An encrypted vault</h3>
@@ -238,7 +239,7 @@
         <div class="prose">
           <p class="eyebrow"><span class="dot dot-blue"></span>Under the hood</p>
           <h2 id="coverage-title">Written from the specifications</h2>
-          <p>Remora's protocol stack is its own, built from Microsoft's published Open Specifications: the connection sequence, NLA, the bitmap codecs, the graphics pipeline, virtual channels, clipboard and drive redirection. Only TLS and a few cryptographic building blocks come from libraries, and Windows decodes H.264.</p>
+          <p>Remora's protocol stack is its own, built from Microsoft's published Open Specifications: the connection sequence, NLA, the bitmap codecs, the graphics pipeline, virtual channels, clipboard and drive redirection. Only TLS and a few cryptographic building blocks come from libraries, and Windows or macOS decodes H.264.</p>
           <p>The window is drawn on the CPU with no frame loop, and only changed rectangles reach the screen. That keeps it cheap when Remora itself runs inside a remote session.</p>
         </div>
         <div class="coverage">
@@ -259,12 +260,17 @@
       </div>
       <div class="dl-grid">
         <div class="dl">
-          <h3>Setup <span class="tag">recommended</span></h3>
-          <p>Installs for your user only, without admin rights, with a Start menu entry. It changes neither PATH nor file types, and it keeps itself up to date.</p>
+          <h3>Windows</h3>
+          <p>The setup installs for your user only, without admin rights, with a Start menu entry. It changes neither PATH nor file types, and it keeps itself up to date.</p>
           <p class="cta"><a class="btn btn-primary" href="https://github.com/rennerdo30/rdp-rs/releases" data-release="setup">Download the setup</a></p>
         </div>
         <div class="dl">
-          <h3>Portable</h3>
+          <h3>Mac</h3>
+          <p>For Apple silicon with macOS 14 or newer. Open the disk image and drag Remora to Applications; from there it keeps itself up to date. There is an <a href="https://github.com/rennerdo30/rdp-rs/releases" data-release="macos-pkg">installer package</a> too.</p>
+          <p class="cta"><a class="btn btn-primary" href="https://github.com/rennerdo30/rdp-rs/releases" data-release="macos-dmg">Download for Mac</a></p>
+        </div>
+        <div class="dl">
+          <h3>Portable for Windows</h3>
           <p>A zip to unpack anywhere and run. It changes nothing on your PC and does not check for updates.</p>
           <p class="cta"><a class="btn" href="https://github.com/rennerdo30/rdp-rs/releases" data-release="zip">Download the zip</a></p>
         </div>
@@ -274,14 +280,14 @@
           <p class="cmd"><code><span>cargo install remora-client</span> <span>--locked</span></code></p>
         </div>
       </div>
-      <p class="fine">For 64-bit Windows. The setup is not code-signed yet, so Windows may warn on the first run: choose <em>More info</em>, then <em>Run anyway</em>. Every file is listed with its SHA-256 in <a href="https://github.com/rennerdo30/rdp-rs/releases" data-release="sums">SHA256SUMS.txt</a>; the <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/INSTALL.md">install guide</a> shows how to check it. New here? Start with <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/GETTING-STARTED.md">Getting started</a>.</p>
+      <p class="fine">Windows: 64-bit. The setup is not code-signed yet, so Windows may warn on the first run: choose <em>More info</em>, then <em>Run anyway</em>. Mac: Apple has not notarized the app yet, so macOS may block the first start: allow it in <em>System Settings</em>, <em>Privacy &amp; Security</em>, with <em>Open Anyway</em>. Every file is listed with its SHA-256 in <a href="https://github.com/rennerdo30/rdp-rs/releases" data-release="sums">SHA256SUMS.txt</a>; the <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/INSTALL.md">install guide</a> shows how to check it. New here? Start with <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/GETTING-STARTED.md">Getting started</a>.</p>
     </section>
   </main>
 
   <footer class="foot">
     <p><img src="assets/logo.svg" width="20" height="20" alt=""> Remora, a project by <a href="https://github.com/rennerdo30">rennerdo30</a>. Licensed under MIT or Apache-2.0.</p>
     <p><a href="https://github.com/rennerdo30/rdp-rs">GitHub</a> <a href="https://github.com/rennerdo30/rdp-rs/releases">Releases</a> <a href="https://github.com/rennerdo30/rdp-rs/blob/main/docs/USER-GUIDE.md">User guide</a> <a href="https://github.com/rennerdo30/rdp-rs/blob/main/CHANGELOG.md">Changelog</a> <a href="privacy.html">Privacy</a> <a href="https://github.com/rennerdo30/rdp-rs/issues">Report an issue</a></p>
-    <p class="legal">Remora is not affiliated with or endorsed by Microsoft. "Remote Desktop Protocol" is used descriptively; the implementation follows Microsoft's published Open Specifications. Windows is a trademark of the Microsoft group of companies. The screenshots show sample connections and a stand-in remote desktop drawn by Remora for these pages.</p>
+    <p class="legal">Remora is not affiliated with or endorsed by Microsoft. "Remote Desktop Protocol" is used descriptively; the implementation follows Microsoft's published Open Specifications. Windows is a trademark of the Microsoft group of companies; Mac and macOS are trademarks of Apple Inc. The screenshots show sample connections and a stand-in remote desktop drawn by Remora for these pages.</p>
   </footer>
 </body>
 </html>
