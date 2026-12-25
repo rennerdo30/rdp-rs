@@ -124,3 +124,4 @@ pub use rdpsnd::{
     AudioBackend, AudioCodecs, AudioDecoder, AudioHandle, PcmFormat, Rdpsnd, rdpsnd, rdpsnd_with,
 };
 pub use redirect::Redirection;
+pub use transport::Waker;
