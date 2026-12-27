@@ -514,6 +514,7 @@ pub fn serial_ports() -> Vec<rdp::rdpdr::serial::PortInfo> {
 pub mod printing;
 
 unsafe extern "C" {
+    fn rm_main_titlebar(view: *mut c_void) -> f64;
     fn rm_window_no_activate(view: *mut c_void);
     fn rm_window_owner(view: *mut c_void, owner: *mut c_void);
     fn rm_window_region(view: *mut c_void, rects: *const i32, count: usize, whole: i32, scale: f64);
@@ -529,6 +530,13 @@ fn view(window: &winit::window::Window) -> Option<NonNull<c_void>> {
         _ => None,
     }
 }
+/// Install the main window's toolbar on the event thread. Return the
+/// leading inset in points, so a change of backing scale needs no new query.
+pub fn main_titlebar(window: &winit::window::Window) -> f32 {
+    let right = view(window).map_or(0.0, |v| unsafe { rm_main_titlebar(v.as_ptr()) });
+    (right as f32).max(crate::ui::MAC_TITLE_INSET)
+}
+
 pub fn window_no_activate(window: &winit::window::Window) {
     if let Some(v) = view(window) {
         unsafe { rm_window_no_activate(v.as_ptr()) }

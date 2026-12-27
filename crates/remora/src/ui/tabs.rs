@@ -254,6 +254,7 @@ impl Ui {
         te: &mut TextEngine,
         f: &Fonts,
         area: Rect,
+        header_right: i32,
     ) {
         let s = self.scale;
         let p = |v: f32| (v * s).round() as i32;
@@ -275,26 +276,33 @@ impl Ui {
             Hit::SidebarToggle,
         );
         self.title_controls.push((menu.x, menu.right()));
+        // Keep the Home mark and the lock reachable on narrow Mac sidebars.
+        let lock = self.store.is_vault() && !locked;
+        let left = area.x + p(self.mac_title_inset);
+        let show_name = left + p(144.0) <= header_right - if lock { p(36.0) } else { pad };
         {
             let mut k = Kit::new(cv, te, f, s);
-            k.logo(area.x + p(52.0), p(9.0), 22.0);
-            let row = Rect::new(area.x + p(82.0), 0, p(100.0), p(40.0));
-            k.text_in(Font::Semi, size::HEADING, row, "Remora", c.text);
+            k.logo(left + p(52.0), p(9.0), 22.0);
+            if show_name {
+                let row = Rect::new(left + p(82.0), 0, p(100.0), p(40.0));
+                k.text_in(Font::Semi, size::HEADING, row, "Remora", c.text);
+            }
         }
         // The mark and the name lead Home.
-        let logo = Rect::new(area.x + p(48.0), p(4.0), p(96.0), p(32.0));
+        let logo_w = if show_name { p(96.0) } else { p(30.0) };
+        let logo = Rect::new(left + p(48.0), p(4.0), logo_w, p(32.0));
         self.hits.push((logo, Hit::HomeView(home::HomeHit::Home)));
         self.title_controls.push((logo.x, logo.right()));
-        if self.store.is_vault() && !locked {
+        if lock {
             // Narrow: the lock's icon only, clear of the name.
             let b = Button::ghost("Lock").icon(Icon::Lock);
             let bw = self.btn_w(te, f, &b);
-            let r = if area.w - pad - bw >= logo.right() {
-                let r = Rect::new(area.right() - pad - bw + p(4.0), p(6.0), bw, p(28.0));
+            let r = if header_right - pad - bw >= logo.right() {
+                let r = Rect::new(header_right - pad - bw + p(4.0), p(6.0), bw, p(28.0));
                 self.btn(cv, te, f, r, &b, Hit::Lock);
                 r
             } else {
-                let r = Rect::new(area.right() - pad - p(24.0), p(6.0), p(28.0), p(28.0));
+                let r = Rect::new(header_right - pad - p(24.0), p(6.0), p(28.0), p(28.0));
                 self.icon_btn(cv, te, f, r, Icon::Lock, Variant::Ghost, Hit::Lock);
                 r
             };
@@ -778,6 +786,9 @@ impl Ui {
             self.caption = Rect::new(strip.right() - cw, strip.y, cw, strip.h - 1);
             right = self.caption.x - p(8.0);
             self.paint_caption(cv);
+        } else if self.mac_title_inset > 0.0 {
+            // Leave a drag target even with enough sessions to fill the row.
+            right -= p(56.0);
         }
         let mut x = strip.x + p(8.0);
         let y = strip.y + p(6.0);
