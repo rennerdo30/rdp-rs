@@ -254,6 +254,7 @@ impl Ui {
         te: &mut TextEngine,
         f: &Fonts,
         area: Rect,
+        header_right: i32,
     ) {
         let s = self.scale;
         let p = |v: f32| (v * s).round() as i32;
@@ -275,26 +276,33 @@ impl Ui {
             Hit::SidebarToggle,
         );
         self.title_controls.push((menu.x, menu.right()));
+        // Keep the Home mark and the lock reachable on narrow Mac sidebars.
+        let lock = self.store.is_vault() && !locked;
+        let left = area.x + p(self.title_insets.left);
+        let show_name = left + p(144.0) <= header_right - if lock { p(36.0) } else { pad };
         {
             let mut k = Kit::new(cv, te, f, s);
-            k.logo(area.x + p(52.0), p(9.0), 22.0);
-            let row = Rect::new(area.x + p(82.0), 0, p(100.0), p(40.0));
-            k.text_in(Font::Semi, size::HEADING, row, "Remora", c.text);
+            k.logo(left + p(52.0), p(9.0), 22.0);
+            if show_name {
+                let row = Rect::new(left + p(82.0), 0, p(100.0), p(40.0));
+                k.text_in(Font::Semi, size::HEADING, row, "Remora", c.text);
+            }
         }
         // The mark and the name lead Home.
-        let logo = Rect::new(area.x + p(48.0), p(4.0), p(96.0), p(32.0));
+        let logo_w = if show_name { p(96.0) } else { p(30.0) };
+        let logo = Rect::new(left + p(48.0), p(4.0), logo_w, p(32.0));
         self.hits.push((logo, Hit::HomeView(home::HomeHit::Home)));
         self.title_controls.push((logo.x, logo.right()));
-        if self.store.is_vault() && !locked {
+        if lock {
             // Narrow: the lock's icon only, clear of the name.
             let b = Button::ghost("Lock").icon(Icon::Lock);
             let bw = self.btn_w(te, f, &b);
-            let r = if area.w - pad - bw >= logo.right() {
-                let r = Rect::new(area.right() - pad - bw + p(4.0), p(6.0), bw, p(28.0));
+            let r = if header_right - pad - bw >= logo.right() {
+                let r = Rect::new(header_right - pad - bw + p(4.0), p(6.0), bw, p(28.0));
                 self.btn(cv, te, f, r, &b, Hit::Lock);
                 r
             } else {
-                let r = Rect::new(area.right() - pad - p(24.0), p(6.0), p(28.0), p(28.0));
+                let r = Rect::new(header_right - pad - p(24.0), p(6.0), p(28.0), p(28.0));
                 self.icon_btn(cv, te, f, r, Icon::Lock, Variant::Ghost, Hit::Lock);
                 r
             };
@@ -771,21 +779,33 @@ impl Ui {
         let s = self.scale;
         let p = |v: f32| (v * s).round() as i32;
         let c = pal();
-        self.title_height = strip.bottom();
-        let mut right = strip.right();
+        let left = p(self.title_insets.left);
+        let mut right = strip.right() - p(self.title_insets.right);
+        self.title_bar = Rect::new(left, 0, right - left, strip.bottom());
+        let mac = self.title_insets.left > 0.0 || self.title_insets.right > 0.0;
         if self.custom_frame {
             let cw = 3 * p(46.0);
             self.caption = Rect::new(strip.right() - cw, strip.y, cw, strip.h - 1);
             right = self.caption.x - p(8.0);
             self.paint_caption(cv);
+        } else if mac {
+            // Leave a drag target even with enough sessions to fill the row.
+            right -= p(36.0);
         }
         let mut x = strip.x + p(8.0);
         let y = strip.y + p(6.0);
         let th = strip.bottom() - y;
 
-        // The Connections tab.
+        // Collapse the Connections label to its Home icon before losing a
+        // session to the space reserved for the native buttons and dragging.
         let label = "Connections";
-        let tw = te.measure(f.ui, size::BODY * s, label) as i32 + p(48.0);
+        let full = te.measure(f.ui, size::BODY * s, label) as i32 + p(48.0);
+        let min_width = p(72.0);
+        let pitch = (min_width + p(4.0)).max(1);
+        let room = right - x - full - p(4.0) - p(6.0);
+        let compact =
+            mac && !self.screen_locked && self.tabs.len() > (room.max(0) / p(94.0).max(1)) as usize;
+        let tw = if compact { p(43.0) } else { full };
         let r = Rect::new(x, y, tw, th);
         let home = self.active.is_none();
         self.tab_shape(cv, r, home, self.hover == Some(Hit::Home));
@@ -804,14 +824,16 @@ impl Ui {
                 15.0,
                 ic,
             );
-            let font = if home { Font::Semi } else { Font::Regular };
-            k.text_in(
-                font,
-                size::BODY,
-                Rect::new(r.x + p(36.0), body.y, r.w - p(40.0), body.h),
-                label,
-                tc,
-            );
+            if !compact {
+                let font = if home { Font::Semi } else { Font::Regular };
+                k.text_in(
+                    font,
+                    size::BODY,
+                    Rect::new(r.x + p(36.0), body.y, r.w - p(40.0), body.h),
+                    label,
+                    tc,
+                );
+            }
         }
         self.hits.push((r, Hit::Home));
         self.title_controls.push((r.x, r.right()));
@@ -825,12 +847,26 @@ impl Ui {
             .map(|t| (t.id, t.name.clone(), t.host.clone(), t.state.tone().color()))
             .collect();
         let avail = right - x - p(6.0);
-        let each = if tabs.is_empty() {
-            0
+        if tabs.is_empty() {
+            return;
+        }
+        // On Mac, compact crowded tabs before hiding any. If even the
+        // minimum widths won't fit, slide the visible range to the active tab.
+        let (first, each) = if mac {
+            let slots = (avail / pitch).max(1) as usize;
+            let first = tabs
+                .iter()
+                .position(|t| Some(t.0) == self.active)
+                .map_or(0, |i| (i + 1).saturating_sub(slots));
+            let count = tabs.len().min(slots) as i32;
+            (first, (avail / count - p(4.0)).clamp(min_width, p(220.0)))
         } else {
-            (avail / tabs.len() as i32 - p(4.0)).clamp(p(96.0), p(220.0))
+            (
+                0,
+                (avail / tabs.len() as i32 - p(4.0)).clamp(p(96.0), p(220.0)),
+            )
         };
-        for (id, name, host, dot) in tabs {
+        for (id, name, host, dot) in tabs.into_iter().skip(first) {
             if x + p(70.0) > right {
                 break;
             }
@@ -849,25 +885,38 @@ impl Ui {
                 c.bg_sidebar
             };
             let show_close = active || hover_tab;
+            // In a narrow tab the avatar and close button would leave space
+            // for only an ellipsis. Keep the status dot and give the name room.
+            let narrow = mac && r.w < p(104.0);
             let close = Rect::new(
-                r.right() - p(30.0),
+                r.right() - p(if narrow { 22.0 } else { 30.0 }),
                 body.y + (body.h - p(22.0)) / 2,
                 p(22.0),
                 p(22.0),
             );
             {
                 let mut k = Kit::new(cv, te, f, s);
-                let d = p(18.0);
-                k.avatar(
-                    Rect::new(r.x + p(10.0), body.y + (body.h - d) / 2, d, d),
-                    &name,
-                    color,
-                    Some(dot),
-                    ring,
-                );
-                let tx = r.x + p(36.0);
+                let tx = if narrow {
+                    k.cv.fill_circle(
+                        (r.x + p(7.0)) as f32,
+                        (body.y + body.h / 2) as f32,
+                        3.0 * s,
+                        dot,
+                    );
+                    r.x + p(13.0)
+                } else {
+                    let d = p(18.0);
+                    k.avatar(
+                        Rect::new(r.x + p(10.0), body.y + (body.h - d) / 2, d, d),
+                        &name,
+                        color,
+                        Some(dot),
+                        ring,
+                    );
+                    r.x + p(36.0)
+                };
                 let end = if show_close {
-                    close.x - p(4.0)
+                    close.x - if narrow { 0 } else { p(4.0) }
                 } else {
                     r.right() - p(12.0)
                 };
@@ -876,9 +925,16 @@ impl Ui {
                 } else {
                     (Font::Regular, c.text_secondary)
                 };
+                let size = if !narrow {
+                    size::BODY
+                } else if r.w < p(90.0) {
+                    size::CAPTION
+                } else {
+                    size::SMALL
+                };
                 k.text_in(
                     font,
-                    size::BODY,
+                    size,
                     Rect::new(tx, body.y, end - tx, body.h),
                     &name,
                     tc,
@@ -971,7 +1027,7 @@ impl Ui {
         let c = self.caption;
         let bw = c.w / 3;
         TitleGeometry {
-            height: self.title_height,
+            height: self.title_bar.h,
             controls: self.title_controls.clone(),
             buttons_left: if c.is_empty() { i32::MAX } else { c.x },
             max_button: (c.x + bw, c.x + 2 * bw),

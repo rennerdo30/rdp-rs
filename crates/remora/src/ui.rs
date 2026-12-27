@@ -964,6 +964,7 @@ pub struct Ui {
     pub renderer: String,
     /// The tab strip is the window's title row (Windows 11 frame installed).
     pub custom_frame: bool,
+    pub title_insets: TitleInsets,
     pub maximized: bool,
     /// Maximise button (hover, pressed); it gets non-client messages, so the
     /// frame hook reports its state.
@@ -973,7 +974,7 @@ pub struct Ui {
     /// Title-row spans that are controls (clicks are ours, not window drags).
     title_controls: Vec<(i32, i32)>,
     caption: Rect,
-    title_height: i32,
+    title_bar: Rect,
     /// Version of a newer release, if the update check found one.
     pub update: Option<String>,
     /// The update is downloading or its setup is starting.
@@ -1028,6 +1029,33 @@ pub struct Ui {
     pub forget: Option<(String, String)>,
     /// The "Sessions on <server>" dialog (RDP-85).
     shadow: Option<shadow::ShadowDialog>,
+}
+
+/// Space in points for AppKit's window buttons. Even an English-language
+/// app can have the buttons on the right when the system reads right-to-left.
+#[derive(Default)]
+pub struct TitleInsets {
+    left: f32,
+    right: f32,
+}
+
+impl TitleInsets {
+    pub fn macos(width: f32, rtl: bool) -> Self {
+        // A compact toolbar's zoom button ends at 72 pt on macOS 27.
+        // Allow for its surround, including in offscreen snapshots.
+        let inset = width.max(76.0);
+        if rtl {
+            Self {
+                left: 0.0,
+                right: inset,
+            }
+        } else {
+            Self {
+                left: inset,
+                right: 0.0,
+            }
+        }
+    }
 }
 
 /// Title-row geometry in physical pixels for the frame hook.
@@ -1112,12 +1140,17 @@ impl Ui {
             scale,
             renderer: "CPU".into(),
             custom_frame: false,
+            title_insets: if cfg!(target_os = "macos") {
+                TitleInsets::macos(0.0, false)
+            } else {
+                TitleInsets::default()
+            },
             maximized: false,
             max_state: (false, false),
             window_active: true,
             title_controls: Vec::new(),
             caption: Rect::default(),
-            title_height: 0,
+            title_bar: Rect::default(),
             update: None,
             update_busy: false,
             update_confirm: false,
@@ -1280,6 +1313,13 @@ impl Ui {
             aw -= self.strip_px();
         }
         (aw.max(1), ah.max(1))
+    }
+
+    /// Only empty header space starts a native drag. Modal overlays and
+    /// the session in full screen must keep their own input.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn title_drag_at(&self, x: i32, y: i32) -> bool {
+        self.title_bar.contains(x, y) && self.hit_at(x, y).is_none()
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
@@ -2289,7 +2329,7 @@ impl Ui {
             && let Some(id) = self.active_tab().map(|t| t.id)
         {
             cv.fill(Rect::new(0, 0, w, h), c.bg);
-            self.title_height = 0;
+            self.title_bar = Rect::default();
             self.paint_session(cv, te, f, Rect::new(0, 0, w, h), id);
             return;
         }
@@ -2311,12 +2351,20 @@ impl Ui {
         cv.set_clip(old);
         let content = Rect::new(panel.x + 1, panel.y + 1, panel.w - 1, panel.h - 1);
 
+        // The traffic lights and menu can extend past the folded rail.
+        // Widen only the header, leaving the session and its input coordinates alone.
+        let header_min = if self.sidebar_collapsed {
+            sidebar::RAIL_W
+        } else {
+            120.0 // menu, Home mark and lock icon
+        };
+        let tab_x = side_w.max(p(self.title_insets.left + header_min));
         if self.sidebar_collapsed {
             self.paint_rail(cv, te, f, Rect::new(0, 0, side_w, body_h));
         } else {
-            self.paint_sidebar(cv, te, f, Rect::new(0, 0, side_w, body_h));
+            self.paint_sidebar(cv, te, f, Rect::new(0, 0, side_w, body_h), tab_x);
         }
-        self.paint_tabs(cv, te, f, Rect::new(side_w, 0, w - side_w, strip_h));
+        self.paint_tabs(cv, te, f, Rect::new(tab_x, 0, w - tab_x, strip_h));
         // Locked: never a session, whatever tab was in front.
         match self
             .active_tab()

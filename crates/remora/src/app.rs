@@ -2891,6 +2891,14 @@ impl ApplicationHandler<UserEvent> for App {
                 .with_min_inner_size(LogicalSize::new(900.0, 560.0))
                 .with_window_icon(crate::icon::window_icon(64))
                 .with_theme(winit_theme(self.settings.theme));
+            #[cfg(target_os = "macos")]
+            let attrs = {
+                use winit::platform::macos::WindowAttributesExtMacOS;
+                attrs
+                    .with_fullsize_content_view(true)
+                    .with_titlebar_transparent(true)
+                    .with_title_hidden(true)
+            };
             // The taskbar (and Alt+Tab) uses the large icon; give it full resolution.
             #[cfg(windows)]
             let attrs = {
@@ -2910,6 +2918,8 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(mut gfx) => {
                     // Before reading the size: removing the caption grows the client area.
                     let framed = self.install_frame(&gfx);
+                    #[cfg(target_os = "macos")]
+                    let title_insets = crate::macos::main_titlebar(&gfx.window);
                     let proxy = std::sync::Mutex::new(self.proxy.clone());
                     crate::keyhook::install(move |scancode, extended, down| {
                         if let Ok(p) = proxy.lock() {
@@ -2974,6 +2984,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 );
                             }
                             ui.custom_frame = framed;
+                            #[cfg(target_os = "macos")]
+                            {
+                                ui.title_insets = title_insets;
+                            }
                             ui
                         },
                         shown: Vec::new(),
@@ -3726,6 +3740,14 @@ impl App {
                 let down = state == ElementState::Pressed;
                 if button == MouseButton::Left {
                     if down {
+                        #[cfg(target_os = "macos")]
+                        if let Some(m) = &self.win
+                            && m.ui.title_drag_at(x, y)
+                            && m.gfx.window.fullscreen().is_none()
+                            && m.gfx.window.drag_window().is_ok()
+                        {
+                            return;
+                        }
                         if let Some((id, bars, hit)) = self.scrollbar_at(x, y) {
                             let drag = match hit {
                                 ScrollbarHit::HThumb => bars.h_thumb.map(|r| ScrollDrag {
