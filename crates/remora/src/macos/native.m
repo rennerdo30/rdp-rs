@@ -589,6 +589,23 @@ RMBytes rm_codec_decode(void *p,const uint8_t *data,size_t len,int *error) {
 }
 void rm_codec_close(void *p) {RMCodec *d=p;if(d){AudioConverterDispose(d->converter);free(d);}}
 
+// A compact toolbar gives the system buttons a 40 pt row. AppKit owns
+// their layout, actions and hover menus, while the empty part of the
+// transparent title bar passes clicks through to the winit content view.
+double rm_main_titlebar(void *view) {
+    NSView *content = (__bridge NSView *)view;
+    NSWindow *window = content.window;
+    window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"RemoraMainToolbar"];
+    window.toolbar.visible = YES;
+    window.showsToolbarButton = NO;
+
+    [content.superview layoutSubtreeIfNeeded];
+    NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
+    return zoom ? NSMaxX([content convertRect:zoom.bounds fromView:zoom]) : 0;
+}
+
 // AppKit RemoteApp ownership and non-activating windows (MS-RDPERP).
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>

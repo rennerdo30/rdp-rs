@@ -127,6 +127,9 @@ const SAVED_MASK: &str =
 /// drag both (see `sidebar`).
 pub const SIDEBAR_W: f32 = 264.0;
 const STRIP_H: f32 = 40.0;
+/// AppKit's compact toolbar ends the zoom button at 72 pt on macOS 27.
+/// Allow a little more for the group surround, including in offscreen snapshots.
+pub const MAC_TITLE_INSET: f32 = 76.0;
 const STATUS_H: f32 = 28.0;
 pub const DRAWER_W: f32 = 320.0;
 
@@ -964,6 +967,8 @@ pub struct Ui {
     pub renderer: String,
     /// The tab strip is the window's title row (Windows 11 frame installed).
     pub custom_frame: bool,
+    /// Logical width reserved for AppKit's native window buttons in the tab row.
+    pub mac_title_inset: f32,
     pub maximized: bool,
     /// Maximise button (hover, pressed); it gets non-client messages, so the
     /// frame hook reports its state.
@@ -1112,6 +1117,11 @@ impl Ui {
             scale,
             renderer: "CPU".into(),
             custom_frame: false,
+            mac_title_inset: if cfg!(target_os = "macos") {
+                MAC_TITLE_INSET
+            } else {
+                0.0
+            },
             maximized: false,
             max_state: (false, false),
             window_active: true,
@@ -1280,6 +1290,15 @@ impl Ui {
             aw -= self.strip_px();
         }
         (aw.max(1), ah.max(1))
+    }
+
+    /// Only empty header space starts a native drag. Modal overlays and
+    /// the session in full screen must keep their own input.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn title_drag_at(&self, x: i32, y: i32) -> bool {
+        (0..self.title_height).contains(&y)
+            && x >= (self.mac_title_inset * self.scale).round() as i32
+            && self.hit_at(x, y).is_none()
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
@@ -2311,12 +2330,20 @@ impl Ui {
         cv.set_clip(old);
         let content = Rect::new(panel.x + 1, panel.y + 1, panel.w - 1, panel.h - 1);
 
+        // The traffic lights and menu can extend past the folded rail.
+        // Widen only the header, leaving the session and its input coordinates alone.
+        let header_min = if self.sidebar_collapsed {
+            sidebar::RAIL_W
+        } else {
+            120.0 // menu, Home mark and lock icon
+        };
+        let tab_x = side_w.max(p(self.mac_title_inset + header_min));
         if self.sidebar_collapsed {
             self.paint_rail(cv, te, f, Rect::new(0, 0, side_w, body_h));
         } else {
-            self.paint_sidebar(cv, te, f, Rect::new(0, 0, side_w, body_h));
+            self.paint_sidebar(cv, te, f, Rect::new(0, 0, side_w, body_h), tab_x);
         }
-        self.paint_tabs(cv, te, f, Rect::new(side_w, 0, w - side_w, strip_h));
+        self.paint_tabs(cv, te, f, Rect::new(tab_x, 0, w - tab_x, strip_h));
         // Locked: never a session, whatever tab was in front.
         match self
             .active_tab()
