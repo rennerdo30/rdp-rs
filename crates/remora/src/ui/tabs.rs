@@ -278,7 +278,7 @@ impl Ui {
         self.title_controls.push((menu.x, menu.right()));
         // Keep the Home mark and the lock reachable on narrow Mac sidebars.
         let lock = self.store.is_vault() && !locked;
-        let left = area.x + p(self.mac_title_inset);
+        let left = area.x + p(self.title_insets.left);
         let show_name = left + p(144.0) <= header_right - if lock { p(36.0) } else { pad };
         {
             let mut k = Kit::new(cv, te, f, s);
@@ -779,16 +779,18 @@ impl Ui {
         let s = self.scale;
         let p = |v: f32| (v * s).round() as i32;
         let c = pal();
-        self.title_height = strip.bottom();
-        let mut right = strip.right();
+        let left = p(self.title_insets.left);
+        let mut right = strip.right() - p(self.title_insets.right);
+        self.title_bar = Rect::new(left, 0, right - left, strip.bottom());
+        let mac = self.title_insets.left > 0.0 || self.title_insets.right > 0.0;
         if self.custom_frame {
             let cw = 3 * p(46.0);
             self.caption = Rect::new(strip.right() - cw, strip.y, cw, strip.h - 1);
             right = self.caption.x - p(8.0);
             self.paint_caption(cv);
-        } else if self.mac_title_inset > 0.0 {
+        } else if mac {
             // Leave a drag target even with enough sessions to fill the row.
-            right -= p(56.0);
+            right -= p(36.0);
         }
         let mut x = strip.x + p(8.0);
         let y = strip.y + p(6.0);
@@ -836,12 +838,27 @@ impl Ui {
             .map(|t| (t.id, t.name.clone(), t.host.clone(), t.state.tone().color()))
             .collect();
         let avail = right - x - p(6.0);
-        let each = if tabs.is_empty() {
-            0
+        if tabs.is_empty() {
+            return;
+        }
+        // On Mac, compact crowded tabs before hiding any. If even the
+        // minimum widths won't fit, slide the visible range to the active tab.
+        let (first, each) = if mac {
+            let min_width = p(72.0);
+            let slots = (avail / (min_width + p(4.0)).max(1)).max(1) as usize;
+            let first = tabs
+                .iter()
+                .position(|t| Some(t.0) == self.active)
+                .map_or(0, |i| (i + 1).saturating_sub(slots));
+            let count = tabs.len().min(slots) as i32;
+            (first, (avail / count - p(4.0)).clamp(min_width, p(220.0)))
         } else {
-            (avail / tabs.len() as i32 - p(4.0)).clamp(p(96.0), p(220.0))
+            (
+                0,
+                (avail / tabs.len() as i32 - p(4.0)).clamp(p(96.0), p(220.0)),
+            )
         };
-        for (id, name, host, dot) in tabs {
+        for (id, name, host, dot) in tabs.into_iter().skip(first) {
             if x + p(70.0) > right {
                 break;
             }
@@ -982,7 +999,7 @@ impl Ui {
         let c = self.caption;
         let bw = c.w / 3;
         TitleGeometry {
-            height: self.title_height,
+            height: self.title_bar.h,
             controls: self.title_controls.clone(),
             buttons_left: if c.is_empty() { i32::MAX } else { c.x },
             max_button: (c.x + bw, c.x + 2 * bw),

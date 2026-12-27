@@ -165,7 +165,7 @@ impl Ui {
     pub(super) fn menu_button_rect(&self) -> Rect {
         let p = |v: f32| (v * self.scale).round() as i32;
         let side = p(32.0);
-        let x = p(self.mac_title_inset) + (p(RAIL_W) - side) / 2;
+        let x = p(self.title_insets.left) + (p(RAIL_W) - side) / 2;
         Rect::new(x, p(4.0), side, side)
     }
 
@@ -935,11 +935,8 @@ mod tests {
                 m.sidebar_collapsed = folded;
                 m.sidebar_w = width;
                 // Include a group wider than the current Mac's native buttons.
-                m.mac_title_inset = if width == SIDEBAR_MIN {
-                    96.0
-                } else {
-                    MAC_TITLE_INSET
-                };
+                let buttons = if width == SIDEBAR_MIN { 96.0 } else { 72.0 };
+                m.title_insets = TitleInsets::macos(buttons, false);
                 let w = p(900.0);
                 let h = p(560.0);
                 let (_, fonts) = painted(&mut m, w as usize, h as usize);
@@ -947,10 +944,7 @@ mod tests {
                     return; // fontless CI
                 }
                 let menu = rect_of(&m, Hit::SidebarToggle);
-                assert!(
-                    menu.x >= p(m.mac_title_inset),
-                    "menu overlaps the traffic lights"
-                );
+                assert!(menu.x >= p(buttons), "menu overlaps the traffic lights");
                 let mut end = menu.right();
                 if !folded {
                     let home = rect_of(&m, Hit::HomeView(home::HomeHit::Home));
@@ -974,9 +968,48 @@ mod tests {
     }
 
     #[test]
+    fn mac_title_row_keeps_crowded_sessions_reachable() {
+        for (folded, count, rtl) in [
+            (false, 5, false),
+            (true, 7, false),
+            (false, 5, true),
+            (true, 7, true),
+        ] {
+            let mut m = sample(true);
+            m.sidebar_collapsed = folded;
+            m.title_insets = TitleInsets::macos(72.0, rtl);
+            for id in 3..=count {
+                m.open_tab(id, format!("Server {id}"), "example.test".into(), true);
+            }
+            m.active = Some(count);
+            if painted(&mut m, 900, 560).1.is_none() {
+                return;
+            }
+            let right = if rtl { 900 - 76 } else { 900 };
+            if rtl {
+                assert!(rect_of(&m, Hit::SidebarToggle).right() <= 56);
+                assert!(!m.title_drag_at(880, 20));
+            }
+            assert!(m.title_drag_at(right - 20, 20));
+            for id in 1..=count {
+                let r = rect_of(&m, Hit::Tab(id));
+                let close = rect_of(&m, Hit::CloseTab(id));
+                assert!(close.right() <= r.right());
+                assert!(r.right() <= right - 32);
+            }
+            for id in count + 1..=15 {
+                m.open_tab(id, format!("Server {id}"), "example.test".into(), true);
+            }
+            m.active = Some(15);
+            painted(&mut m, 900, 560);
+            assert!(rect_of(&m, Hit::CloseTab(15)).right() <= right - 32);
+        }
+    }
+
+    #[test]
     fn mac_title_row_does_not_drag_over_fullscreen_or_dialogs() {
         for mut m in [sample_exit(), sample_panel(0, true)] {
-            m.mac_title_inset = MAC_TITLE_INSET;
+            m.title_insets = TitleInsets::macos(72.0, false);
             if painted(&mut m, 900, 560).1.is_some() {
                 assert!(!m.title_drag_at(850, 20));
             }

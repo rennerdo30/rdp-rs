@@ -2919,7 +2919,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // Before reading the size: removing the caption grows the client area.
                     let framed = self.install_frame(&gfx);
                     #[cfg(target_os = "macos")]
-                    let title_inset = crate::macos::main_titlebar(&gfx.window);
+                    let title_insets = crate::macos::main_titlebar(&gfx.window);
                     let proxy = std::sync::Mutex::new(self.proxy.clone());
                     crate::keyhook::install(move |scancode, extended, down| {
                         if let Ok(p) = proxy.lock() {
@@ -2986,7 +2986,7 @@ impl ApplicationHandler<UserEvent> for App {
                             ui.custom_frame = framed;
                             #[cfg(target_os = "macos")]
                             {
-                                ui.mac_title_inset = title_inset;
+                                ui.title_insets = title_insets;
                             }
                             ui
                         },
