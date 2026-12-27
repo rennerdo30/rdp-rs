@@ -796,9 +796,16 @@ impl Ui {
         let y = strip.y + p(6.0);
         let th = strip.bottom() - y;
 
-        // The Connections tab.
+        // Collapse the Connections label to its Home icon before losing a
+        // session to the space reserved for the native buttons and dragging.
         let label = "Connections";
-        let tw = te.measure(f.ui, size::BODY * s, label) as i32 + p(48.0);
+        let full = te.measure(f.ui, size::BODY * s, label) as i32 + p(48.0);
+        let min_width = p(72.0);
+        let pitch = (min_width + p(4.0)).max(1);
+        let room = right - x - full - p(4.0) - p(6.0);
+        let compact =
+            mac && !self.screen_locked && self.tabs.len() > (room.max(0) / pitch) as usize;
+        let tw = if compact { p(43.0) } else { full };
         let r = Rect::new(x, y, tw, th);
         let home = self.active.is_none();
         self.tab_shape(cv, r, home, self.hover == Some(Hit::Home));
@@ -817,14 +824,16 @@ impl Ui {
                 15.0,
                 ic,
             );
-            let font = if home { Font::Semi } else { Font::Regular };
-            k.text_in(
-                font,
-                size::BODY,
-                Rect::new(r.x + p(36.0), body.y, r.w - p(40.0), body.h),
-                label,
-                tc,
-            );
+            if !compact {
+                let font = if home { Font::Semi } else { Font::Regular };
+                k.text_in(
+                    font,
+                    size::BODY,
+                    Rect::new(r.x + p(36.0), body.y, r.w - p(40.0), body.h),
+                    label,
+                    tc,
+                );
+            }
         }
         self.hits.push((r, Hit::Home));
         self.title_controls.push((r.x, r.right()));
@@ -844,8 +853,7 @@ impl Ui {
         // On Mac, compact crowded tabs before hiding any. If even the
         // minimum widths won't fit, slide the visible range to the active tab.
         let (first, each) = if mac {
-            let min_width = p(72.0);
-            let slots = (avail / (min_width + p(4.0)).max(1)).max(1) as usize;
+            let slots = (avail / pitch).max(1) as usize;
             let first = tabs
                 .iter()
                 .position(|t| Some(t.0) == self.active)
