@@ -592,7 +592,7 @@ void rm_codec_close(void *p) {RMCodec *d=p;if(d){AudioConverterDispose(d->conver
 // A compact toolbar gives the system buttons a 40 pt row. AppKit owns
 // their layout, actions and hover menus, while the empty part of the
 // transparent title bar passes clicks through to the winit content view.
-double rm_main_titlebar(void *view) {
+double rm_main_titlebar(void *view, int *rtl) {
     NSView *content = (__bridge NSView *)view;
     NSWindow *window = content.window;
     window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
@@ -602,8 +602,11 @@ double rm_main_titlebar(void *view) {
     window.showsToolbarButton = NO;
 
     [content.superview layoutSubtreeIfNeeded];
+    *rtl = window.windowTitlebarLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
     NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
-    return zoom ? NSMaxX([content convertRect:zoom.bounds fromView:zoom]) : 0;
+    if (!zoom) return 0;
+    NSRect frame = [content convertRect:zoom.bounds fromView:zoom];
+    return *rtl ? NSMaxX(content.bounds) - NSMinX(frame) : NSMaxX(frame);
 }
 
 // AppKit RemoteApp ownership and non-activating windows (MS-RDPERP).
