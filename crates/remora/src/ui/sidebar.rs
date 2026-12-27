@@ -969,19 +969,23 @@ mod tests {
 
     #[test]
     fn mac_title_row_keeps_crowded_sessions_reachable() {
-        for (folded, count, rtl) in [
-            (false, 5, false),
-            (true, 7, false),
-            (false, 5, true),
-            (true, 7, true),
+        for (folded, width, count, rtl) in [
+            (false, SIDEBAR_W, 5, false),
+            (true, SIDEBAR_W, 7, false),
+            (false, SIDEBAR_W, 5, true),
+            (true, SIDEBAR_W, 7, true),
+            (false, 280.0, 5, true),
+            (false, 300.0, 5, true),
         ] {
             let mut m = sample(true);
             m.sidebar_collapsed = folded;
+            m.sidebar_w = width;
             m.title_insets = TitleInsets::macos(72.0, rtl);
             for id in 3..=count {
                 m.open_tab(id, format!("Server {id}"), "example.test".into(), true);
             }
-            m.active = Some(count);
+            // Selecting the penultimate tab must leave the last one clickable.
+            m.active = Some(count - 1);
             if painted(&mut m, 900, 560).1.is_none() {
                 return;
             }
