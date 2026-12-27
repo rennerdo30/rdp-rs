@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.1.1
+
+- **More room for your remote desktop on macOS.** The native close, minimize and full-screen buttons now share one row with your tabs. Drag the window by the empty space beside the tabs.
+- **Easier switching between sessions on smaller Mac screens.** When space is tight, Connections folds down to its Home icon and the active tab stays in view. The layout also works when macOS puts the window buttons on the right.
+
 ## 1.1.0
 
 - **Faster picture and input.** Large H.264 changes, such as scrolling, switching windows or video, take about half the time to decode: 8 ms instead of 17 ms per picture near 4K in a comparison against Windows 11. Small changes such as typing take as long as before. The step that turns the video into screen colours is 12 to 23 times faster, and the graphics pipeline's decompression 11 times. Keys, clicks and mouse moves leave at once instead of waiting up to 5 ms, and a finished picture is shown as soon as it is decoded (RDP-121).
