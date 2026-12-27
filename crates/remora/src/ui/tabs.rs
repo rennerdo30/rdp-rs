@@ -804,7 +804,7 @@ impl Ui {
         let pitch = (min_width + p(4.0)).max(1);
         let room = right - x - full - p(4.0) - p(6.0);
         let compact =
-            mac && !self.screen_locked && self.tabs.len() > (room.max(0) / pitch) as usize;
+            mac && !self.screen_locked && self.tabs.len() > (room.max(0) / p(94.0).max(1)) as usize;
         let tw = if compact { p(43.0) } else { full };
         let r = Rect::new(x, y, tw, th);
         let home = self.active.is_none();
@@ -885,25 +885,38 @@ impl Ui {
                 c.bg_sidebar
             };
             let show_close = active || hover_tab;
+            // In a narrow tab the avatar and close button would leave space
+            // for only an ellipsis. Keep the status dot and give the name room.
+            let narrow = mac && r.w < p(104.0);
             let close = Rect::new(
-                r.right() - p(30.0),
+                r.right() - p(if narrow { 22.0 } else { 30.0 }),
                 body.y + (body.h - p(22.0)) / 2,
                 p(22.0),
                 p(22.0),
             );
             {
                 let mut k = Kit::new(cv, te, f, s);
-                let d = p(18.0);
-                k.avatar(
-                    Rect::new(r.x + p(10.0), body.y + (body.h - d) / 2, d, d),
-                    &name,
-                    color,
-                    Some(dot),
-                    ring,
-                );
-                let tx = r.x + p(36.0);
+                let tx = if narrow {
+                    k.cv.fill_circle(
+                        (r.x + p(7.0)) as f32,
+                        (body.y + body.h / 2) as f32,
+                        3.0 * s,
+                        dot,
+                    );
+                    r.x + p(13.0)
+                } else {
+                    let d = p(18.0);
+                    k.avatar(
+                        Rect::new(r.x + p(10.0), body.y + (body.h - d) / 2, d, d),
+                        &name,
+                        color,
+                        Some(dot),
+                        ring,
+                    );
+                    r.x + p(36.0)
+                };
                 let end = if show_close {
-                    close.x - p(4.0)
+                    close.x - if narrow { 0 } else { p(4.0) }
                 } else {
                     r.right() - p(12.0)
                 };
@@ -912,9 +925,16 @@ impl Ui {
                 } else {
                     (Font::Regular, c.text_secondary)
                 };
+                let size = if !narrow {
+                    size::BODY
+                } else if r.w < p(90.0) {
+                    size::CAPTION
+                } else {
+                    size::SMALL
+                };
                 k.text_in(
                     font,
-                    size::BODY,
+                    size,
                     Rect::new(tx, body.y, end - tx, body.h),
                     &name,
                     tc,
