@@ -15,7 +15,7 @@ argon2 = "0.6"
 # through ring (already the TLS provider). No PEM support compiled in.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 # Reads the new password without echo (`remora-host set-password`).
-rpassword = "7"
+rpassword = "8"
 # Wipes the private key and passwords from memory.
 zeroize = "1.9"
 
